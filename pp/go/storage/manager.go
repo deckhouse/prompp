@@ -81,46 +81,6 @@ type Options struct {
 }
 
 //
-// Config
-//
-
-// Config config for [Manager].
-type Config struct {
-	numberOfShards uint32
-}
-
-// NewConfig init new [Config].
-func NewConfig(numberOfShards uint16) *Config {
-	if numberOfShards == 0 {
-		numberOfShards = DefaultNumberOfShards
-	}
-
-	return &Config{
-		numberOfShards: uint32(numberOfShards),
-	}
-}
-
-// NumberOfShards returns current number of shards.
-func (c *Config) NumberOfShards() uint16 {
-	return uint16(atomic.LoadUint32(&c.numberOfShards)) // #nosec G115 // no overflow
-}
-
-// SetNumberOfShards set new number of shards.
-func (c *Config) SetNumberOfShards(numberOfShards uint16) bool {
-	if numberOfShards == 0 {
-		numberOfShards = DefaultNumberOfShards
-	}
-
-	if c.NumberOfShards() == numberOfShards {
-		return false
-	}
-
-	atomic.StoreUint32(&c.numberOfShards, uint32(numberOfShards))
-
-	return true
-}
-
-//
 // Manager
 //
 
@@ -213,7 +173,11 @@ func (m *Manager) ApplyConfig(cfg *config.Config) error {
 	logger.Infof("reconfiguration start")
 	defer logger.Infof("reconfiguration completed")
 
-	if m.cfg.SetNumberOfShards(cfg.PPNumberOfShards()) || m.proxy.Get().NumberOfShards() != m.cfg.NumberOfShards() {
+	changed := m.cfg.SetNumberOfShards(
+		cfg.PPNumberOfShards(), cfg.ReceiverConfig.PinnedNumberOfShards() != 0,
+	)
+
+	if changed || m.proxy.Get().NumberOfShards() != m.cfg.NumberOfShards() {
 		m.rotatorMediator.Trigger()
 	}
 

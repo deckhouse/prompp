@@ -53,6 +53,7 @@ func TestRemoteWriteReceiverConfig(t *testing.T) {
 	t.Log(string(out))
 }
 
+// RemoteWriteReceiverConfigsSuite covers receiver parsing and independent configuration copies.
 type RemoteWriteReceiverConfigsSuite struct {
 	suite.Suite
 
@@ -164,4 +165,30 @@ remote_write_receivers:
 	out, err = yaml.Marshal(newCfg)
 	s.Require().NoError(err)
 	s.Require().Equal(raw, string(out))
+}
+
+func (s *RemoteWriteReceiverConfigsSuite) TestShardCountPinSurvivesDefaultsAndCopy() {
+	for _, tc := range []struct {
+		name      string
+		shards    string
+		effective uint16
+		pinned    uint16
+	}{
+		{name: "omitted", effective: 2},
+		{name: "zero", shards: "number_of_shards: 0\n", effective: 2},
+		{name: "explicit default", shards: "number_of_shards: 2\n", effective: 2, pinned: 2},
+		{name: "odd count", shards: "number_of_shards: 5\n", effective: 5, pinned: 5},
+	} {
+		s.Run(tc.name, func() {
+			raw := tc.shards + "remote_write_receivers:\n- name: receiver\n"
+			s.Require().NoError(yaml.UnmarshalStrict([]byte(raw), s.cfg))
+
+			copied := s.cfg.Copy()
+			s.Require().NoError(copied.Validate())
+			s.Require().NoError(copied.Validate())
+
+			s.Equal(tc.effective, copied.NumberOfShards)
+			s.Equal(tc.pinned, copied.PinnedNumberOfShards())
+		})
+	}
 }
