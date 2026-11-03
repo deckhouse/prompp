@@ -25,11 +25,12 @@ type Observation struct {
 	stage   observationStage
 }
 
-// Admit records admission against the actual head acquired by the request.
-func (o *Observation) Admit(headID string, generation uint64) {
+// Admit records admission against the actual head acquired by the request and returns its locked boundary time.
+func (o *Observation) Admit(headID string, generation uint64) int64 {
 	r := o.stripe
 	r.mu.Lock()
-	r.integrate(r.owner.clock.Now())
+	now := r.owner.Now()
+	r.integrate(now)
 	r.load.Waiting--
 	r.load.WaitingSamples -= o.samples
 	r.load.Inflight++
@@ -51,13 +52,16 @@ func (o *Observation) Admit(headID string, generation uint64) {
 
 	o.stage = observationInflight
 	r.mu.Unlock()
+
+	return now
 }
 
 // Finish accounts completed input and accepted output or a returned error, then releases outstanding gauges.
-func (o *Observation) Finish(added uint64, err error) {
+// It returns the boundary time shared with the concurrency integrals.
+func (o *Observation) Finish(added uint64, err error) int64 {
 	r := o.stripe
 	r.mu.Lock()
-	o.release()
+	now := o.release()
 
 	switch {
 	case err == nil:
@@ -73,6 +77,8 @@ func (o *Observation) Finish(added uint64, err error) {
 	}
 
 	r.mu.Unlock()
+
+	return now
 }
 
 // Reject accounts invalid input or an HA drop without treating it as a completed append.
@@ -94,24 +100,28 @@ func (o *Observation) SetSamples(samples uint64) {
 	o.stripe.mu.Unlock()
 }
 
-// Wait moves a decoded, non-HA-dropped request to the admission queue.
-func (o *Observation) Wait() {
+// Wait moves a decoded, non-HA-dropped request to the admission queue and returns its locked boundary time.
+func (o *Observation) Wait() int64 {
 	r := o.stripe
 	r.mu.Lock()
-	r.integrate(r.owner.clock.Now())
+	now := r.owner.Now()
+	r.integrate(now)
 	r.load.Preparing--
 	r.load.Waiting++
 	r.load.WaitingSamples += o.samples
 	o.stage = observationWaiting
 	r.mu.Unlock()
+
+	return now
 }
 
 // release updates concurrency integrals and removes the call from its current outstanding gauges.
 // It also counts calls with an unknown input sample count.
 // The caller must hold the stripe's mutex and invoke this method only once per observation.
-func (o *Observation) release() {
+func (o *Observation) release() int64 {
 	r := o.stripe
-	r.integrate(r.owner.clock.Now())
+	now := r.owner.Now()
+	r.integrate(now)
 
 	switch o.stage {
 	case observationPreparing:
@@ -127,4 +137,6 @@ func (o *Observation) release() {
 	if !o.known {
 		r.load.UnknownSamples++
 	}
+
+	return now
 }

@@ -3,8 +3,10 @@ package observations
 import (
 	"math/bits"
 	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"sync/atomic"
+	"time"
 
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
@@ -83,6 +85,8 @@ type observationHead struct {
 // Each call updates one stripe; snapshots lock all stripes in order.
 type Observations struct {
 	clock      clockwork.Clock
+	origin     time.Time
+	systemTime bool
 	stripes    []observationStripe
 	stripeMask uint32
 	head       atomic.Pointer[observationHead]
@@ -93,13 +97,14 @@ func NewObservations(clock clockwork.Clock) *Observations {
 	count := 1 << bits.Len(uint(min(runtime.GOMAXPROCS(0), maxObservationStripes)-1))
 	o := &Observations{
 		clock: clock, stripes: make([]observationStripe, count), stripeMask: uint32(count - 1),
+		systemTime: reflect.TypeOf(clock) == reflect.TypeOf(clockwork.NewRealClock()),
 	}
 	o.head.Store(&observationHead{})
 	now := clock.Now()
+	o.origin = now
 
 	for index := range o.stripes {
 		o.stripes[index].owner = o
-		o.stripes[index].lastTime = now
 	}
 
 	return o
@@ -166,13 +171,25 @@ func (*Observations) Describe(ch chan<- *prometheus.Desc) {
 	ch <- loadUnknownSamplesDesc
 }
 
+// Now returns monotonic nanoseconds since construction using the injected clock.
+// It shares the domain of the boundaries returned by [Observation.Wait], [Observation.Admit] and [Observation.Finish].
+func (o *Observations) Now() int64 {
+	// Only clockwork's exact real-clock type delegates Now to time.Now.
+	// Wrappers and injected clocks must retain their own clock domain.
+	if o.systemTime {
+		return int64(time.Since(o.origin))
+	}
+
+	return int64(o.clock.Now().Sub(o.origin))
+}
+
 // Snapshot returns one consistent snapshot, including time spent by currently outstanding requests.
 func (o *Observations) Snapshot() LoadSnapshot {
 	for index := range o.stripes {
 		o.stripes[index].mu.Lock()
 	}
 
-	now := o.clock.Now()
+	now := o.Now()
 	var snapshot LoadSnapshot
 
 	for index := range o.stripes {

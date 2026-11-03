@@ -359,27 +359,26 @@ func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cpp
 		return stats, nil
 	}
 
-	lap := ar.appendRecorders.Stages.Start()
-	request.observation.Wait()
+	lap := ar.appendRecorders.Stages.StartAt(request.observation.Wait(), ar.appendObservations)
+	var finished int64
 	admitted := false
 	err = ar.proxy.With(ctx, func(h *pp_storage.Head) error {
 		admitted = true
-		request.observation.Admit(h.ID(), h.Generation())
-		lap.Mark(appender.StageSemaphoreWait)
+		lap.MarkAt(appender.StageSemaphoreWait, request.observation.Admit(h.ID(), h.Generation()))
 		var appendErr error
 		stats, appendErr = appender.New(
 			h, services.CFViaRangeByMask, appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
 		).Append(ctx, request.incoming, request.state, request.commitToWal)
-		request.observation.Finish(uint64(stats.SamplesAdded), appendErr)
+		finished = request.observation.Finish(uint64(stats.SamplesAdded), appendErr)
 
 		return appendErr
 	})
 
 	if !admitted {
-		request.observation.Finish(0, err)
+		finished = request.observation.Finish(0, err)
 	}
 
-	ar.appendDuration.Observe(lap.SinceMicroseconds())
+	ar.appendDuration.Observe(lap.SinceMicrosecondsAt(finished))
 	ar.samplesAppended.Add(float64(stats.SamplesAdded))
 
 	return stats, err

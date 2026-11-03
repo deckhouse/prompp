@@ -45,7 +45,7 @@ func (s *SnapshotSuite) SetupTest() {
 
 	for index := range s.load.stripes {
 		s.load.stripes[index].owner = s.load
-		s.load.stripes[index].lastTime = s.clock.Now()
+		s.load.stripes[index].lastTime = s.load.Now()
 	}
 }
 

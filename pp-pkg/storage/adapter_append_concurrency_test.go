@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -63,6 +64,10 @@ func (s *AdapterAppendConcurrencySuite) TestCancelledQueuePreservesOfferedLoad()
 			Offered: observations.LoadCount{Calls: 1, Samples: 3}, Canceled: observations.LoadCount{Calls: 1, Samples: 3},
 			WaitingSeconds: 4,
 		}, f.adapter.AppendLoad())
+		duration := &dto.Metric{}
+		require.NoError(t, f.adapter.appendDuration.Write(duration))
+		require.Equal(t, float64(4000000), duration.GetHistogram().GetSampleSum())
+		require.Equal(t, uint64(1), duration.GetHistogram().GetSampleCount())
 	})
 }
 
@@ -96,6 +101,23 @@ func (s *AdapterAppendConcurrencySuite) TestInflightGaugeEndsWithTheAppend() {
 			Completed: observations.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3,
 			InflightSeconds: 6, HeadID: f.proxy.Get().ID(), HeadEpoch: 1,
 		}, f.adapter.AppendLoad())
+		duration := &dto.Metric{}
+		require.NoError(t, f.adapter.appendDuration.Write(duration))
+		require.Equal(t, float64(6000000), duration.GetHistogram().GetSampleSum())
+		require.Equal(t, uint64(1), duration.GetHistogram().GetSampleCount())
+		families, err := f.registry.Gather()
+		require.NoError(t, err)
+		var stageNanoseconds float64
+
+		for _, family := range families {
+			if family.GetName() == "prompp_head_append_stage_duration_nanoseconds_total" {
+				for _, metric := range family.GetMetric() {
+					stageNanoseconds += metric.GetCounter().GetValue()
+				}
+			}
+		}
+
+		require.Equal(t, float64(6000000000), stageNanoseconds)
 	})
 }
 

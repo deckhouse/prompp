@@ -29,7 +29,7 @@ func TestObservationsSuite(t *testing.T) {
 }
 
 func (s *ObservationsSuite) SetupTest() {
-	s.clock = clockwork.NewFakeClockAt(time.Unix(0, 0))
+	s.clock = clockwork.NewFakeClockAt(time.Unix(123456789, 987654321))
 	s.load = observations.NewObservations(s.clock)
 }
 
@@ -38,22 +38,25 @@ func (s *ObservationsSuite) TestCompletionTracksInputAndAcceptedOutput() {
 	call.SetSamples(7)
 	s.Equal(uint64(1), s.load.Snapshot().Preparing)
 	s.clock.Advance(2 * time.Second)
-	call.Wait()
+	started := call.Wait()
 	s.clock.Advance(3 * time.Second)
 	waiting := s.load.Snapshot()
 	s.Equal(uint64(1), waiting.Waiting)
 	s.Equal(uint64(7), waiting.WaitingSamples)
 	s.Equal(float64(3), waiting.WaitingSeconds)
-	call.Admit(observationsTestHeadID, 4)
+	admitted := call.Admit(observationsTestHeadID, 4)
 	s.clock.Advance(5 * time.Second)
 	inflight := s.load.Snapshot()
 	s.Equal(uint64(1), inflight.Inflight)
 	s.Equal(uint64(7), inflight.InflightSamples)
 	s.Equal(float64(5), inflight.InflightSeconds)
 
-	call.Finish(5, nil)
+	finished := call.Finish(5, nil)
 	s.clock.Advance(9 * time.Second)
 
+	s.Equal(int64(2*time.Second), started)
+	s.Equal(int64(3*time.Second), admitted-started)
+	s.Equal(int64(5*time.Second), finished-admitted)
 	s.Equal(observations.LoadSnapshot{
 		Offered: observations.LoadCount{Calls: 1, Samples: 7}, Admitted: observations.LoadCount{Calls: 1, Samples: 7},
 		Completed: observations.LoadCount{Calls: 1, Samples: 7}, AcceptedSamples: 5,
