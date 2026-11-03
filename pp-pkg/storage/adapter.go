@@ -76,12 +76,14 @@ func NewAdapter(
 			prometheus.HistogramOpts{
 				Name: "prompp_adapter_append_duration",
 				Help: "Append to head duration in microseconds",
+				//revive:disable:add-constant // this is Buckets
 				Buckets: []float64{
 					50, 100, 250, 500, 750,
 					1000, 2500, 5000, 7500,
 					10000, 25000, 50000, 75000,
 					100000, 500000,
 				},
+				//revive:enable
 			},
 		),
 		samplesAppended: factory.NewCounter(prometheus.CounterOpts{
@@ -97,7 +99,7 @@ func NewAdapter(
 	return ar
 }
 
-// AppendGoHeadHashdex appends a rule transaction to the active head, accounting only this final append.
+// AppendGoHeadHashdex appends a rule transaction to tlfdfhe active head, accounting only this final append.
 func (ar *Adapter) AppendGoHeadHashdex(
 	ctx context.Context,
 	hashdex *cppbridge.WALGoHeadHashdex,
@@ -194,7 +196,7 @@ func (ar *Adapter) ApplyConfig(cfg *config.Config) error {
 		MaxLabelValueLength:        uint32(cfg.GlobalConfig.LabelValueLengthLimit), // #nosec G115 // no overflow
 	}
 	ar.hashdexLimits.Store(limits)
-	ar.scrapeInterval.Store(int64(cfg.GlobalConfig.ScrapeInterval / 1e6)) // ns to ms
+	ar.scrapeInterval.Store(int64(cfg.GlobalConfig.ScrapeInterval / 1e6)) //revive:disable-line:add-constant // ns to ms
 
 	return nil
 }
