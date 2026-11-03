@@ -1,14 +1,18 @@
-package appender
+package observations
 
 import (
-	"sync"
-	"time"
+	"math/bits"
+	"math/rand/v2"
+	"runtime"
+	"sync/atomic"
 
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
+	// maxObservationStripes bounds accounting memory independently of append concurrency.
+	maxObservationStripes = 64
 	// loadStatePreparing is the metric state label for calls decoding input
 	// or undergoing HA selection before admission.
 	loadStatePreparing = "preparing"
@@ -68,28 +72,48 @@ type LoadSnapshot struct {
 // Observations
 //
 
+// observationHead is the immutable actual-head identity shared by all observation stripes.
+type observationHead struct {
+	id         string
+	generation uint64
+	epoch      uint64
+}
+
 // Observations keeps a bounded, consistent in-process snapshot of active-head appends.
-// One mutex protects lifecycle transitions and their time integrals; no target or series map is retained.
+// Each call updates one stripe; snapshots lock all stripes in order.
 type Observations struct {
-	mu       sync.Mutex
-	clock    clockwork.Clock
-	lastTime time.Time
-	load     LoadSnapshot
+	clock      clockwork.Clock
+	stripes    []observationStripe
+	stripeMask uint32
+	head       atomic.Pointer[observationHead]
 }
 
 // NewObservations initializes append observations using the supplied monotonic clock.
 func NewObservations(clock clockwork.Clock) *Observations {
-	return &Observations{clock: clock, lastTime: clock.Now()}
+	count := 1 << bits.Len(uint(min(runtime.GOMAXPROCS(0), maxObservationStripes)-1))
+	o := &Observations{
+		clock: clock, stripes: make([]observationStripe, count), stripeMask: uint32(count - 1),
+	}
+	o.head.Store(&observationHead{})
+	now := clock.Now()
+
+	for index := range o.stripes {
+		o.stripes[index].owner = o
+		o.stripes[index].lastTime = now
+	}
+
+	return o
 }
 
 // Begin records a call before decoding or admission.
 func (o *Observations) Begin() Observation {
-	o.mu.Lock()
-	o.load.Offered.Calls++
-	o.load.Preparing++
-	o.mu.Unlock()
+	stripe := &o.stripes[rand.Uint32()&o.stripeMask] // #nosec G404 // Nonsecurity stripe selection.
+	stripe.mu.Lock()
+	stripe.load.Offered.Calls++
+	stripe.load.Preparing++
+	stripe.mu.Unlock()
 
-	return Observation{owner: o}
+	return Observation{stripe: stripe}
 }
 
 // Collect implements [prometheus.Collector] using the same snapshot consumed in-process.
@@ -144,20 +168,46 @@ func (*Observations) Describe(ch chan<- *prometheus.Desc) {
 
 // Snapshot returns one consistent snapshot, including time spent by currently outstanding requests.
 func (o *Observations) Snapshot() LoadSnapshot {
-	o.mu.Lock()
-	o.integrate()
-	snapshot := o.load
-	o.mu.Unlock()
+	for index := range o.stripes {
+		o.stripes[index].mu.Lock()
+	}
+
+	now := o.clock.Now()
+	var snapshot LoadSnapshot
+
+	for index := range o.stripes {
+		stripe := &o.stripes[index]
+		stripe.integrate(now)
+		load := &stripe.load
+		snapshot.Offered.Calls += load.Offered.Calls
+		snapshot.Offered.Samples += load.Offered.Samples
+		snapshot.Admitted.Calls += load.Admitted.Calls
+		snapshot.Admitted.Samples += load.Admitted.Samples
+		snapshot.Completed.Calls += load.Completed.Calls
+		snapshot.Completed.Samples += load.Completed.Samples
+		snapshot.Canceled.Calls += load.Canceled.Calls
+		snapshot.Canceled.Samples += load.Canceled.Samples
+		snapshot.Rejected.Calls += load.Rejected.Calls
+		snapshot.Rejected.Samples += load.Rejected.Samples
+		snapshot.Failed.Calls += load.Failed.Calls
+		snapshot.Failed.Samples += load.Failed.Samples
+		snapshot.AcceptedSamples += load.AcceptedSamples
+		snapshot.UnknownSamples += load.UnknownSamples
+		snapshot.Preparing += load.Preparing
+		snapshot.Waiting += load.Waiting
+		snapshot.Inflight += load.Inflight
+		snapshot.WaitingSamples += load.WaitingSamples
+		snapshot.InflightSamples += load.InflightSamples
+		snapshot.WaitingSeconds += load.WaitingSeconds
+		snapshot.InflightSeconds += load.InflightSeconds
+	}
+
+	head := o.head.Load()
+	snapshot.HeadID, snapshot.Generation, snapshot.HeadEpoch = head.id, head.generation, head.epoch
+
+	for index := len(o.stripes) - 1; index >= 0; index-- {
+		o.stripes[index].mu.Unlock()
+	}
 
 	return snapshot
-}
-
-// integrate accumulates waiting and inflight concurrency multiplied by elapsed seconds since the last update.
-// It advances the integration timestamp; the caller must hold the mutex.
-func (o *Observations) integrate() {
-	now := o.clock.Now()
-	elapsed := now.Sub(o.lastTime).Seconds()
-	o.load.WaitingSeconds += elapsed * float64(o.load.Waiting)
-	o.load.InflightSeconds += elapsed * float64(o.load.Inflight)
-	o.lastTime = now
 }

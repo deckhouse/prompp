@@ -1,4 +1,4 @@
-package appender
+package observations
 
 import (
 	"context"
@@ -19,7 +19,7 @@ const (
 
 // Observation owns exactly one call's lifecycle. Only one copy may be used after [Observations.Begin].
 type Observation struct {
-	owner   *Observations
+	stripe  *observationStripe
 	samples uint64
 	known   bool
 	stage   observationStage
@@ -27,9 +27,9 @@ type Observation struct {
 
 // Admit records admission against the actual head acquired by the request.
 func (o *Observation) Admit(headID string, generation uint64) {
-	r := o.owner
+	r := o.stripe
 	r.mu.Lock()
-	r.integrate()
+	r.integrate(r.owner.clock.Now())
 	r.load.Waiting--
 	r.load.WaitingSamples -= o.samples
 	r.load.Inflight++
@@ -37,10 +37,16 @@ func (o *Observation) Admit(headID string, generation uint64) {
 	r.load.Admitted.Calls++
 	r.load.Admitted.Samples += o.samples
 
-	if r.load.HeadID != headID || r.load.Generation != generation {
-		r.load.HeadID = headID
-		r.load.Generation = generation
-		r.load.HeadEpoch++
+	head := r.owner.head.Load()
+
+	for head.id != headID || head.generation != generation {
+		next := &observationHead{id: headID, generation: generation, epoch: head.epoch + 1}
+
+		if r.owner.head.CompareAndSwap(head, next) {
+			break
+		}
+
+		head = r.owner.head.Load()
 	}
 
 	o.stage = observationInflight
@@ -49,7 +55,7 @@ func (o *Observation) Admit(headID string, generation uint64) {
 
 // Finish accounts completed input and accepted output or a returned error, then releases outstanding gauges.
 func (o *Observation) Finish(added uint64, err error) {
-	r := o.owner
+	r := o.stripe
 	r.mu.Lock()
 	o.release()
 
@@ -71,7 +77,7 @@ func (o *Observation) Finish(added uint64, err error) {
 
 // Reject accounts invalid input or an HA drop without treating it as a completed append.
 func (o *Observation) Reject() {
-	r := o.owner
+	r := o.stripe
 	r.mu.Lock()
 	o.release()
 	r.load.Rejected.Calls++
@@ -83,16 +89,16 @@ func (o *Observation) Reject() {
 func (o *Observation) SetSamples(samples uint64) {
 	o.samples = samples
 	o.known = true
-	o.owner.mu.Lock()
-	o.owner.load.Offered.Samples += samples
-	o.owner.mu.Unlock()
+	o.stripe.mu.Lock()
+	o.stripe.load.Offered.Samples += samples
+	o.stripe.mu.Unlock()
 }
 
 // Wait moves a decoded, non-HA-dropped request to the admission queue.
 func (o *Observation) Wait() {
-	r := o.owner
+	r := o.stripe
 	r.mu.Lock()
-	r.integrate()
+	r.integrate(r.owner.clock.Now())
 	r.load.Preparing--
 	r.load.Waiting++
 	r.load.WaitingSamples += o.samples
@@ -102,10 +108,10 @@ func (o *Observation) Wait() {
 
 // release updates concurrency integrals and removes the call from its current outstanding gauges.
 // It also counts calls with an unknown input sample count.
-// The caller must hold the owner's mutex and invoke this method only once per observation.
+// The caller must hold the stripe's mutex and invoke this method only once per observation.
 func (o *Observation) release() {
-	r := o.owner
-	r.integrate()
+	r := o.stripe
+	r.integrate(r.owner.clock.Now())
 
 	switch o.stage {
 	case observationPreparing:

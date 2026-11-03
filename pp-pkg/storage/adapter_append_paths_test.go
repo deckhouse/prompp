@@ -6,7 +6,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	pp_model "github.com/prometheus/prometheus/pp/go/model"
-	"github.com/prometheus/prometheus/pp/go/storage/appender"
+	"github.com/prometheus/prometheus/pp/go/storage/appender/observations"
 	"github.com/prometheus/prometheus/prompb"
 )
 
@@ -17,9 +17,9 @@ func (s *AdapterAppendSuite) TestAdmittedEngineErrorIsNotCompletion() {
 
 	s.Require().Error(err)
 	s.Equal(1, batch.destroyed)
-	s.Equal(appender.LoadSnapshot{
-		Offered: appender.LoadCount{Calls: 1, Samples: 3}, Admitted: appender.LoadCount{Calls: 1, Samples: 3},
-		Failed: appender.LoadCount{Calls: 1, Samples: 3},
+	s.Equal(observations.LoadSnapshot{
+		Offered: observations.LoadCount{Calls: 1, Samples: 3}, Admitted: observations.LoadCount{Calls: 1, Samples: 3},
+		Failed: observations.LoadCount{Calls: 1, Samples: 3},
 		HeadID: s.proxy.Get().ID(), HeadEpoch: 1,
 	}, s.adapter.AppendLoad())
 }
@@ -37,8 +37,8 @@ func (s *AdapterAppendSuite) TestFilteredInputIsServicedWithoutAcceptedOutput() 
 
 	s.Require().NoError(err)
 	s.Zero(stats.SamplesAdded)
-	s.Equal(appender.LoadCount{Calls: 1, Samples: 1}, s.adapter.AppendLoad().Offered)
-	s.Equal(appender.LoadCount{Calls: 1, Samples: 1}, s.adapter.AppendLoad().Completed)
+	s.Equal(observations.LoadCount{Calls: 1, Samples: 1}, s.adapter.AppendLoad().Offered)
+	s.Equal(observations.LoadCount{Calls: 1, Samples: 1}, s.adapter.AppendLoad().Completed)
 	s.Zero(s.adapter.AppendLoad().AcceptedSamples)
 }
 
@@ -50,9 +50,9 @@ func (s *AdapterAppendSuite) TestGoInputCompletionAndOwnership() {
 	s.Require().NoError(err)
 	s.Equal(uint32(3), stats.SamplesAdded)
 	s.Equal(1, batch.destroyed)
-	s.Equal(appender.LoadSnapshot{
-		Offered: appender.LoadCount{Calls: 1, Samples: 3}, Admitted: appender.LoadCount{Calls: 1, Samples: 3},
-		Completed: appender.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3,
+	s.Equal(observations.LoadSnapshot{
+		Offered: observations.LoadCount{Calls: 1, Samples: 3}, Admitted: observations.LoadCount{Calls: 1, Samples: 3},
+		Completed: observations.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3,
 		HeadID: s.proxy.Get().ID(), HeadEpoch: 1,
 	}, s.adapter.AppendLoad())
 }
@@ -69,8 +69,8 @@ func (s *AdapterAppendSuite) TestHADropIsRejectedRatherThanCompleted() {
 	_, err = s.adapter.AppendHashdex(s.ctx, hashdex, s.state, false)
 
 	s.Require().NoError(err)
-	s.Equal(appender.LoadSnapshot{
-		Offered: appender.LoadCount{Calls: 1, Samples: 1}, Rejected: appender.LoadCount{Calls: 1, Samples: 1},
+	s.Equal(observations.LoadSnapshot{
+		Offered: observations.LoadCount{Calls: 1, Samples: 1}, Rejected: observations.LoadCount{Calls: 1, Samples: 1},
 	}, s.adapter.AppendLoad())
 }
 
@@ -84,8 +84,8 @@ func (s *AdapterAppendSuite) TestInvalidGoInputRetainsKnownOfferedSamples() {
 
 	s.Require().Error(err)
 	s.Equal(1, batch.destroyed)
-	s.Equal(appender.LoadSnapshot{
-		Offered: appender.LoadCount{Calls: 1, Samples: 2}, Rejected: appender.LoadCount{Calls: 1, Samples: 2},
+	s.Equal(observations.LoadSnapshot{
+		Offered: observations.LoadCount{Calls: 1, Samples: 2}, Rejected: observations.LoadCount{Calls: 1, Samples: 2},
 	}, s.adapter.AppendLoad())
 }
 
@@ -96,8 +96,8 @@ func (s *AdapterAppendSuite) TestInvalidRemoteWriteInputIsUnknownRatherThanZeroL
 
 	s.Require().Error(err)
 	s.Equal(1, payload.destroyed)
-	s.Equal(appender.LoadSnapshot{
-		Offered: appender.LoadCount{Calls: 1}, Rejected: appender.LoadCount{Calls: 1}, UnknownSamples: 1,
+	s.Equal(observations.LoadSnapshot{
+		Offered: observations.LoadCount{Calls: 1}, Rejected: observations.LoadCount{Calls: 1}, UnknownSamples: 1,
 	}, s.adapter.AppendLoad())
 }
 
@@ -114,20 +114,20 @@ func (s *AdapterAppendSuite) TestRemoteWriteCountsSamplesRatherThanSeries() {
 
 	s.Require().NoError(err)
 	s.Equal(1, payload.destroyed)
-	s.Equal(appender.LoadCount{Calls: 1, Samples: 3}, s.adapter.AppendLoad().Offered)
-	s.Equal(appender.LoadCount{Calls: 1, Samples: 3}, s.adapter.AppendLoad().Completed)
+	s.Equal(observations.LoadCount{Calls: 1, Samples: 3}, s.adapter.AppendLoad().Offered)
+	s.Equal(observations.LoadCount{Calls: 1, Samples: 3}, s.adapter.AppendLoad().Completed)
 }
 
 func (s *AdapterAppendSuite) TestRuleTransactionIsCountedOnlyAtActiveHeadCommit() {
 	bs := s.adapter.BatchStorage().(*BatchStorage)
 	_, err := bs.AppendTimeSeries(s.ctx, s.batch(3), s.state, false)
 	s.Require().NoError(err)
-	s.Equal(appender.LoadSnapshot{}, s.adapter.AppendLoad())
+	s.Equal(observations.LoadSnapshot{}, s.adapter.AppendLoad())
 
 	s.Require().NoError(bs.Commit(s.ctx))
 
-	s.Equal(appender.LoadCount{Calls: 1, Samples: 3}, s.adapter.AppendLoad().Offered)
-	s.Equal(appender.LoadCount{Calls: 1, Samples: 3}, s.adapter.AppendLoad().Completed)
+	s.Equal(observations.LoadCount{Calls: 1, Samples: 3}, s.adapter.AppendLoad().Offered)
+	s.Equal(observations.LoadCount{Calls: 1, Samples: 3}, s.adapter.AppendLoad().Completed)
 }
 
 func (s *AdapterAppendSuite) TestScrapeHashdexCompletion() {
@@ -139,6 +139,6 @@ func (s *AdapterAppendSuite) TestScrapeHashdexCompletion() {
 	_, err = s.adapter.AppendHashdex(s.ctx, hashdex, s.state, false)
 
 	s.Require().NoError(err)
-	s.Equal(appender.LoadCount{Calls: 1, Samples: 2}, s.adapter.AppendLoad().Offered)
-	s.Equal(appender.LoadCount{Calls: 1, Samples: 2}, s.adapter.AppendLoad().Completed)
+	s.Equal(observations.LoadCount{Calls: 1, Samples: 2}, s.adapter.AppendLoad().Offered)
+	s.Equal(observations.LoadCount{Calls: 1, Samples: 2}, s.adapter.AppendLoad().Completed)
 }

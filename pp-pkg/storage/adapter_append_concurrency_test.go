@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
-	"github.com/prometheus/prometheus/pp/go/storage/appender"
+	"github.com/prometheus/prometheus/pp/go/storage/appender/observations"
 	"github.com/prometheus/prometheus/pp/go/storage/head/container"
 )
 
@@ -59,8 +59,8 @@ func (s *AdapterAppendConcurrencySuite) TestCancelledQueuePreservesOfferedLoad()
 
 		require.ErrorIs(t, <-done, context.Canceled)
 		require.Equal(t, 1, batch.destroyed)
-		require.Equal(t, appender.LoadSnapshot{
-			Offered: appender.LoadCount{Calls: 1, Samples: 3}, Canceled: appender.LoadCount{Calls: 1, Samples: 3},
+		require.Equal(t, observations.LoadSnapshot{
+			Offered: observations.LoadCount{Calls: 1, Samples: 3}, Canceled: observations.LoadCount{Calls: 1, Samples: 3},
 			WaitingSeconds: 4,
 		}, f.adapter.AppendLoad())
 	})
@@ -91,9 +91,9 @@ func (s *AdapterAppendConcurrencySuite) TestInflightGaugeEndsWithTheAppend() {
 
 		require.NoError(t, <-done)
 		require.Equal(t, 1, batch.destroyed)
-		require.Equal(t, appender.LoadSnapshot{
-			Offered: appender.LoadCount{Calls: 1, Samples: 3}, Admitted: appender.LoadCount{Calls: 1, Samples: 3},
-			Completed: appender.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3,
+		require.Equal(t, observations.LoadSnapshot{
+			Offered: observations.LoadCount{Calls: 1, Samples: 3}, Admitted: observations.LoadCount{Calls: 1, Samples: 3},
+			Completed: observations.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3,
 			InflightSeconds: 6, HeadID: f.proxy.Get().ID(), HeadEpoch: 1,
 		}, f.adapter.AppendLoad())
 	})
@@ -129,8 +129,8 @@ func (s *AdapterAppendConcurrencySuite) TestQueuedAppendIsAttributedToPublishedH
 		require.Equal(t, next.ID(), f.adapter.AppendLoad().HeadID)
 		require.Equal(t, uint64(1), f.adapter.AppendLoad().Generation)
 		require.Equal(t, uint64(2), f.adapter.AppendLoad().HeadEpoch)
-		require.Equal(t, appender.LoadCount{Calls: 2, Samples: 4}, f.adapter.AppendLoad().Offered)
-		require.Equal(t, appender.LoadCount{Calls: 2, Samples: 4}, f.adapter.AppendLoad().Completed)
+		require.Equal(t, observations.LoadCount{Calls: 2, Samples: 4}, f.adapter.AppendLoad().Offered)
+		require.Equal(t, observations.LoadCount{Calls: 2, Samples: 4}, f.adapter.AppendLoad().Completed)
 		require.Zero(t, f.adapter.AppendLoad().Waiting)
 		require.Zero(t, f.adapter.AppendLoad().Inflight)
 	})

@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/hatracker"
 	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
 	"github.com/prometheus/prometheus/pp/go/storage/appender"
+	"github.com/prometheus/prometheus/pp/go/storage/appender/observations"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/pp/go/util"
@@ -31,7 +32,7 @@ type appendRequest struct {
 	incoming    *appender.IncomingData
 	state       *cppbridge.StateV2
 	commitToWal bool
-	observation appender.Observation
+	observation observations.Observation
 }
 
 // Adapter implements [storage.Queryable] and appends data to the active head.
@@ -51,7 +52,7 @@ type Adapter struct {
 	appendDuration        prometheus.Histogram
 	samplesAppended       prometheus.Counter
 	appendRecorders       appender.Recorders
-	appendObservations    *appender.Observations
+	appendObservations    *observations.Observations
 }
 
 // NewAdapter init new [Adapter].
@@ -92,7 +93,7 @@ func NewAdapter(
 			ConstLabels: prometheus.Labels{"type": "float"},
 		}),
 		appendRecorders:    appender.NewRecorders(registerer),
-		appendObservations: util.MustRegisterOrGet(registerer, appender.NewObservations(clock)),
+		appendObservations: util.MustRegisterOrGet(registerer, observations.NewObservations(clock)),
 	}
 	ar.hashdexLimits.Store(cppbridge.DefaultWALHashdexLimits())
 
@@ -126,7 +127,7 @@ func (ar *Adapter) AppendHashdex(
 }
 
 // AppendLoad returns a bounded in-process snapshot, without scraping Prometheus metrics.
-func (ar *Adapter) AppendLoad() appender.LoadSnapshot {
+func (ar *Adapter) AppendLoad() observations.LoadSnapshot {
 	return ar.appendObservations.Snapshot()
 }
 

@@ -1,4 +1,4 @@
-package appender_test
+package observations_test
 
 import (
 	"testing"
@@ -9,12 +9,12 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
-	"github.com/prometheus/prometheus/pp/go/storage/appender"
+	"github.com/prometheus/prometheus/pp/go/storage/appender/observations"
 )
 
 // BenchmarkObservationsCollect measures direct metric collection and channel draining.
 func BenchmarkObservationsCollect(b *testing.B) {
-	load := appender.NewObservations(clockwork.NewRealClock())
+	load := observations.NewObservations(clockwork.NewRealClock())
 	waiting := load.Begin()
 	waiting.SetSamples(7)
 	waiting.Wait()
@@ -47,7 +47,7 @@ func BenchmarkObservationsCollect(b *testing.B) {
 
 func TestAppendObservationsExportLiveCountersAndGauges(t *testing.T) {
 	clock := clockwork.NewFakeClockAt(time.Unix(0, 0))
-	load := appender.NewObservations(clock)
+	load := observations.NewObservations(clock)
 	registry := prometheus.NewRegistry()
 	require.NoError(t, registry.Register(load))
 	finished := load.Begin()

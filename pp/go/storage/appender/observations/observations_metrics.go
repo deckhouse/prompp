@@ -1,4 +1,4 @@
-package appender
+package observations
 
 import "github.com/prometheus/client_golang/prometheus"
 
