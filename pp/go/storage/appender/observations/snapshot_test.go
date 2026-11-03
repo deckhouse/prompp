@@ -1,10 +1,15 @@
 package observations
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jonboulle/clockwork"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -13,7 +18,7 @@ const snapshotHeadID = "snapshot-head"
 
 // snapshotClock allows a snapshot's observation time to advance on each clock read.
 type snapshotClock struct {
-	clockwork.Clock
+	*clockwork.FakeClock
 	now func() time.Time
 }
 
@@ -23,7 +28,7 @@ func (c *snapshotClock) Now() time.Time {
 		return c.now()
 	}
 
-	return c.Clock.Now()
+	return c.FakeClock.Now()
 }
 
 // SnapshotSuite arranges distinct stripes without depending on random stripe selection or GOMAXPROCS.
@@ -38,7 +43,7 @@ func TestSnapshotSuite(t *testing.T) {
 }
 
 func (s *SnapshotSuite) SetupTest() {
-	s.clock = &snapshotClock{Clock: clockwork.NewFakeClockAt(time.Unix(0, 0))}
+	s.clock = &snapshotClock{FakeClock: clockwork.NewFakeClockAt(time.Unix(0, 0))}
 	s.load = NewObservations(s.clock)
 	s.load.stripes = make([]observationStripe, 2)
 	s.load.stripeMask = 1
@@ -64,6 +69,118 @@ func (s *SnapshotSuite) TestAdmissionEpochIsSharedAcrossStripes() {
 		Inflight: 2, InflightSamples: 8,
 		HeadID: snapshotHeadID, Generation: 4, HeadEpoch: 1,
 	}, s.load.Snapshot())
+}
+
+func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		wait := make(chan struct{})
+		admit := make(chan struct{})
+		cancel := make(chan struct{})
+		finish := make(chan struct{})
+		startWaiting := sync.OnceFunc(func() { close(wait) })
+		startAdmission := sync.OnceFunc(func() { close(admit) })
+		startCancellation := sync.OnceFunc(func() { close(cancel) })
+		startFinish := sync.OnceFunc(func() { close(finish) })
+		samples := [...]uint64{2, 3, 5, 7}
+		s.load.stripeMask = 0
+		var workers sync.WaitGroup
+
+		defer func() {
+			startWaiting()
+			startAdmission()
+			startCancellation()
+			startFinish()
+			workers.Wait()
+		}()
+
+		for index := range 5 {
+			workers.Add(1)
+
+			go func() {
+				defer workers.Done()
+				call := s.load.Begin()
+
+				if index < len(samples) {
+					call.SetSamples(samples[index])
+				}
+
+				<-wait
+
+				if index >= 3 {
+					call.Reject()
+
+					return
+				}
+
+				call.Wait()
+
+				if index == 2 {
+					<-cancel
+					call.Finish(0, context.Canceled)
+
+					return
+				}
+
+				<-admit
+				call.Admit(snapshotHeadID, 4)
+				<-finish
+
+				if index == 1 {
+					call.Finish(99, errors.New("append failed"))
+
+					return
+				}
+
+				call.Finish(1, nil)
+			}()
+		}
+
+		// Act
+		synctest.Wait()
+		expected := LoadSnapshot{Offered: LoadCount{Calls: 5, Samples: 17}, Preparing: 5}
+
+		// Assert
+		require.Equal(t, expected, s.load.Snapshot())
+		s.clock.Advance(1250 * time.Millisecond)
+		startWaiting()
+		synctest.Wait()
+		expected.Preparing = 0
+		expected.Waiting, expected.WaitingSamples = 3, 10
+		expected.Rejected, expected.UnknownSamples = LoadCount{Calls: 2, Samples: 7}, 1
+		require.Equal(t, expected, s.load.Snapshot())
+
+		s.clock.Advance(2500 * time.Millisecond)
+		expected.WaitingSeconds = 7.5
+		require.Equal(t, expected, s.load.Snapshot())
+
+		startAdmission()
+		synctest.Wait()
+		expected.Waiting, expected.WaitingSamples = 1, 5
+		expected.Inflight, expected.InflightSamples = 2, 5
+		expected.Admitted = LoadCount{Calls: 2, Samples: 5}
+		expected.HeadID, expected.Generation, expected.HeadEpoch = snapshotHeadID, 4, 1
+		require.Equal(t, expected, s.load.Snapshot())
+
+		s.clock.Advance(3250 * time.Millisecond)
+		expected.WaitingSeconds = 10.75
+		expected.InflightSeconds = 6.5
+		require.Equal(t, expected, s.load.Snapshot())
+
+		startCancellation()
+		synctest.Wait()
+		expected.Waiting, expected.WaitingSamples = 0, 0
+		expected.Canceled = LoadCount{Calls: 1, Samples: 5}
+		require.Equal(t, expected, s.load.Snapshot())
+
+		startFinish()
+		workers.Wait()
+		s.clock.Advance(time.Second)
+		expected.Inflight, expected.InflightSamples = 0, 0
+		expected.Completed, expected.AcceptedSamples = LoadCount{Calls: 1, Samples: 2}, 1
+		expected.Failed = LoadCount{Calls: 1, Samples: 3}
+		require.Equal(t, expected, s.load.Snapshot())
+	})
 }
 
 func (s *SnapshotSuite) TestHeadIdentityChangeIncrementsEpochWithoutGenerationChange() {

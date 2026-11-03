@@ -100,10 +100,15 @@ func (s *ObservationsSuite) TestConcurrentSnapshotsPreserveLifecycleTotals() {
 				load := s.load.Snapshot()
 				accounted := load.Preparing + load.Waiting + load.Inflight +
 					load.Completed.Calls + load.Rejected.Calls + load.Canceled.Calls + load.Failed.Calls
+				accountedSamples := load.WaitingSamples + load.InflightSamples + load.Completed.Samples
 
 				if load.Offered.Calls != accounted || load.Admitted.Calls != load.Inflight+load.Completed.Calls ||
 					load.Admitted.Samples != load.InflightSamples+load.Completed.Samples ||
-					load.AcceptedSamples != 2*load.Completed.Calls || load.HeadEpoch != 1 {
+					load.WaitingSamples != 3*load.Waiting || load.InflightSamples != 3*load.Inflight ||
+					load.Completed.Samples != 3*load.Completed.Calls || load.Offered.Samples < accountedSamples ||
+					load.Offered.Samples > accountedSamples+3*load.Preparing || load.UnknownSamples != 0 ||
+					load.AcceptedSamples != 2*load.Completed.Calls || load.HeadEpoch != 1 ||
+					load.HeadID != observationsTestHeadID || load.Generation != 4 {
 					return fmt.Errorf("incoherent lifecycle snapshot: %+v", load)
 				}
 			}
