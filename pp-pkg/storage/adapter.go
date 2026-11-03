@@ -26,13 +26,21 @@ import (
 
 var _ storage.Storage = (*Adapter)(nil)
 
-// Adapter for implementing the [Queryable] interface and append data.
+// appendRequest carries decoded data and its observation into the common active-head append path.
+type appendRequest struct {
+	incoming    *appender.IncomingData
+	state       *cppbridge.StateV2
+	commitToWal bool
+	observation appender.Observation
+}
+
+// Adapter implements [storage.Queryable] and appends data to the active head.
 type Adapter struct {
 	proxy                 *pp_storage.Proxy
 	builder               *pp_storage.Builder
 	haTracker             *hatracker.HighAvailabilityTracker
 	hashdexFactory        cppbridge.HashdexFactory
-	hashdexLimits         atomic.Value // stores cppbridge.WALHashdexLimits
+	hashdexLimits         atomic.Value // stores [cppbridge.WALHashdexLimits]
 	transparentState      *cppbridge.StateV2
 	mergeOutOfOrderChunks func()
 	scrapeInterval        atomic.Int64
@@ -43,6 +51,7 @@ type Adapter struct {
 	appendDuration        prometheus.Histogram
 	samplesAppended       prometheus.Counter
 	appendRecorders       appender.Recorders
+	appendObservations    *appender.Observations
 }
 
 // NewAdapter init new [Adapter].
@@ -80,150 +89,118 @@ func NewAdapter(
 			Help:        "Total number of appended samples.",
 			ConstLabels: prometheus.Labels{"type": "float"},
 		}),
-		appendRecorders: appender.NewRecorders(registerer),
+		appendRecorders:    appender.NewRecorders(registerer),
+		appendObservations: util.MustRegisterOrGet(registerer, appender.NewObservations(clock)),
 	}
 	ar.hashdexLimits.Store(cppbridge.DefaultWALHashdexLimits())
+
 	return ar
 }
 
-// AppendHashdex append incoming [cppbridge.HashdexContent] to [Head].
-func (ar *Adapter) AppendHashdex(
-	ctx context.Context,
-	hashdex cppbridge.ShardedData,
-	state *cppbridge.StateV2,
-	commitToWal bool,
-) (stats cppbridge.RelabelerStats, err error) {
-	if ar.haTracker.IsDrop(hashdex.Cluster(), hashdex.Replica()) {
-		return cppbridge.RelabelerStats{}, nil
-	}
-
-	lap := ar.appendRecorders.Stages.Start()
-	err = ar.proxy.With(ctx, func(h *pp_storage.Head) error {
-		lap.Mark(appender.StageSemaphoreWait)
-		var appendError error
-		stats, appendError = appender.New(
-			h,
-			services.CFViaRangeByMask,
-			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-		).Append(
-			ctx,
-			&appender.IncomingData{Hashdex: hashdex},
-			state,
-			commitToWal,
-		)
-
-		return appendError
-	})
-
-	ar.appendDuration.Observe(lap.SinceMicroseconds())
-	ar.samplesAppended.Add(float64(stats.SamplesAdded))
-
-	return stats, err
-}
-
-// AppendGoHeadHashdex append GoHeadHashdex data to [Head].
+// AppendGoHeadHashdex appends a rule transaction to the active head, accounting only this final append.
 func (ar *Adapter) AppendGoHeadHashdex(
 	ctx context.Context,
 	hashdex *cppbridge.WALGoHeadHashdex,
 	state *cppbridge.StateV2,
 	commitToWal bool,
-) (stats cppbridge.RelabelerStats, err error) {
+) (cppbridge.RelabelerStats, error) {
 	return ar.AppendHashdex(ctx, hashdex, state, commitToWal)
 }
 
-// AppendSnappyProtobuf append compressed via snappy Protobuf data to [Head].
+// AppendHashdex appends already decoded scrape or WAL input to the active head.
+func (ar *Adapter) AppendHashdex(
+	ctx context.Context,
+	hashdex cppbridge.ShardedData,
+	state *cppbridge.StateV2,
+	commitToWal bool,
+) (cppbridge.RelabelerStats, error) {
+	observation := ar.appendObservations.Begin()
+	observation.SetSamples(hashdex.SamplesCount())
+
+	return ar.append(ctx, appendRequest{
+		incoming: &appender.IncomingData{Hashdex: hashdex}, state: state,
+		commitToWal: commitToWal, observation: observation,
+	})
+}
+
+// AppendLoad returns a bounded in-process snapshot, without scraping Prometheus metrics.
+func (ar *Adapter) AppendLoad() appender.LoadSnapshot {
+	return ar.appendObservations.Snapshot()
+}
+
+// AppendSnappyProtobuf appends remote-write input, counting invalid payloads separately from completion.
 func (ar *Adapter) AppendSnappyProtobuf(
 	ctx context.Context,
 	compressedData model.ProtobufData,
 	state *cppbridge.StateV2,
 	commitToWal bool,
 ) error {
+	observation := ar.appendObservations.Begin()
 	hx, err := cppbridge.NewWALSnappyProtobufHashdex(
-		compressedData.Bytes(),
-		ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits),
+		compressedData.Bytes(), ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits),
 	)
 	compressedData.Destroy()
+
 	if err != nil {
+		observation.Reject()
+
 		return err
 	}
 
-	if ar.haTracker.IsDrop(hx.Cluster(), hx.Replica()) {
-		return nil
-	}
-
-	var floatsAppended float64
-	lap := ar.appendRecorders.Stages.Start()
-	errAppend := ar.proxy.With(ctx, func(h *pp_storage.Head) error {
-		lap.Mark(appender.StageSemaphoreWait)
-		stats, err := appender.New(
-			h,
-			services.CFViaRangeByMask,
-			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-		).Append(
-			ctx,
-			&appender.IncomingData{Hashdex: hx},
-			state,
-			commitToWal,
-		)
-		floatsAppended = float64(stats.SamplesAdded)
-
-		return err
+	observation.SetSamples(hx.SamplesCount())
+	_, err = ar.append(ctx, appendRequest{
+		incoming: &appender.IncomingData{Hashdex: hx}, state: state,
+		commitToWal: commitToWal, observation: observation,
 	})
 
-	ar.appendDuration.Observe(lap.SinceMicroseconds())
-	ar.samplesAppended.Add(floatsAppended)
-
-	return errAppend
+	return err
 }
 
-// AppendTimeSeries append TimeSeries data to [Head].
+// AppendTimeSeries appends Go input from OTLP, scrape or rules to the active head.
 func (ar *Adapter) AppendTimeSeries(
 	ctx context.Context,
 	data model.TimeSeriesBatch,
 	state *cppbridge.StateV2,
 	commitToWal bool,
-) (stats cppbridge.RelabelerStats, err error) {
-	hx, err := ar.hashdexFactory.GoModel(data.TimeSeries(), ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits))
+) (cppbridge.RelabelerStats, error) {
+	observation := ar.appendObservations.Begin()
+	series := data.TimeSeries()
+	observation.SetSamples(uint64(len(series)))
+	hx, err := ar.hashdexFactory.GoModel(series, ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits))
 	if err != nil {
 		data.Destroy()
-		return stats, err
+		observation.Reject()
+
+		return cppbridge.RelabelerStats{}, err
 	}
 
-	if ar.haTracker.IsDrop(hx.Cluster(), hx.Replica()) {
-		data.Destroy()
-		return stats, nil
-	}
-
-	lap := ar.appendRecorders.Stages.Start()
-	_ = ar.proxy.With(ctx, func(h *pp_storage.Head) error {
-		lap.Mark(appender.StageSemaphoreWait)
-		stats, err = appender.New(
-			h,
-			services.CFViaRangeByMask,
-			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-		).Append(
-			ctx,
-			&appender.IncomingData{Hashdex: hx, Data: data},
-			state,
-			commitToWal,
-		)
-
-		return nil
+	return ar.append(ctx, appendRequest{
+		incoming: &appender.IncomingData{Hashdex: hx, Data: data}, state: state,
+		commitToWal: commitToWal, observation: observation,
 	})
-
-	ar.appendDuration.Observe(lap.SinceMicroseconds())
-	ar.samplesAppended.Add(float64(stats.SamplesAdded))
-
-	return stats, err
 }
 
-// Appender create a new [storage.Appender] for [Head].
+// Appender creates a new [storage.Appender] for [pp_storage.Head].
 func (ar *Adapter) Appender(ctx context.Context) storage.Appender {
 	return newTimeSeriesAppender(ctx, ar, ar.transparentState)
 }
 
-// BatchStorage creates a new [storage.BatchStorage] for appending time series data to [TransactionHead]
-// and reading appended series data.
+// ApplyConfig updates hashdex limits from the global config.
+// Label limit fields follow the same 0 = no limit semantics as scrape config.
+func (ar *Adapter) ApplyConfig(cfg *config.Config) error {
+	limits := cppbridge.WALHashdexLimits{
+		MaxLabelNamesPerTimeseries: uint32(cfg.GlobalConfig.LabelLimit),            // #nosec G115 // no overflow
+		MaxLabelNameLength:         uint32(cfg.GlobalConfig.LabelNameLengthLimit),  // #nosec G115 // no overflow
+		MaxLabelValueLength:        uint32(cfg.GlobalConfig.LabelValueLengthLimit), // #nosec G115 // no overflow
+	}
+	ar.hashdexLimits.Store(limits)
+	ar.scrapeInterval.Store(int64(cfg.GlobalConfig.ScrapeInterval / 1e6)) // ns to ms
+
+	return nil
+}
+
+// BatchStorage creates a new [storage.BatchStorage] for appending time series data
+// to [pp_storage.TransactionHead] and reading appended series data.
 func (ar *Adapter) BatchStorage() storage.BatchStorage {
 	return NewBatchStorage(
 		ar.hashdexFactory,
@@ -239,6 +216,7 @@ func (ar *Adapter) BatchStorage() storage.BatchStorage {
 func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
 	queriers := make([]storage.ChunkQuerier, 0, 1) //revive:disable-line:add-constant // the best way
 	ahead := ar.proxy.Get()
+
 	if !headIsOutOfQueryRange(ahead, mint, maxt) {
 		queriers = append(
 			queriers,
@@ -268,23 +246,11 @@ func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) 
 	), nil
 }
 
-// ApplyConfig updates hashdex limits from the global config.
-// Label limit fields follow the same 0 = no limit semantics as scrape config.
-func (ar *Adapter) ApplyConfig(cfg *config.Config) error {
-	limits := cppbridge.WALHashdexLimits{
-		MaxLabelNamesPerTimeseries: uint32(cfg.GlobalConfig.LabelLimit),            // #nosec G115 // no overflow
-		MaxLabelNameLength:         uint32(cfg.GlobalConfig.LabelNameLengthLimit),  // #nosec G115 // no overflow
-		MaxLabelValueLength:        uint32(cfg.GlobalConfig.LabelValueLengthLimit), // #nosec G115 // no overflow
-	}
-	ar.hashdexLimits.Store(limits)
-	ar.scrapeInterval.Store(int64(cfg.GlobalConfig.ScrapeInterval / 1e6)) // ns to ms
-	return nil
-}
-
 // Close closes the storage and all its underlying resources.
 // Implements the [storage.Storage] interface.
 func (ar *Adapter) Close() error {
 	ar.haTracker.Destroy()
+
 	return nil
 }
 
@@ -292,6 +258,7 @@ func (ar *Adapter) Close() error {
 func (ar *Adapter) HeadQuerier(mint, maxt int64) (storage.Querier, error) {
 	ahead := ar.proxy.Get()
 	aTimeInterval := headTimeInterval(ahead)
+
 	return querier.NewQuerier(
 		ahead,
 		querier.NewNoOpShardedDeduplicator,
@@ -303,7 +270,7 @@ func (ar *Adapter) HeadQuerier(mint, maxt int64) (storage.Querier, error) {
 	), nil
 }
 
-// HeadStatus returns stats of Head.
+// HeadStatus returns stats of [pp_storage.Head].
 func (ar *Adapter) HeadStatus(ctx context.Context, limit int) (*querier.HeadStatus, error) {
 	return querier.QueryHeadStatus(ctx, ar.proxy.Get(), limit)
 }
@@ -324,6 +291,7 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 	queriers := make([]storage.Querier, 0, 1) //revive:disable-line:add-constant // the best way
 	ahead := ar.proxy.Get()
 	aTimeInterval := headTimeInterval(ahead)
+
 	if activeHeadIsInQueryRange(aTimeInterval, mint, maxt) {
 		queriers = append(
 			queriers,
@@ -345,6 +313,7 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 		}
 
 		timeInterval := headTimeInterval(head)
+
 		if mint > timeInterval.MaxT || maxt < timeInterval.MinT {
 			continue
 		}
@@ -372,16 +341,45 @@ func (*Adapter) StartTime() (int64, error) {
 	return math.MaxInt64, nil
 }
 
-// headIsOutOfQueryRange reports whether the [pp_storage.Head] holds no data for the [mint, maxt]
-// query range.
-//
-// headTimeInterval obtains the bounds of every shard whose cached interval is unknown, computing them
-// from the data storage, so the interval here is never a guess. An invalid interval therefore means the
-// head holds no data at all, and the comparison below puts such a head out of every query range.
-func headIsOutOfQueryRange(head *pp_storage.Head, mint, maxt int64) bool {
-	timeInterval := headTimeInterval(head)
+// append filters HA replicas, waits for active-head admission and records the append outcome.
+// It releases any input not consumed by the appender.
+func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cppbridge.RelabelerStats, err error) {
+	defer func() {
+		if request.incoming.Hashdex != nil {
+			request.incoming.Destroy()
+		}
+	}()
 
-	return mint > timeInterval.MaxT || maxt < timeInterval.MinT
+	if ar.haTracker.IsDrop(request.incoming.Hashdex.Cluster(), request.incoming.Hashdex.Replica()) {
+		request.observation.Reject()
+
+		return stats, nil
+	}
+
+	lap := ar.appendRecorders.Stages.Start()
+	request.observation.Wait()
+	admitted := false
+	err = ar.proxy.With(ctx, func(h *pp_storage.Head) error {
+		admitted = true
+		request.observation.Admit(h.ID(), h.Generation())
+		lap.Mark(appender.StageSemaphoreWait)
+		var appendErr error
+		stats, appendErr = appender.New(
+			h, services.CFViaRangeByMask, appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
+		).Append(ctx, request.incoming, request.state, request.commitToWal)
+		request.observation.Finish(uint64(stats.SamplesAdded), appendErr)
+
+		return appendErr
+	})
+
+	if !admitted {
+		request.observation.Finish(0, err)
+	}
+
+	ar.appendDuration.Observe(lap.SinceMicroseconds())
+	ar.samplesAppended.Add(float64(stats.SamplesAdded))
+
+	return stats, err
 }
 
 // activeHeadIsInQueryRange reports whether the active head can hold data for the [mint, maxt]
@@ -399,9 +397,22 @@ func activeHeadIsInQueryRange(timeInterval cppbridge.TimeInterval, mint, maxt in
 	return mint <= timeInterval.MaxT && maxt >= timeInterval.MinT
 }
 
+// headIsOutOfQueryRange reports whether the [pp_storage.Head] holds no data for the [mint, maxt]
+// query range.
+//
+// [headTimeInterval] obtains the bounds of every shard whose cached interval is unknown, computing them
+// from the data storage, so the interval here is never a guess. An invalid interval therefore means the
+// head holds no data at all, and the comparison below puts such a head out of every query range.
+func headIsOutOfQueryRange(head *pp_storage.Head, mint, maxt int64) bool {
+	timeInterval := headTimeInterval(head)
+
+	return mint > timeInterval.MaxT || maxt < timeInterval.MinT
+}
+
 // headTimeInterval returns [cppbridge.TimeInterval] from [pp_storage.Head].
 func headTimeInterval(head *pp_storage.Head) cppbridge.TimeInterval {
 	timeInterval := cppbridge.NewInvalidTimeInterval()
+
 	for _, shard := range head.Shards() {
 		interval := shard.TimeInterval(false)
 		timeInterval.MinT = min(interval.MinT, timeInterval.MinT)
