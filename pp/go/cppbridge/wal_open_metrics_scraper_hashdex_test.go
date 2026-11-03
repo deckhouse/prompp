@@ -21,6 +21,30 @@ func (s *OpenMetricsScraperHashdexSuite) SetupTest() {
 	s.hasdex = cppbridge.NewOpenMetricsScraperHashdex()
 }
 
+func (s *OpenMetricsScraperHashdexSuite) TestSamplesCountOnReuse() {
+	s.Equal(uint64(0), s.hasdex.SamplesCount())
+
+	_, err := s.hasdex.Parse([]byte("first 1\nsecond 2\n# EOF\n"), 1)
+	s.Require().NoError(err)
+	s.Equal(uint64(2), s.hasdex.SamplesCount())
+
+	_, err = s.hasdex.Parse([]byte("third 3\n# EOF\n"), 1)
+	s.Require().NoError(err)
+	s.Equal(uint64(1), s.hasdex.SamplesCount())
+
+	_, err = s.hasdex.Parse([]byte("\xff"), 1)
+	s.Require().ErrorIs(err, cppbridge.ErrScraperInvalidUtf8)
+	s.Equal(uint64(0), s.hasdex.SamplesCount())
+
+	_, err = s.hasdex.Parse([]byte("fourth 4\n# EOF\n"), 1)
+	s.Require().NoError(err)
+	s.Equal(uint64(1), s.hasdex.SamplesCount())
+
+	_, err = s.hasdex.Parse([]byte("# EOF\n"), 1)
+	s.Require().NoError(err)
+	s.Equal(uint64(0), s.hasdex.SamplesCount())
+}
+
 func (s *OpenMetricsScraperHashdexSuite) TestParseOk() {
 	// Arrange
 	input := `# HELP go_gc_duration_seconds A summary of the GC invocation durations.

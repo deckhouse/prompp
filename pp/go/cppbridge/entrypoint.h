@@ -2574,6 +2574,18 @@ extern "C" {
 void prompp_wal_hashdex_dtor(void* args);
 
 /**
+ * @brief Get the number of input samples before relabeling.
+ *
+ * @param args {
+ *     hashdex uintptr
+ * }
+ * @param res {
+ *     samples_count uint64
+ * }
+ */
+void prompp_wal_hashdex_samples_count(void* args, void* res);
+
+/**
  * @brief Construct a new WAL Hashdex
  *
  * @param args { // limits for incoming data

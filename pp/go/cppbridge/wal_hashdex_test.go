@@ -186,6 +186,41 @@ func (s *HashdexSuite) TestHashdexWithVeryHardLimitsOnTimeseries() {
 	_ = h
 }
 
+func (s *HashdexSuite) TestSamplesCount() {
+	h, err := cppbridge.NewWALSnappyProtobufHashdex(
+		snappy.Encode(nil, s.makeData(1)), cppbridge.DefaultWALHashdexLimits(),
+	)
+	s.Require().NoError(err)
+	s.Equal(uint64(2), h.SamplesCount())
+	s.Equal(uint64(2), h.SamplesCount())
+
+	enc := cppbridge.NewWALEncoder(0, 0)
+	_, segment, err := enc.Encode(s.baseCtx, h)
+	s.Require().NoError(err)
+	payload, err := framestest.ReadPayload(segment)
+	s.Require().NoError(err)
+
+	dec := cppbridge.NewWALDecoder(cppbridge.EncodersVersion())
+	decoded, err := dec.DecodeToHashdex(s.baseCtx, payload)
+	s.Require().NoError(err)
+	s.Equal(uint64(2), decoded.ShardedData().SamplesCount())
+
+	decWithInjection := cppbridge.NewWALDecoder(cppbridge.EncodersVersion())
+	decodedWithInjection, err := decWithInjection.DecodeToHashdexWithMetricInjection(
+		s.baseCtx, payload, &cppbridge.MetaInjection{
+			Now: 1000000000, SentAt: 1000000000, AgentUUID: "agent", Hostname: "host",
+		},
+	)
+	s.Require().NoError(err)
+	s.Equal(uint64(5), decodedWithInjection.ShardedData().SamplesCount())
+
+	empty, err := cppbridge.NewWALSnappyProtobufHashdex(
+		snappy.Encode(nil, nil), cppbridge.DefaultWALHashdexLimits(),
+	)
+	s.Require().NoError(err)
+	s.Equal(uint64(0), empty.SamplesCount())
+}
+
 func (s *HashdexSuite) TestSnappyProtobufHashdex() {
 	wr := &prompb.WriteRequest{
 		Timeseries: []prompb.TimeSeries{
@@ -428,6 +463,7 @@ func (s *GoModelHashdexTestSuite) TestHappyPath() {
 	testData := s.makeTestData(limits, 1000)
 	hdx, err := cppbridge.NewWALGoModelHashdex(limits, testData)
 	s.Require().NoError(err)
+	s.Equal(uint64(len(testData)), hdx.SamplesCount())
 
 	segStat, err := enc.Add(s.ctx, hdx)
 	s.Require().NoError(err)

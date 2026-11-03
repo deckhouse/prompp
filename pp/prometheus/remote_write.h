@@ -213,9 +213,9 @@ PROMPP_ALWAYS_INLINE void read_timeseries_without_samples(ProtobufReader&& pb_ti
 }
 
 template <class ProtobufReader, class LabelSet>
-PROMPP_ALWAYS_INLINE bool read_timeseries_label_set(ProtobufReader&& pb_timeseries, LabelSet& label_set, const PbLabelSetMemoryLimits& limits) {
+PROMPP_ALWAYS_INLINE uint64_t read_timeseries_label_set(ProtobufReader&& pb_timeseries, LabelSet& label_set, const PbLabelSetMemoryLimits& limits) {
   size_t current_message_n = 0;
-  bool has_samples = false;
+  uint64_t samples_count = 0;
   while (pb_timeseries.next()) {
     switch (pb_timeseries.tag()) {
       case 1: {  // label
@@ -238,7 +238,7 @@ PROMPP_ALWAYS_INLINE bool read_timeseries_label_set(ProtobufReader&& pb_timeseri
       } break;
 
       case 2:  // sample
-        has_samples = true;
+        ++samples_count;
         pb_timeseries.skip();
         break;
 
@@ -251,7 +251,7 @@ PROMPP_ALWAYS_INLINE bool read_timeseries_label_set(ProtobufReader&& pb_timeseri
     throw BareBones::Exception(0x68997b7d2e49de1e, "Protobuf message has an empty label set, can't read timeseries");
   }
 
-  return has_samples;
+  return samples_count;
 }
 
 template <class Timeseries, class Hashdex, class ProtobufReader>

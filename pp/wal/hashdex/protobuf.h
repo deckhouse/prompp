@@ -61,6 +61,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
   };
 
   [[nodiscard]] PROMPP_ALWAYS_INLINE const auto& floats() const noexcept { return floats_; }
+  [[nodiscard]] PROMPP_ALWAYS_INLINE uint64_t samples_count() const noexcept { return samples_count_; }
   [[nodiscard]] PROMPP_ALWAYS_INLINE const auto& metadata() const noexcept { return metadata_; }
 
  private:
@@ -81,6 +82,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
   std::string protobuf_;
   BareBones::Vector<Item> floats_;
   BareBones::Vector<Metadata> metadata_;
+  uint64_t samples_count_{};
   const Prometheus::RemoteWrite::PbLabelSetMemoryLimits limits_{};
   Primitives::LabelViewSet label_set_;
 
@@ -89,9 +91,9 @@ class Protobuf : public Prometheus::hashdex::Abstract {
       throw BareBones::Exception(0xdedb5b24d946cc4d, "Max Timeseries count limit exceeded");
     }
     auto pb_view = pb.get_view();
-    bool has_samples = read_timeseries_label_set(protozero::pbf_reader{pb_view}, label_set_, limits_);
+    const auto samples_count = read_timeseries_label_set(protozero::pbf_reader{pb_view}, label_set_, limits_);
 
-    if (!has_samples) [[unlikely]] {
+    if (samples_count == 0) [[unlikely]] {
       if (skip_no_samples_series) [[unlikely]] {
         label_set_.clear();
         return;
@@ -105,6 +107,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
     }
 
     floats_.emplace_back(hash_value(label_set_), pb_view);
+    samples_count_ += samples_count;
 
     label_set_.clear();
   }

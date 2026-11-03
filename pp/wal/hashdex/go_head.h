@@ -71,18 +71,26 @@ class GoHead : public Prometheus::hashdex::Abstract {
       data_storage_ = data_storage;
 
       hashes_.clear();
+      samples_count_ = 0;
       hashes_.reserve(lss->next_item_index());
       for (uint32_t ls_id = 0, max_ls_id = lss->next_item_index(); ls_id < max_ls_id; ++ls_id) {
         hashes_.emplace_back(Primitives::hash::hash_of_label_set((*lss)[ls_id]));
+        for (const auto& data : data_storage->chunks(ls_id)) {
+          if (!data.chunk().is_empty()) {
+            samples_count_ += series_data::Decoder::get_samples_count(*data_storage, data.chunk());
+          }
+        }
       }
     }
 
     [[nodiscard]] PROMPP_ALWAYS_INLINE size_t size() const noexcept { return hashes_.size(); }
+    [[nodiscard]] PROMPP_ALWAYS_INLINE uint64_t samples_count() const noexcept { return samples_count_; }
     [[nodiscard]] PROMPP_ALWAYS_INLINE Iterator begin() const noexcept { return Iterator{&hashes_, lss_, data_storage_}; }
     [[nodiscard]] PROMPP_ALWAYS_INLINE static IteratorSentinel end() noexcept { return {}; }
 
    private:
     Hashes hashes_;
+    uint64_t samples_count_{};
     const Lss* lss_{};
     const DataStorage* data_storage_{};
   };
@@ -95,6 +103,7 @@ class GoHead : public Prometheus::hashdex::Abstract {
   }
 
   [[nodiscard]] PROMPP_ALWAYS_INLINE const auto& floats() const noexcept { return floats_; }
+  [[nodiscard]] PROMPP_ALWAYS_INLINE uint64_t samples_count() const noexcept { return floats_.samples_count(); }
   [[nodiscard]] static PROMPP_ALWAYS_INLINE auto metadata() noexcept {
     struct Stub {};
     return Stub{};

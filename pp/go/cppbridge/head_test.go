@@ -109,6 +109,23 @@ func (s *HeadSuite) TestChunkRecoderWithBatchIterator() {
 	}, chunk4)
 }
 
+func (s *HeadSuite) TestGoHeadHashdexSamplesCount() {
+	s.dataStorage = cppbridge.NewDataStorage(false, false)
+	s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", "1").Build())
+	s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", "2").Build())
+
+	for timestamp := int64(1); timestamp <= 300; timestamp++ {
+		s.dataStorage.Encode(0, timestamp, 1.0)
+	}
+
+	s.dataStorage.Encode(0, 0, 2.0)
+	s.dataStorage.Encode(1, 1, 3.0)
+
+	hashdex := cppbridge.NewGoHeadHashdex(s.lss, s.dataStorage)
+	s.Equal(uint64(302), hashdex.SamplesCount())
+	s.Equal(uint64(302), hashdex.SamplesCount())
+}
+
 func (s *HeadSuite) TestSerializedChunkRecoder() {
 	// Arrange
 	s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", "1").Build())

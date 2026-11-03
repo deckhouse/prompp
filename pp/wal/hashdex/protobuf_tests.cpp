@@ -6,6 +6,7 @@
 
 #include "primitives/label_set.h"
 #include "primitives/sample.h"
+#include "third_party/protozero/buffer_string.hpp"
 
 namespace {
 
@@ -82,6 +83,27 @@ TEST(ProtobufNoSamples, DoesNotThrowWhenSkippingTimeseriesWithNoSamples) {
   // Act & Assert
   EXPECT_NO_THROW(hashdex.presharding(protobuf, true));
   EXPECT_TRUE(get_floats(hashdex).empty());
+  EXPECT_EQ(0U, hashdex.samples_count());
+}
+
+TEST(ProtobufSamplesCount, CountsSamplesRatherThanSeries) {
+  // Arrange
+  PromPP::WAL::hashdex::Protobuf hashdex;
+  std::string protobuf;
+  {
+    protozero::basic_pbf_writer<std::string> writer(protobuf);
+    PromPP::Prometheus::RemoteWrite::write_timeseries(
+        writer, PromPP::Primitives::TimeseriesSemiview{LabelViewSet{{"job", "first"}}, BareBones::Vector{Sample(1, 1.0), Sample(2, 2.0)}});
+    PromPP::Prometheus::RemoteWrite::write_timeseries(
+        writer, PromPP::Primitives::TimeseriesSemiview{LabelViewSet{{"job", "second"}}, BareBones::Vector{Sample(3, 3.0)}});
+  }
+
+  // Act
+  hashdex.presharding(protobuf, false);
+
+  // Assert
+  EXPECT_EQ(2U, hashdex.floats().size());
+  EXPECT_EQ(3U, hashdex.samples_count());
 }
 
 }  // namespace

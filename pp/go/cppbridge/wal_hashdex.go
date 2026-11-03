@@ -13,9 +13,18 @@ import (
 
 // ShardedData - array of structures with (*LabelSet, timestamp, value, LSHash).
 type ShardedData interface {
+	// Cluster returns the HA cluster label value, or an empty string if none is available.
 	Cluster() string
+
+	// Replica returns the HA replica label value, or an empty string if none is available.
 	Replica() string
 
+	// SamplesCount returns the number of input samples before relabeling.
+	SamplesCount() uint64
+
+	// RangeMetadata calls f sequentially for each available metadata entry.
+	// Iteration stops when f returns false.
+	// Implementations that do not support metadata traversal may panic.
 	RangeMetadata(f func(metadata WALScraperHashdexMetadata) bool)
 }
 
@@ -128,6 +137,14 @@ func (h *WALProtobufHashdex) RangeMetadata(f func(metadata WALScraperHashdexMeta
 	freeBytes(*(*[]byte)(unsafe.Pointer(&mds)))
 }
 
+// SamplesCount returns the number of input samples before relabeling.
+func (h *WALProtobufHashdex) SamplesCount() uint64 {
+	count := walHashdexSamplesCount(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return count
+}
+
 // WALGoModelHashdex - Go wrapper for PromPP::WAL::GoModelHashdex..
 type WALGoModelHashdex struct {
 	hashdex uintptr
@@ -154,6 +171,14 @@ func (h *WALGoModelHashdex) Cluster() string {
 // Replica - get Replica name.
 func (h *WALGoModelHashdex) Replica() string {
 	return strings.Clone(h.replica)
+}
+
+// SamplesCount returns the number of input samples before relabeling.
+func (h *WALGoModelHashdex) SamplesCount() uint64 {
+	count := walHashdexSamplesCount(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return count
 }
 
 // NewWALGoModelHashdex - init new GoModelHashdex with limits.
@@ -233,6 +258,14 @@ func (h *WALBasicDecoderHashdex) Cluster() string {
 // Replica get Replica name.
 func (h *WALBasicDecoderHashdex) Replica() string {
 	return strings.Clone(h.replica)
+}
+
+// SamplesCount returns the number of input samples before relabeling, including injected metrics.
+func (h *WALBasicDecoderHashdex) SamplesCount() uint64 {
+	count := walHashdexSamplesCount(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return count
 }
 
 // cptr pointer to underlying c++ object.
@@ -355,6 +388,14 @@ func (*WALPrometheusScraperHashdex) Replica() string {
 	return ""
 }
 
+// SamplesCount returns the number of samples in the most recent parse, including a partial parse on error.
+func (h *WALPrometheusScraperHashdex) SamplesCount() uint64 {
+	count := walHashdexSamplesCount(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return count
+}
+
 // cptr pointer to underlying c++ object.
 func (h *WALPrometheusScraperHashdex) cptr() uintptr {
 	return h.hashdex
@@ -411,6 +452,14 @@ func (*WALOpenMetricsScraperHashdex) Replica() string {
 	return ""
 }
 
+// SamplesCount returns the number of samples in the most recent parse, including a partial parse on error.
+func (h *WALOpenMetricsScraperHashdex) SamplesCount() uint64 {
+	count := walHashdexSamplesCount(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return count
+}
+
 // cptr pointer to underlying c++ object.
 func (h *WALOpenMetricsScraperHashdex) cptr() uintptr {
 	return h.hashdex
@@ -438,6 +487,14 @@ func (h *WALGoHeadHashdex) cptr() uintptr {
 }
 
 func (h *WALGoHeadHashdex) RangeMetadata(func(metadata WALScraperHashdexMetadata) bool) {
+}
+
+// SamplesCount returns the number of input samples captured at presharding, before relabeling.
+func (h *WALGoHeadHashdex) SamplesCount() uint64 {
+	count := walHashdexSamplesCount(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return count
 }
 
 func NewGoHeadHashdex(lss *LabelSetStorage, dataStorage *DataStorage) *WALGoHeadHashdex {
