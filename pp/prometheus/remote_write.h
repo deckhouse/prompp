@@ -213,9 +213,9 @@ PROMPP_ALWAYS_INLINE void read_timeseries_without_samples(ProtobufReader&& pb_ti
 }
 
 template <class ProtobufReader, class LabelSet>
-PROMPP_ALWAYS_INLINE uint64_t read_timeseries_label_set(ProtobufReader&& pb_timeseries, LabelSet& label_set, const PbLabelSetMemoryLimits& limits) {
+PROMPP_ALWAYS_INLINE uint32_t read_timeseries_label_set(ProtobufReader&& pb_timeseries, LabelSet& label_set, const PbLabelSetMemoryLimits& limits) {
   size_t current_message_n = 0;
-  uint64_t samples_count = 0;
+  uint32_t samples_count = 0;
   while (pb_timeseries.next()) {
     switch (pb_timeseries.tag()) {
       case 1: {  // label

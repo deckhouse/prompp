@@ -109,7 +109,7 @@ func (s *HeadSuite) TestChunkRecoderWithBatchIterator() {
 	}, chunk4)
 }
 
-func (s *HeadSuite) TestGoHeadHashdexSamplesCount() {
+func (s *HeadSuite) TestGoHeadHashdexInputSize() {
 	s.dataStorage = cppbridge.NewDataStorage(false, false)
 	s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", "1").Build())
 	s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", "2").Build())
@@ -123,8 +123,8 @@ func (s *HeadSuite) TestGoHeadHashdexSamplesCount() {
 	s.dataStorage.Encode(1, 1, 3.0)
 
 	hashdex := cppbridge.NewGoHeadHashdex(s.lss, s.dataStorage)
-	s.Equal(uint64(302), hashdex.SamplesCount())
-	s.Equal(uint64(302), hashdex.SamplesCount())
+	s.Equal(uint32(302), hashdex.InputSize().Samples)
+	s.Equal(uint32(302), hashdex.InputSize().Samples)
 	s.Equal(cppbridge.HashdexSize{Series: 3, Samples: 302}, hashdex.InputSize())
 }
 

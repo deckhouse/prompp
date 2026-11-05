@@ -61,7 +61,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
   };
 
   [[nodiscard]] PROMPP_ALWAYS_INLINE const auto& floats() const noexcept { return floats_; }
-  [[nodiscard]] PROMPP_ALWAYS_INLINE uint64_t samples_count() const noexcept { return samples_count_; }
+  [[nodiscard]] PROMPP_ALWAYS_INLINE uint32_t samples_count() const noexcept { return samples_count_; }
   [[nodiscard]] PROMPP_ALWAYS_INLINE const auto& metadata() const noexcept { return metadata_; }
 
  private:
@@ -82,7 +82,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
   std::string protobuf_;
   BareBones::Vector<Item> floats_;
   BareBones::Vector<Metadata> metadata_;
-  uint64_t samples_count_{};
+  uint32_t samples_count_{};
   const Prometheus::RemoteWrite::PbLabelSetMemoryLimits limits_{};
   Primitives::LabelViewSet label_set_;
 

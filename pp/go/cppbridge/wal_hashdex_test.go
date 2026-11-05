@@ -186,13 +186,13 @@ func (s *HashdexSuite) TestHashdexWithVeryHardLimitsOnTimeseries() {
 	_ = h
 }
 
-func (s *HashdexSuite) TestSamplesCount() {
+func (s *HashdexSuite) TestInputSize() {
 	h, err := cppbridge.NewWALSnappyProtobufHashdex(
 		snappy.Encode(nil, s.makeData(1)), cppbridge.DefaultWALHashdexLimits(),
 	)
 	s.Require().NoError(err)
-	s.Equal(uint64(2), h.SamplesCount())
-	s.Equal(uint64(2), h.SamplesCount())
+	s.Equal(uint32(2), h.InputSize().Samples)
+	s.Equal(uint32(2), h.InputSize().Samples)
 	s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 2}, h.InputSize())
 
 	enc := cppbridge.NewWALEncoder(0, 0)
@@ -204,7 +204,7 @@ func (s *HashdexSuite) TestSamplesCount() {
 	dec := cppbridge.NewWALDecoder(cppbridge.EncodersVersion())
 	decoded, err := dec.DecodeToHashdex(s.baseCtx, payload)
 	s.Require().NoError(err)
-	s.Equal(uint64(2), decoded.ShardedData().SamplesCount())
+	s.Equal(uint32(2), decoded.ShardedData().InputSize().Samples)
 	s.Equal(cppbridge.HashdexSize{Series: 2, Samples: 2}, decoded.ShardedData().InputSize())
 
 	decWithInjection := cppbridge.NewWALDecoder(cppbridge.EncodersVersion())
@@ -214,14 +214,14 @@ func (s *HashdexSuite) TestSamplesCount() {
 		},
 	)
 	s.Require().NoError(err)
-	s.Equal(uint64(5), decodedWithInjection.ShardedData().SamplesCount())
+	s.Equal(uint32(5), decodedWithInjection.ShardedData().InputSize().Samples)
 	s.Equal(cppbridge.HashdexSize{Series: 5, Samples: 5}, decodedWithInjection.ShardedData().InputSize())
 
 	empty, err := cppbridge.NewWALSnappyProtobufHashdex(
 		snappy.Encode(nil, nil), cppbridge.DefaultWALHashdexLimits(),
 	)
 	s.Require().NoError(err)
-	s.Equal(uint64(0), empty.SamplesCount())
+	s.Equal(uint32(0), empty.InputSize().Samples)
 	s.Equal(cppbridge.HashdexSize{}, empty.InputSize())
 }
 
@@ -489,8 +489,8 @@ func (s *GoModelHashdexTestSuite) TestHappyPath() {
 	testData := s.makeTestData(limits, 1000)
 	hdx, err := cppbridge.NewWALGoModelHashdex(limits, testData)
 	s.Require().NoError(err)
-	s.Equal(uint64(len(testData)), hdx.SamplesCount())
-	s.Equal(cppbridge.HashdexSize{Series: uint64(len(testData)), Samples: uint64(len(testData))}, hdx.InputSize())
+	s.Equal(uint32(len(testData)), hdx.InputSize().Samples)
+	s.Equal(cppbridge.HashdexSize{Series: uint32(len(testData)), Samples: uint32(len(testData))}, hdx.InputSize())
 
 	segStat, err := enc.Add(s.ctx, hdx)
 	s.Require().NoError(err)

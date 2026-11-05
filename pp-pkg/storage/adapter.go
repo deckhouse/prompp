@@ -123,7 +123,7 @@ func (ar *Adapter) AppendHashdex(
 ) (cppbridge.RelabelerStats, error) {
 	observation := ar.appendObservations.Begin()
 	size := hashdex.InputSize()
-	observation.SetInput(size.Samples, size.Series)
+	observation.SetInput(uint64(size.Samples), uint64(size.Series))
 
 	return ar.append(ctx, appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hashdex}, state: state,
@@ -151,7 +151,7 @@ func (ar *Adapter) AppendSnappyProtobuf(
 	}
 
 	size := hx.InputSize()
-	observation.SetInput(size.Samples, size.Series)
+	observation.SetInput(uint64(size.Samples), uint64(size.Series))
 	_, err = ar.append(ctx, appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hx}, state: state,
 		commitToWal: commitToWal, observation: observation,

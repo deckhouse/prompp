@@ -84,13 +84,13 @@ class GoHead : public Prometheus::hashdex::Abstract {
     }
 
     [[nodiscard]] PROMPP_ALWAYS_INLINE size_t size() const noexcept { return hashes_.size(); }
-    [[nodiscard]] PROMPP_ALWAYS_INLINE uint64_t samples_count() const noexcept { return samples_count_; }
+    [[nodiscard]] PROMPP_ALWAYS_INLINE uint32_t samples_count() const noexcept { return samples_count_; }
     [[nodiscard]] PROMPP_ALWAYS_INLINE Iterator begin() const noexcept { return Iterator{&hashes_, lss_, data_storage_}; }
     [[nodiscard]] PROMPP_ALWAYS_INLINE static IteratorSentinel end() noexcept { return {}; }
 
    private:
     Hashes hashes_;
-    uint64_t samples_count_{};
+    uint32_t samples_count_{};
     const Lss* lss_{};
     const DataStorage* data_storage_{};
   };
@@ -103,7 +103,7 @@ class GoHead : public Prometheus::hashdex::Abstract {
   }
 
   [[nodiscard]] PROMPP_ALWAYS_INLINE const auto& floats() const noexcept { return floats_; }
-  [[nodiscard]] PROMPP_ALWAYS_INLINE uint64_t samples_count() const noexcept { return floats_.samples_count(); }
+  [[nodiscard]] PROMPP_ALWAYS_INLINE uint32_t samples_count() const noexcept { return floats_.samples_count(); }
   [[nodiscard]] static PROMPP_ALWAYS_INLINE auto metadata() noexcept {
     struct Stub {};
     return Stub{};
