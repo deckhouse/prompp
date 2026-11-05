@@ -1,4 +1,4 @@
-package observations_test
+package appender_test
 
 import (
 	"context"
@@ -11,17 +11,17 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
-	"github.com/prometheus/prometheus/pp/go/storage/appender/observations"
+	appendobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
 )
 
 // BenchmarkObservationsCollect measures direct metric collection and channel draining.
 func BenchmarkObservationsCollect(b *testing.B) {
-	load := observations.NewObservations(clockwork.NewRealClock())
+	load := appendobservations.NewObservations(clockwork.NewRealClock())
 	waiting := load.Begin()
-	waiting.SetSamples(7)
+	waiting.SetInput(7, 7)
 	waiting.Wait()
 	inflight := load.Begin()
-	inflight.SetSamples(5)
+	inflight.SetInput(5, 5)
 	inflight.Wait()
 	inflight.Admit("head", 1)
 	registry := prometheus.NewRegistry()
@@ -50,35 +50,35 @@ func BenchmarkObservationsCollect(b *testing.B) {
 func TestAppendObservationsExportLiveCountersAndGauges(t *testing.T) {
 	// Arrange
 	clock := clockwork.NewFakeClockAt(time.Unix(0, 0))
-	load := observations.NewObservations(clock)
+	load := appendobservations.NewObservations(clock)
 	registry := prometheus.NewRegistry()
 	require.NoError(t, registry.Register(load))
 	finished := load.Begin()
-	finished.SetSamples(3)
+	finished.SetInput(3, 3)
 	finished.Wait()
 	finished.Admit("head", 1)
-	finished.Finish(2, nil)
+	finished.Finish(2, 2, nil)
 	canceled := load.Begin()
-	canceled.SetSamples(11)
+	canceled.SetInput(11, 11)
 	canceled.Wait()
-	canceled.Finish(0, context.Canceled)
+	canceled.Finish(0, 0, context.Canceled)
 	failed := load.Begin()
-	failed.SetSamples(13)
+	failed.SetInput(13, 13)
 	failed.Wait()
 	failed.Admit("head", 1)
-	failed.Finish(99, errors.New("append failed"))
+	failed.Finish(99, 99, errors.New("append failed"))
 	rejected := load.Begin()
-	rejected.SetSamples(17)
+	rejected.SetInput(17, 17)
 	rejected.Reject()
 	unknown := load.Begin()
 	unknown.Reject()
 	preparing := load.Begin()
-	preparing.SetSamples(19)
+	preparing.SetInput(19, 19)
 	waiting := load.Begin()
-	waiting.SetSamples(7)
+	waiting.SetInput(7, 7)
 	waiting.Wait()
 	inflight := load.Begin()
-	inflight.SetSamples(5)
+	inflight.SetInput(5, 5)
 	inflight.Wait()
 	inflight.Admit("head", 1)
 	clock.Advance(2 * time.Second)
@@ -91,6 +91,13 @@ func TestAppendObservationsExportLiveCountersAndGauges(t *testing.T) {
 	values := make(map[string]float64)
 
 	for _, family := range families {
+		switch family.GetName() {
+		case "prompp_head_append_size_samples", "prompp_head_append_size_series", "prompp_head_append_latency_seconds":
+			require.Equal(t, dto.MetricType_HISTOGRAM, family.GetType())
+
+			continue
+		}
+
 		metricType := dto.MetricType_COUNTER
 
 		if family.GetName() == "prompp_head_append_outstanding" ||

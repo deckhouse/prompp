@@ -1,4 +1,4 @@
-package observations
+package appender
 
 import (
 	"context"
@@ -23,6 +23,8 @@ type Observation struct {
 	samples uint64
 	known   bool
 	stage   observationStage
+	started int64
+	waiting int64
 }
 
 // Admit records admission against the actual head acquired by the request and returns its locked boundary time.
@@ -31,6 +33,7 @@ func (o *Observation) Admit(headID string, generation uint64) int64 {
 	r.mu.Lock()
 	now := r.owner.Now()
 	r.integrate(now)
+	r.profile.AdmissionWait.Observe(uint64(now - o.waiting)) // #nosec G115 // Monotonic elapsed time.
 	r.load.Waiting--
 	r.load.WaitingSamples -= o.samples
 	r.load.Inflight++
@@ -58,7 +61,7 @@ func (o *Observation) Admit(headID string, generation uint64) int64 {
 
 // Finish accounts completed input and accepted output or a returned error, then releases outstanding gauges.
 // It returns the boundary time shared with the concurrency integrals.
-func (o *Observation) Finish(added uint64, err error) int64 {
+func (o *Observation) Finish(added, series uint64, err error) int64 {
 	r := o.stripe
 	r.mu.Lock()
 	now := o.release()
@@ -68,6 +71,8 @@ func (o *Observation) Finish(added uint64, err error) int64 {
 		r.load.Completed.Calls++
 		r.load.Completed.Samples += o.samples
 		r.load.AcceptedSamples += added
+		r.profile.AcceptedSamples.Observe(added)
+		r.profile.AcceptedSeries.Observe(series)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		r.load.Canceled.Calls++
 		r.load.Canceled.Samples += o.samples
@@ -91,12 +96,15 @@ func (o *Observation) Reject() {
 	r.mu.Unlock()
 }
 
-// SetSamples records the decoded input count before the request waits for admission.
-func (o *Observation) SetSamples(samples uint64) {
+// SetInput records decoded input sample and series-entry counts before admission.
+// It is called once per observation; unknown input must not be supplied as zero.
+func (o *Observation) SetInput(samples, series uint64) {
 	o.samples = samples
 	o.known = true
 	o.stripe.mu.Lock()
 	o.stripe.load.Offered.Samples += samples
+	o.stripe.profile.InputSamples.Observe(samples)
+	o.stripe.profile.InputSeries.Observe(series)
 	o.stripe.mu.Unlock()
 }
 
@@ -110,6 +118,7 @@ func (o *Observation) Wait() int64 {
 	r.load.Waiting++
 	r.load.WaitingSamples += o.samples
 	o.stage = observationWaiting
+	o.waiting = now
 	r.mu.Unlock()
 
 	return now
@@ -122,11 +131,13 @@ func (o *Observation) release() int64 {
 	r := o.stripe
 	now := r.owner.Now()
 	r.integrate(now)
+	r.profile.Latency.Observe(uint64(now - o.started)) // #nosec G115 // Monotonic elapsed time.
 
 	switch o.stage {
 	case observationPreparing:
 		r.load.Preparing--
 	case observationWaiting:
+		r.profile.AdmissionWait.Observe(uint64(now - o.waiting)) // #nosec G115 // Monotonic elapsed time.
 		r.load.Waiting--
 		r.load.WaitingSamples -= o.samples
 	case observationInflight:

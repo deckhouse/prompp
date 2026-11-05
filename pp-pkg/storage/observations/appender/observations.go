@@ -1,4 +1,4 @@
-package observations
+package appender
 
 import (
 	"math/bits"
@@ -96,7 +96,9 @@ type Observations struct {
 func NewObservations(clock clockwork.Clock) *Observations {
 	count := 1 << bits.Len(uint(min(runtime.GOMAXPROCS(0), maxObservationStripes)-1))
 	o := &Observations{
-		clock: clock, stripes: make([]observationStripe, count), stripeMask: uint32(count - 1),
+		clock:      clock,
+		stripes:    make([]observationStripe, count),
+		stripeMask: uint32(count - 1), // #nosec G115 // stripes <= maxStripes
 		systemTime: reflect.TypeOf(clock) == reflect.TypeOf(clockwork.NewRealClock()),
 	}
 	o.head.Store(&observationHead{})
@@ -116,14 +118,16 @@ func (o *Observations) Begin() Observation {
 	stripe.mu.Lock()
 	stripe.load.Offered.Calls++
 	stripe.load.Preparing++
+	now := o.Now()
 	stripe.mu.Unlock()
 
-	return Observation{stripe: stripe}
+	return Observation{stripe: stripe, started: now}
 }
 
 // Collect implements [prometheus.Collector] using the same snapshot consumed in-process.
 func (o *Observations) Collect(ch chan<- prometheus.Metric) {
-	s := o.Snapshot()
+	profile := o.Snapshot()
+	s := profile.Load()
 
 	emitCount := func(state string, count LoadCount) {
 		ch <- prometheus.MustNewConstMetric(
@@ -158,6 +162,13 @@ func (o *Observations) Collect(ch chan<- prometheus.Metric) {
 	)
 	ch <- prometheus.MustNewConstMetric(loadAcceptedSamplesDesc, prometheus.CounterValue, float64(s.AcceptedSamples))
 	ch <- prometheus.MustNewConstMetric(loadUnknownSamplesDesc, prometheus.CounterValue, float64(s.UnknownSamples))
+	d := profile.Distributions()
+	ch <- d.InputSamples.Metric(loadSizeSamplesDesc, 1, "input")
+	ch <- d.AcceptedSamples.Metric(loadSizeSamplesDesc, 1, "accepted")
+	ch <- d.InputSeries.Metric(loadSizeSeriesDesc, 1, "input")
+	ch <- d.AcceptedSeries.Metric(loadSizeSeriesDesc, 1, "accepted")
+	ch <- d.AdmissionWait.Metric(loadLatencyDesc, 1/float64(time.Second), "admission_wait")
+	ch <- d.Latency.Metric(loadLatencyDesc, 1/float64(time.Second), "total")
 }
 
 // Describe implements [prometheus.Collector].
@@ -169,6 +180,9 @@ func (*Observations) Describe(ch chan<- *prometheus.Desc) {
 	ch <- loadOutstandingSamplesDesc
 	ch <- loadConcurrencyTimeDesc
 	ch <- loadUnknownSamplesDesc
+	ch <- loadSizeSamplesDesc
+	ch <- loadSizeSeriesDesc
+	ch <- loadLatencyDesc
 }
 
 // Now returns monotonic nanoseconds since construction using the injected clock.
@@ -183,44 +197,48 @@ func (o *Observations) Now() int64 {
 	return int64(o.clock.Now().Sub(o.origin))
 }
 
-// Snapshot returns one consistent snapshot, including time spent by currently outstanding requests.
-func (o *Observations) Snapshot() LoadSnapshot {
+// Snapshot returns lifecycle counters and distributions from one locked observation boundary.
+// It includes time spent by currently outstanding requests.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
+func (o *Observations) Snapshot() ProfileSnapshot {
 	for index := range o.stripes {
 		o.stripes[index].mu.Lock()
 	}
 
 	now := o.Now()
-	var snapshot LoadSnapshot
+	snapshot := ProfileSnapshot{observedAt: now}
 
 	for index := range o.stripes {
 		stripe := &o.stripes[index]
 		stripe.integrate(now)
-		load := &stripe.load
-		snapshot.Offered.Calls += load.Offered.Calls
-		snapshot.Offered.Samples += load.Offered.Samples
-		snapshot.Admitted.Calls += load.Admitted.Calls
-		snapshot.Admitted.Samples += load.Admitted.Samples
-		snapshot.Completed.Calls += load.Completed.Calls
-		snapshot.Completed.Samples += load.Completed.Samples
-		snapshot.Canceled.Calls += load.Canceled.Calls
-		snapshot.Canceled.Samples += load.Canceled.Samples
-		snapshot.Rejected.Calls += load.Rejected.Calls
-		snapshot.Rejected.Samples += load.Rejected.Samples
-		snapshot.Failed.Calls += load.Failed.Calls
-		snapshot.Failed.Samples += load.Failed.Samples
-		snapshot.AcceptedSamples += load.AcceptedSamples
-		snapshot.UnknownSamples += load.UnknownSamples
-		snapshot.Preparing += load.Preparing
-		snapshot.Waiting += load.Waiting
-		snapshot.Inflight += load.Inflight
-		snapshot.WaitingSamples += load.WaitingSamples
-		snapshot.InflightSamples += load.InflightSamples
-		snapshot.WaitingSeconds += load.WaitingSeconds
-		snapshot.InflightSeconds += load.InflightSeconds
+		snapshot.load.Offered.Calls += stripe.load.Offered.Calls
+		snapshot.load.Offered.Samples += stripe.load.Offered.Samples
+		snapshot.load.Admitted.Calls += stripe.load.Admitted.Calls
+		snapshot.load.Admitted.Samples += stripe.load.Admitted.Samples
+		snapshot.load.Completed.Calls += stripe.load.Completed.Calls
+		snapshot.load.Completed.Samples += stripe.load.Completed.Samples
+		snapshot.load.Canceled.Calls += stripe.load.Canceled.Calls
+		snapshot.load.Canceled.Samples += stripe.load.Canceled.Samples
+		snapshot.load.Rejected.Calls += stripe.load.Rejected.Calls
+		snapshot.load.Rejected.Samples += stripe.load.Rejected.Samples
+		snapshot.load.Failed.Calls += stripe.load.Failed.Calls
+		snapshot.load.Failed.Samples += stripe.load.Failed.Samples
+		snapshot.load.AcceptedSamples += stripe.load.AcceptedSamples
+		snapshot.load.UnknownSamples += stripe.load.UnknownSamples
+		snapshot.load.Preparing += stripe.load.Preparing
+		snapshot.load.Waiting += stripe.load.Waiting
+		snapshot.load.Inflight += stripe.load.Inflight
+		snapshot.load.WaitingSamples += stripe.load.WaitingSamples
+		snapshot.load.InflightSamples += stripe.load.InflightSamples
+		snapshot.load.WaitingSeconds += stripe.load.WaitingSeconds
+		snapshot.load.InflightSeconds += stripe.load.InflightSeconds
+
+		snapshot.distributions.Merge(&stripe.profile)
 	}
 
 	head := o.head.Load()
-	snapshot.HeadID, snapshot.Generation, snapshot.HeadEpoch = head.id, head.generation, head.epoch
+	snapshot.load.HeadID, snapshot.load.Generation, snapshot.load.HeadEpoch = head.id, head.generation, head.epoch
 
 	for index := len(o.stripes) - 1; index >= 0; index-- {
 		o.stripes[index].mu.Unlock()

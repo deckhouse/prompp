@@ -145,7 +145,8 @@ func (f *adapterObservationBench) append(writer, sequence int) (time.Duration, e
 func (f *adapterObservationBench) check(b *testing.B) {
 	b.Helper()
 	calls := uint64(b.N + len(f.states)*observerBenchWarmup)
-	snapshot := f.adapter.AppendLoad()
+	profile := f.adapter.appendObservations.Snapshot()
+	snapshot := profile.Load()
 
 	if snapshot.Offered.Calls != 0 {
 		require.Equal(b, calls, snapshot.Offered.Calls)

@@ -1139,6 +1139,7 @@ func main() {
 		}
 
 		opts := promql.EngineOpts{
+			QueryObserver:            adapter.QueryObserver(), // PP_CHANGES.md: Bounded full-Exec query profile.
 			Logger:                   log.With(logger, "component", "query engine"),
 			Reg:                      prometheus.DefaultRegisterer,
 			MaxSamples:               cfg.queryMaxSamples,

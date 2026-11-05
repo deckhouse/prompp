@@ -10,14 +10,16 @@ import (
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/pp-pkg/model"
+	aobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
+	qobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/hatracker"
 	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
 	"github.com/prometheus/prometheus/pp/go/storage/appender"
-	"github.com/prometheus/prometheus/pp/go/storage/appender/observations"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/pp/go/util"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 )
 
@@ -32,7 +34,7 @@ type appendRequest struct {
 	incoming    *appender.IncomingData
 	state       *cppbridge.StateV2
 	commitToWal bool
-	observation observations.Observation
+	observation aobservations.Observation
 }
 
 // Adapter implements [storage.Queryable] and appends data to the active head.
@@ -52,7 +54,8 @@ type Adapter struct {
 	appendDuration        prometheus.Histogram
 	samplesAppended       prometheus.Counter
 	appendRecorders       appender.Recorders
-	appendObservations    *observations.Observations
+	appendObservations    *aobservations.Observations
+	queryObservations     *qobservations.Observations
 }
 
 // NewAdapter init new [Adapter].
@@ -93,9 +96,10 @@ func NewAdapter(
 			ConstLabels: prometheus.Labels{"type": "float"},
 		}),
 		appendRecorders:    appender.NewRecorders(registerer),
-		appendObservations: util.MustRegisterOrGet(registerer, observations.NewObservations(clock)),
+		appendObservations: util.MustRegisterOrGet(registerer, aobservations.NewObservations(clock)),
 	}
 	ar.hashdexLimits.Store(cppbridge.DefaultWALHashdexLimits())
+	ar.queryObservations = util.MustRegisterOrGet(registerer, qobservations.NewObservations(ar.appendObservations))
 
 	return ar
 }
@@ -118,17 +122,13 @@ func (ar *Adapter) AppendHashdex(
 	commitToWal bool,
 ) (cppbridge.RelabelerStats, error) {
 	observation := ar.appendObservations.Begin()
-	observation.SetSamples(hashdex.SamplesCount())
+	size := hashdex.InputSize()
+	observation.SetInput(size.Samples, size.Series)
 
 	return ar.append(ctx, appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hashdex}, state: state,
 		commitToWal: commitToWal, observation: observation,
 	})
-}
-
-// AppendLoad returns a bounded in-process snapshot, without scraping Prometheus metrics.
-func (ar *Adapter) AppendLoad() observations.LoadSnapshot {
-	return ar.appendObservations.Snapshot()
 }
 
 // AppendSnappyProtobuf appends remote-write input, counting invalid payloads separately from completion.
@@ -150,7 +150,8 @@ func (ar *Adapter) AppendSnappyProtobuf(
 		return err
 	}
 
-	observation.SetSamples(hx.SamplesCount())
+	size := hx.InputSize()
+	observation.SetInput(size.Samples, size.Series)
 	_, err = ar.append(ctx, appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hx}, state: state,
 		commitToWal: commitToWal, observation: observation,
@@ -168,7 +169,7 @@ func (ar *Adapter) AppendTimeSeries(
 ) (cppbridge.RelabelerStats, error) {
 	observation := ar.appendObservations.Begin()
 	series := data.TimeSeries()
-	observation.SetSamples(uint64(len(series)))
+	observation.SetInput(uint64(len(series)), uint64(len(series)))
 	hx, err := ar.hashdexFactory.GoModel(series, ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits))
 	if err != nil {
 		data.Destroy()
@@ -338,6 +339,11 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 	return querier.NewMultiQuerier(queriers, nil), nil
 }
 
+// QueryObserver connects the engine Exec lifecycle to the Adapter's in-process query profiles.
+func (ar *Adapter) QueryObserver() promql.QueryObserver {
+	return ar.queryObservations
+}
+
 // StartTime returns the oldest timestamp stored in the storage.
 // Implements the [storage.Storage] interface.
 func (*Adapter) StartTime() (int64, error) {
@@ -369,13 +375,13 @@ func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cpp
 		stats, appendErr = appender.New(
 			h, services.CFViaRangeByMask, appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
 		).Append(ctx, request.incoming, request.state, request.commitToWal)
-		finished = request.observation.Finish(uint64(stats.SamplesAdded), appendErr)
+		finished = request.observation.Finish(uint64(stats.SamplesAdded), uint64(stats.SeriesAccepted), appendErr)
 
 		return appendErr
 	})
 
 	if !admitted {
-		finished = request.observation.Finish(0, err)
+		finished = request.observation.Finish(0, 0, err)
 	}
 
 	ar.appendDuration.Observe(lap.SinceMicrosecondsAt(finished))

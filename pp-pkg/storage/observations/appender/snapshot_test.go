@@ -1,4 +1,4 @@
-package observations
+package appender
 
 import (
 	"context"
@@ -11,25 +11,12 @@ import (
 	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/testutil"
 )
 
 // snapshotHeadID identifies the head shared by the deterministic stripe fixtures.
 const snapshotHeadID = "snapshot-head"
-
-// snapshotClock allows a snapshot's observation time to advance on each clock read.
-type snapshotClock struct {
-	*clockwork.FakeClock
-	now func() time.Time
-}
-
-// Now returns either the underlying time or the snapshot-specific observation time.
-func (c *snapshotClock) Now() time.Time {
-	if c.now != nil {
-		return c.now()
-	}
-
-	return c.FakeClock.Now()
-}
 
 // SnapshotSuite arranges distinct stripes without depending on random stripe selection or GOMAXPROCS.
 type SnapshotSuite struct {
@@ -64,13 +51,15 @@ func (s *SnapshotSuite) TestAdmissionEpochIsSharedAcrossStripes() {
 	second.Admit(snapshotHeadID, 4)
 
 	// Assert
+	snapshot := s.load.Snapshot()
 	s.Equal(LoadSnapshot{
 		Offered: LoadCount{Calls: 2, Samples: 8}, Admitted: LoadCount{Calls: 2, Samples: 8},
 		Inflight: 2, InflightSamples: 8,
 		HeadID: snapshotHeadID, Generation: 4, HeadEpoch: 1,
-	}, s.load.Snapshot())
+	}, snapshot.Load())
 }
 
+//revive:disable-next-line:cognitive-complexity // this is test.
 func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 	synctest.Test(s.T(), func(t *testing.T) {
 		// Arrange
@@ -102,7 +91,7 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 				call := s.load.Begin()
 
 				if index < len(samples) {
-					call.SetSamples(samples[index])
+					call.SetInput(samples[index], samples[index])
 				}
 
 				<-wait
@@ -117,7 +106,7 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 
 				if index == 2 {
 					<-cancel
-					call.Finish(0, context.Canceled)
+					call.Finish(0, 0, context.Canceled)
 
 					return
 				}
@@ -127,12 +116,12 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 				<-finish
 
 				if index == 1 {
-					call.Finish(99, errors.New("append failed"))
+					call.Finish(99, 99, errors.New("append failed"))
 
 					return
 				}
 
-				call.Finish(1, nil)
+				call.Finish(1, 1, nil)
 			}()
 		}
 
@@ -141,18 +130,21 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 		expected := LoadSnapshot{Offered: LoadCount{Calls: 5, Samples: 17}, Preparing: 5}
 
 		// Assert
-		require.Equal(t, expected, s.load.Snapshot())
+		snapshot := s.load.Snapshot()
+		require.Equal(t, expected, snapshot.Load())
 		s.clock.Advance(1250 * time.Millisecond)
 		startWaiting()
 		synctest.Wait()
 		expected.Preparing = 0
 		expected.Waiting, expected.WaitingSamples = 3, 10
 		expected.Rejected, expected.UnknownSamples = LoadCount{Calls: 2, Samples: 7}, 1
-		require.Equal(t, expected, s.load.Snapshot())
+		snapshot = s.load.Snapshot()
+		require.Equal(t, expected, snapshot.Load())
 
 		s.clock.Advance(2500 * time.Millisecond)
 		expected.WaitingSeconds = 7.5
-		require.Equal(t, expected, s.load.Snapshot())
+		snapshot = s.load.Snapshot()
+		require.Equal(t, expected, snapshot.Load())
 
 		startAdmission()
 		synctest.Wait()
@@ -160,18 +152,21 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 		expected.Inflight, expected.InflightSamples = 2, 5
 		expected.Admitted = LoadCount{Calls: 2, Samples: 5}
 		expected.HeadID, expected.Generation, expected.HeadEpoch = snapshotHeadID, 4, 1
-		require.Equal(t, expected, s.load.Snapshot())
+		snapshot = s.load.Snapshot()
+		require.Equal(t, expected, snapshot.Load())
 
 		s.clock.Advance(3250 * time.Millisecond)
 		expected.WaitingSeconds = 10.75
 		expected.InflightSeconds = 6.5
-		require.Equal(t, expected, s.load.Snapshot())
+		snapshot = s.load.Snapshot()
+		require.Equal(t, expected, snapshot.Load())
 
 		startCancellation()
 		synctest.Wait()
 		expected.Waiting, expected.WaitingSamples = 0, 0
 		expected.Canceled = LoadCount{Calls: 1, Samples: 5}
-		require.Equal(t, expected, s.load.Snapshot())
+		snapshot = s.load.Snapshot()
+		require.Equal(t, expected, snapshot.Load())
 
 		startFinish()
 		workers.Wait()
@@ -179,7 +174,15 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 		expected.Inflight, expected.InflightSamples = 0, 0
 		expected.Completed, expected.AcceptedSamples = LoadCount{Calls: 1, Samples: 2}, 1
 		expected.Failed = LoadCount{Calls: 1, Samples: 3}
-		require.Equal(t, expected, s.load.Snapshot())
+		snapshot = s.load.Snapshot()
+		require.Equal(t, expected, snapshot.Load())
+		profile := s.load.Snapshot()
+		require.Equal(t, expected, profile.Load())
+		require.Equal(t, uint64(4), testutil.Histogram(s.T(), profile.Distributions().InputSamples).GetSampleCount())
+		require.Equal(t, uint64(5), testutil.Histogram(s.T(), profile.Distributions().Latency).GetSampleCount())
+		require.Equal(t, uint64(3), testutil.Histogram(s.T(), profile.Distributions().AdmissionWait).GetSampleCount())
+		require.Equal(t, uint64(1), testutil.Histogram(s.T(), profile.Distributions().AcceptedSeries).GetSampleCount())
+		require.Equal(t, float64(1), testutil.Histogram(s.T(), profile.Distributions().AcceptedSeries).GetSampleSum())
 	})
 }
 
@@ -193,11 +196,12 @@ func (s *SnapshotSuite) TestHeadIdentityChangeIncrementsEpochWithoutGenerationCh
 	second.Admit("next-head", 4)
 
 	// Assert
+	snapshot := s.load.Snapshot()
 	s.Equal(LoadSnapshot{
 		Offered: LoadCount{Calls: 2, Samples: 8}, Admitted: LoadCount{Calls: 2, Samples: 8},
 		Inflight: 2, InflightSamples: 8,
 		HeadID: "next-head", Generation: 4, HeadEpoch: 2,
-	}, s.load.Snapshot())
+	}, snapshot.Load())
 }
 
 func (s *SnapshotSuite) TestSnapshotAggregatesLifecycleAtOneObservationTime() {
@@ -224,7 +228,8 @@ func (s *SnapshotSuite) TestSnapshotAggregatesLifecycleAtOneObservationTime() {
 	}
 
 	// Act
-	got := s.load.Snapshot()
+	snapshot := s.load.Snapshot()
+	got := snapshot.Load()
 
 	// Assert
 	s.Equal(LoadSnapshot{
@@ -246,4 +251,23 @@ func (s *SnapshotSuite) waiting(index int, samples uint64) Observation {
 	stripe.load.WaitingSamples += samples
 
 	return Observation{stripe: stripe, samples: samples, known: true, stage: observationWaiting}
+}
+
+//
+// snapshotClock
+//
+
+// snapshotClock allows a snapshot's observation time to advance on each clock read.
+type snapshotClock struct {
+	*clockwork.FakeClock
+	now func() time.Time
+}
+
+// Now returns either the underlying time or the snapshot-specific observation time.
+func (c *snapshotClock) Now() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+
+	return c.FakeClock.Now()
 }

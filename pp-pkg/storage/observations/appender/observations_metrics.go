@@ -1,10 +1,18 @@
-package observations
+package appender
 
 import "github.com/prometheus/client_golang/prometheus"
+
+// loadBoundaryLabelNames lists the variable labels shared by append distribution metrics.
+// Its contents must not be modified after initialization.
+var loadBoundaryLabelNames = []string{"boundary"}
 
 // loadStateLabelNames lists the variable labels shared by append state metrics.
 // Its contents must not be modified after initialization.
 var loadStateLabelNames = []string{"state"}
+
+//
+// Metrics
+//
 
 // loadOperationsDesc exports the bounded set of lifecycle operation counters.
 var loadOperationsDesc = prometheus.NewDesc(
@@ -43,4 +51,22 @@ var loadConcurrencyTimeDesc = prometheus.NewDesc(
 var loadUnknownSamplesDesc = prometheus.NewDesc(
 	"prompp_head_append_unknown_samples_total",
 	"Finished append calls whose input sample count was not decoded.", nil, nil,
+)
+
+// loadSizeSamplesDesc exports decoded input and successful output sizes in samples.
+var loadSizeSamplesDesc = prometheus.NewDesc(
+	"prompp_head_append_size_samples", "Samples per decoded input or successful accepted append.",
+	loadBoundaryLabelNames, nil,
+)
+
+// loadSizeSeriesDesc exports series entries rather than unique label sets or cache misses.
+var loadSizeSeriesDesc = prometheus.NewDesc(
+	"prompp_head_append_size_series", "Series entries per decoded input or successful accepted append.",
+	loadBoundaryLabelNames, nil,
+)
+
+// loadLatencyDesc exports admission waits and total lifecycle durations, including returned failures.
+var loadLatencyDesc = prometheus.NewDesc(
+	"prompp_head_append_latency_seconds", "Append admission wait or total lifecycle duration in seconds.",
+	loadBoundaryLabelNames, nil,
 )
