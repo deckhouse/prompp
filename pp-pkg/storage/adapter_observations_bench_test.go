@@ -47,11 +47,14 @@ type adapterObservationBench struct {
 	inputs   [][]pp_model.TimeSeries
 	states   []*cppbridge.StateV2
 	samples  int
+	exporter *adapterObservationExport
+	profiler *adapterObservationProfiler
 }
 
 // newAdapterObservationBench warms a real two-shard head with isolated writer states and stable series.
 func newAdapterObservationBench(b *testing.B, samples, writers int) *adapterObservationBench {
 	b.Helper()
+	profiler := newAdapterObservationProfiler(b)
 	registry := prometheus.NewRegistry()
 	clock := clockwork.NewRealClock()
 	dir := b.TempDir()
@@ -76,6 +79,7 @@ func newAdapterObservationBench(b *testing.B, samples, writers int) *adapterObse
 		inputs:   make([][]pp_model.TimeSeries, writers),
 		states:   make([]*cppbridge.StateV2, writers),
 		samples:  samples,
+		profiler: profiler,
 	}
 	b.Cleanup(func() { require.NoError(b, f.adapter.Close()) })
 	relabeler, err := cppbridge.NewStatelessRelabeler(nil)
@@ -173,7 +177,9 @@ func (f *adapterObservationBench) check(b *testing.B) {
 		it := series.At().Iterator(nil)
 
 		for typ := it.Next(); typ != chunkenc.ValNone; typ = it.Next() {
-			require.Equal(b, chunkenc.ValFloat, typ)
+			if typ != chunkenc.ValFloat {
+				b.Fatalf("unexpected sample type: %v", typ)
+			}
 			_, value := it.At()
 			count++
 			sum += value
@@ -239,13 +245,25 @@ func (f *adapterObservationBench) measure(b *testing.B) {
 	}
 
 	ready.Wait()
+	f.profiler.Start(b)
+
+	if f.exporter != nil {
+		f.exporter.Start(start)
+	}
+
 	b.ReportAllocs()
 	b.ResetTimer()
 	cpuStart := observationBenchCPU(b)
 	close(start)
 	done.Wait()
+
+	if f.exporter != nil {
+		f.exporter.Stop()
+	}
+
 	cpuEnd := observationBenchCPU(b)
 	b.StopTimer()
+	f.profiler.Stop(b)
 
 	for _, err := range errs {
 		require.NoError(b, err)
@@ -259,6 +277,10 @@ func (f *adapterObservationBench) measure(b *testing.B) {
 	b.ReportMetric(float64(latencies[(95*b.N+99)/100-1]), "p95-ns/op")
 	b.ReportMetric(float64(latencies[(99*b.N+99)/100-1]), "p99-ns/op")
 	f.check(b)
+
+	if f.exporter != nil {
+		f.exporter.Report(b)
+	}
 }
 
 // observationBenchCPU returns process CPU time across all Go and native threads.
