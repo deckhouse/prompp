@@ -26,7 +26,7 @@ func (h *Histogram) Merge(other *Histogram) {
 	h.count += other.count
 	h.sum += other.sum
 
-	for index, count := range other.buckets {
+	for index, count := range &other.buckets {
 		h.buckets[index] += count
 	}
 }

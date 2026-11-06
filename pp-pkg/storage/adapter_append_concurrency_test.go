@@ -90,7 +90,7 @@ func (s *AdapterAppendConcurrencySuite) TestInflightGaugeEndsWithTheAppend() {
 		snapshot = f.adapter.appendObservations.Snapshot()
 		require.Equal(t, appendobservations.LoadSnapshot{
 			Offered: appendobservations.LoadCount{Calls: 1, Samples: 3}, Admitted: appendobservations.LoadCount{Calls: 1, Samples: 3},
-			Completed: appendobservations.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3,
+			Completed: appendobservations.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3, CacheMissSeries: 1,
 			InflightSeconds: 6, HeadID: f.proxy.Get().ID(), HeadEpoch: 1,
 		}, snapshot.Load())
 		duration := &dto.Metric{}

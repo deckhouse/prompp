@@ -47,7 +47,8 @@ func TestQueryProfileCountsOneExecAcrossHeads(t *testing.T) {
 	require.Equal(t, uint64(1), profile.Started())
 	require.Equal(t, uint64(1), profile.Completed())
 	require.Zero(t, profile.Inflight())
-	require.Equal(t, float64(1), testutil.Histogram(t, profile.ResultSeries()).GetSampleSum())
+	series := profile.ResultSeries()
+	require.Equal(t, float64(1), testutil.Histogram(t, &series).GetSampleSum())
 	families, err := fixture.registry.Gather()
 	require.NoError(t, err)
 	var headOperations uint64

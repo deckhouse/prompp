@@ -106,7 +106,7 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 
 				if index == 2 {
 					<-cancel
-					call.Finish(0, 0, context.Canceled)
+					call.Finish(0, 0, 0, context.Canceled)
 
 					return
 				}
@@ -116,12 +116,12 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 				<-finish
 
 				if index == 1 {
-					call.Finish(99, 99, errors.New("append failed"))
+					call.Finish(99, 99, 0, errors.New("append failed"))
 
 					return
 				}
 
-				call.Finish(1, 1, nil)
+				call.Finish(1, 1, 0, nil)
 			}()
 		}
 
@@ -178,11 +178,12 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 		require.Equal(t, expected, snapshot.Load())
 		profile := s.load.Snapshot()
 		require.Equal(t, expected, profile.Load())
-		require.Equal(t, uint64(4), testutil.Histogram(s.T(), profile.Distributions().InputSamples).GetSampleCount())
-		require.Equal(t, uint64(5), testutil.Histogram(s.T(), profile.Distributions().Latency).GetSampleCount())
-		require.Equal(t, uint64(3), testutil.Histogram(s.T(), profile.Distributions().AdmissionWait).GetSampleCount())
-		require.Equal(t, uint64(1), testutil.Histogram(s.T(), profile.Distributions().AcceptedSeries).GetSampleCount())
-		require.Equal(t, float64(1), testutil.Histogram(s.T(), profile.Distributions().AcceptedSeries).GetSampleSum())
+		distributions := profile.Distributions()
+		require.Equal(t, uint64(4), testutil.Histogram(s.T(), &distributions.InputSamples).GetSampleCount())
+		require.Equal(t, uint64(5), testutil.Histogram(s.T(), &distributions.Latency).GetSampleCount())
+		require.Equal(t, uint64(3), testutil.Histogram(s.T(), &distributions.AdmissionWait).GetSampleCount())
+		require.Equal(t, uint64(1), testutil.Histogram(s.T(), &distributions.AcceptedSeries).GetSampleCount())
+		require.Equal(t, float64(1), testutil.Histogram(s.T(), &distributions.AcceptedSeries).GetSampleSum())
 	})
 }
 

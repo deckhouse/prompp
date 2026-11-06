@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/prometheus/pp-pkg/model"
 	aobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
 	qobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
+	robservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/resource"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/hatracker"
 	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
@@ -56,6 +57,7 @@ type Adapter struct {
 	appendRecorders       appender.Recorders
 	appendObservations    *aobservations.Observations
 	queryObservations     *qobservations.Observations
+	resourceObservations  *robservations.Observations
 }
 
 // NewAdapter init new [Adapter].
@@ -100,6 +102,9 @@ func NewAdapter(
 	}
 	ar.hashdexLimits.Store(cppbridge.DefaultWALHashdexLimits())
 	ar.queryObservations = util.MustRegisterOrGet(registerer, qobservations.NewObservations(ar.appendObservations))
+	ar.resourceObservations = util.MustRegisterOrGet(
+		registerer, robservations.NewObservations(clock, ar.appendObservations, ar.resourceSnapshot),
+	)
 
 	return ar
 }
@@ -375,19 +380,54 @@ func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cpp
 		stats, appendErr = appender.New(
 			h, services.CFViaRangeByMask, appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
 		).Append(ctx, request.incoming, request.state, request.commitToWal)
-		finished = request.observation.Finish(uint64(stats.SamplesAdded), uint64(stats.SeriesAccepted), appendErr)
+		finished = request.observation.Finish(
+			uint64(stats.SamplesAdded), uint64(stats.SeriesAccepted), uint64(stats.SeriesAdded), appendErr,
+		)
 
 		return appendErr
 	})
 
 	if !admitted {
-		finished = request.observation.Finish(0, 0, err)
+		finished = request.observation.Finish(0, 0, 0, err)
 	}
 
 	ar.appendDuration.Observe(lap.SinceMicrosecondsAt(finished))
 	ar.samplesAppended.Add(float64(stats.SamplesAdded))
 
 	return stats, err
+}
+
+// resourceSnapshot binds active-head resources and append observations under publication protection.
+func (ar *Adapter) resourceSnapshot(ctx context.Context) (robservations.Head, error) {
+	var snapshot robservations.Head
+	err := ar.proxy.With(ctx, func(h *pp_storage.Head) error {
+		createdAt, err := ar.builder.CreatedAt(h.ID())
+		if err != nil {
+			return err
+		}
+
+		status, err := querier.QueryHeadStatus(ctx, h, 0)
+		if err != nil {
+			return err
+		}
+
+		snapshot = robservations.Head{
+			ID: h.ID(), Generation: h.Generation(), Shards: h.NumberOfShards(),
+			CreatedAt: createdAt, Series: status.NumSeries(), RetainedHeads: len(ar.proxy.Heads()),
+		}
+
+		for shard := range h.RangeShards() {
+			target, input := shard.LSSAllocatedMemory()
+			snapshot.NativeBytes += target + input + shard.DSAllocatedMemory()
+			snapshot.WALBytes += shard.WalCurrentSize()
+		}
+
+		snapshot.Append = ar.appendObservations.Snapshot()
+
+		return nil
+	})
+
+	return snapshot, err
 }
 
 // activeHeadIsInQueryRange reports whether the active head can hold data for the [mint, maxt]

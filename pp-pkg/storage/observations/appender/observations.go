@@ -10,6 +10,8 @@ import (
 
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations"
 )
 
 const (
@@ -51,6 +53,8 @@ type LoadSnapshot struct {
 
 	// AcceptedSamples counts SamplesAdded reported by successful append calls, not WAL durability.
 	AcceptedSamples uint64
+	// CacheMissSeries counts successful append SeriesAdded, including relabel cache refill, not exact churn.
+	CacheMissSeries uint64
 
 	// UnknownSamples counts finished requests whose input sample count could not be decoded.
 	UnknownSamples  uint64
@@ -90,6 +94,7 @@ type Observations struct {
 	stripes    []observationStripe
 	stripeMask uint32
 	head       atomic.Pointer[observationHead]
+	metrics    observations.MetricCache
 }
 
 // NewObservations initializes append observations using the supplied monotonic clock.
@@ -124,51 +129,9 @@ func (o *Observations) Begin() Observation {
 	return Observation{stripe: stripe, started: now}
 }
 
-// Collect implements [prometheus.Collector] using the same snapshot consumed in-process.
+// Collect implements [prometheus.Collector] with a shared export cache lasting 15 seconds.
 func (o *Observations) Collect(ch chan<- prometheus.Metric) {
-	profile := o.Snapshot()
-	s := profile.Load()
-
-	emitCount := func(state string, count LoadCount) {
-		ch <- prometheus.MustNewConstMetric(
-			loadOperationsDesc, prometheus.CounterValue, float64(count.Calls), state,
-		)
-		ch <- prometheus.MustNewConstMetric(
-			loadSamplesDesc, prometheus.CounterValue, float64(count.Samples), state,
-		)
-	}
-
-	emitCount("offered", s.Offered)
-	emitCount("admitted", s.Admitted)
-	emitCount("completed", s.Completed)
-	emitCount("canceled", s.Canceled)
-	emitCount("rejected", s.Rejected)
-	emitCount("failed", s.Failed)
-
-	ch <- prometheus.MustNewConstMetric(loadGaugesDesc, prometheus.GaugeValue, float64(s.Preparing), loadStatePreparing)
-	ch <- prometheus.MustNewConstMetric(loadGaugesDesc, prometheus.GaugeValue, float64(s.Waiting), loadStateWaiting)
-	ch <- prometheus.MustNewConstMetric(loadGaugesDesc, prometheus.GaugeValue, float64(s.Inflight), loadStateInflight)
-	ch <- prometheus.MustNewConstMetric(
-		loadOutstandingSamplesDesc, prometheus.GaugeValue, float64(s.WaitingSamples), loadStateWaiting,
-	)
-	ch <- prometheus.MustNewConstMetric(
-		loadOutstandingSamplesDesc, prometheus.GaugeValue, float64(s.InflightSamples), loadStateInflight,
-	)
-	ch <- prometheus.MustNewConstMetric(
-		loadConcurrencyTimeDesc, prometheus.CounterValue, s.WaitingSeconds, loadStateWaiting,
-	)
-	ch <- prometheus.MustNewConstMetric(
-		loadConcurrencyTimeDesc, prometheus.CounterValue, s.InflightSeconds, loadStateInflight,
-	)
-	ch <- prometheus.MustNewConstMetric(loadAcceptedSamplesDesc, prometheus.CounterValue, float64(s.AcceptedSamples))
-	ch <- prometheus.MustNewConstMetric(loadUnknownSamplesDesc, prometheus.CounterValue, float64(s.UnknownSamples))
-	d := profile.Distributions()
-	ch <- d.InputSamples.Metric(loadSizeSamplesDesc, 1, "input")
-	ch <- d.AcceptedSamples.Metric(loadSizeSamplesDesc, 1, "accepted")
-	ch <- d.InputSeries.Metric(loadSizeSeriesDesc, 1, "input")
-	ch <- d.AcceptedSeries.Metric(loadSizeSeriesDesc, 1, "accepted")
-	ch <- d.AdmissionWait.Metric(loadLatencyDesc, 1/float64(time.Second), "admission_wait")
-	ch <- d.Latency.Metric(loadLatencyDesc, 1/float64(time.Second), "total")
+	o.metrics.Collect(ch, o, o.collectMetrics)
 }
 
 // Describe implements [prometheus.Collector].
@@ -225,6 +188,7 @@ func (o *Observations) Snapshot() ProfileSnapshot {
 		snapshot.load.Failed.Calls += stripe.load.Failed.Calls
 		snapshot.load.Failed.Samples += stripe.load.Failed.Samples
 		snapshot.load.AcceptedSamples += stripe.load.AcceptedSamples
+		snapshot.load.CacheMissSeries += stripe.load.CacheMissSeries
 		snapshot.load.UnknownSamples += stripe.load.UnknownSamples
 		snapshot.load.Preparing += stripe.load.Preparing
 		snapshot.load.Waiting += stripe.load.Waiting
@@ -245,4 +209,47 @@ func (o *Observations) Snapshot() ProfileSnapshot {
 	}
 
 	return snapshot
+}
+
+// collectMetrics builds immutable lifecycle and distribution metrics from one fresh [Observations.Snapshot].
+func (o *Observations) collectMetrics() []prometheus.Metric {
+	profile := o.Snapshot()
+	s := profile.Load()
+	d := profile.Distributions()
+	metrics := make([]prometheus.Metric, 0, 27)
+	emitCount := func(state string, count LoadCount) {
+		metrics = append(metrics,
+			prometheus.MustNewConstMetric(loadOperationsDesc, prometheus.CounterValue, float64(count.Calls), state),
+			prometheus.MustNewConstMetric(loadSamplesDesc, prometheus.CounterValue, float64(count.Samples), state),
+		)
+	}
+
+	emitCount("offered", s.Offered)
+	emitCount("admitted", s.Admitted)
+	emitCount("completed", s.Completed)
+	emitCount("canceled", s.Canceled)
+	emitCount("rejected", s.Rejected)
+	emitCount("failed", s.Failed)
+
+	return append(metrics,
+		prometheus.MustNewConstMetric(loadGaugesDesc, prometheus.GaugeValue, float64(s.Preparing), loadStatePreparing),
+		prometheus.MustNewConstMetric(loadGaugesDesc, prometheus.GaugeValue, float64(s.Waiting), loadStateWaiting),
+		prometheus.MustNewConstMetric(loadGaugesDesc, prometheus.GaugeValue, float64(s.Inflight), loadStateInflight),
+		prometheus.MustNewConstMetric(
+			loadOutstandingSamplesDesc, prometheus.GaugeValue, float64(s.WaitingSamples), loadStateWaiting,
+		),
+		prometheus.MustNewConstMetric(
+			loadOutstandingSamplesDesc, prometheus.GaugeValue, float64(s.InflightSamples), loadStateInflight,
+		),
+		prometheus.MustNewConstMetric(loadConcurrencyTimeDesc, prometheus.CounterValue, s.WaitingSeconds, loadStateWaiting),
+		prometheus.MustNewConstMetric(loadConcurrencyTimeDesc, prometheus.CounterValue, s.InflightSeconds, loadStateInflight),
+		prometheus.MustNewConstMetric(loadAcceptedSamplesDesc, prometheus.CounterValue, float64(s.AcceptedSamples)),
+		prometheus.MustNewConstMetric(loadUnknownSamplesDesc, prometheus.CounterValue, float64(s.UnknownSamples)),
+		d.InputSamples.Metric(loadSizeSamplesDesc, 1, "input"),
+		d.AcceptedSamples.Metric(loadSizeSamplesDesc, 1, "accepted"),
+		d.InputSeries.Metric(loadSizeSeriesDesc, 1, "input"),
+		d.AcceptedSeries.Metric(loadSizeSeriesDesc, 1, "accepted"),
+		d.AdmissionWait.Metric(loadLatencyDesc, 1/float64(time.Second), "admission_wait"),
+		d.Latency.Metric(loadLatencyDesc, 1/float64(time.Second), "total"),
+	)
 }

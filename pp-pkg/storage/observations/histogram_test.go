@@ -31,7 +31,7 @@ func (s *HistogramSuite) TestMaximumValueDoesNotOverflow() {
 	s.histogram.Observe(math.MaxUint64)
 
 	// Assert
-	histogram := testutil.Histogram(s.T(), s.histogram)
+	histogram := testutil.Histogram(s.T(), &s.histogram)
 	s.Equal(uint64(1), histogram.GetSampleCount())
 	s.Equal(float64(math.MaxUint64), histogram.GetSampleSum())
 	s.Require().Len(histogram.Bucket, observations.BucketCount-1)
@@ -53,13 +53,13 @@ func (s *HistogramSuite) TestMergePreservesIndependentCounts() {
 	s.histogram.Merge(&other)
 
 	// Assert
-	histogram := testutil.Histogram(s.T(), s.histogram)
+	histogram := testutil.Histogram(s.T(), &s.histogram)
 	s.Equal(uint64(3), histogram.GetSampleCount())
 	s.Equal(float64(15), histogram.GetSampleSum())
 	s.Require().Len(histogram.Bucket, observations.BucketCount-1)
 	s.Equal(uint64(2), histogram.Bucket[3].GetCumulativeCount()-histogram.Bucket[2].GetCumulativeCount())
 	s.Equal(uint64(1), histogram.Bucket[4].GetCumulativeCount()-histogram.Bucket[3].GetCumulativeCount())
-	s.Equal(uint64(2), testutil.Histogram(s.T(), other).GetSampleCount())
+	s.Equal(uint64(2), testutil.Histogram(s.T(), &other).GetSampleCount())
 }
 
 func (s *HistogramSuite) TestMetricConvertsUnitsAndExportsCumulativeBuckets() {
@@ -98,7 +98,7 @@ func (s *HistogramSuite) TestObserveZeroAndInclusiveBounds() {
 	s.histogram.Observe(5)
 
 	// Assert
-	histogram := testutil.Histogram(s.T(), s.histogram)
+	histogram := testutil.Histogram(s.T(), &s.histogram)
 	s.Equal(uint64(6), histogram.GetSampleCount())
 	s.Equal(float64(15), histogram.GetSampleSum())
 	s.Require().Len(histogram.Bucket, observations.BucketCount-1)

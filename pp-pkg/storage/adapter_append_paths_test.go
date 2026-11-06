@@ -58,7 +58,7 @@ func (s *AdapterAppendSuite) TestGoInputCompletionAndOwnership() {
 	snapshot := s.adapter.appendObservations.Snapshot()
 	s.Equal(appendobservations.LoadSnapshot{
 		Offered: appendobservations.LoadCount{Calls: 1, Samples: 3}, Admitted: appendobservations.LoadCount{Calls: 1, Samples: 3},
-		Completed: appendobservations.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3,
+		Completed: appendobservations.LoadCount{Calls: 1, Samples: 3}, AcceptedSamples: 3, CacheMissSeries: 1,
 		HeadID: s.proxy.Get().ID(), HeadEpoch: 1,
 	}, snapshot.Load())
 }
@@ -129,10 +129,10 @@ func (s *AdapterAppendSuite) TestRemoteWriteCountsSamplesRatherThanSeries() {
 	s.Equal(appendobservations.LoadCount{Calls: 1, Samples: 3}, snapshot.Load().Completed)
 	snapshot = s.adapter.appendObservations.Snapshot()
 	profile := snapshot.Distributions()
-	s.Equal(float64(3), testutil.Histogram(s.T(), profile.InputSamples).GetSampleSum())
-	s.Equal(float64(1), testutil.Histogram(s.T(), profile.InputSeries).GetSampleSum())
-	s.Equal(float64(3), testutil.Histogram(s.T(), profile.AcceptedSamples).GetSampleSum())
-	s.Equal(float64(1), testutil.Histogram(s.T(), profile.AcceptedSeries).GetSampleSum())
+	s.Equal(float64(3), testutil.Histogram(s.T(), &profile.InputSamples).GetSampleSum())
+	s.Equal(float64(1), testutil.Histogram(s.T(), &profile.InputSeries).GetSampleSum())
+	s.Equal(float64(3), testutil.Histogram(s.T(), &profile.AcceptedSamples).GetSampleSum())
+	s.Equal(float64(1), testutil.Histogram(s.T(), &profile.AcceptedSeries).GetSampleSum())
 }
 
 func (s *AdapterAppendSuite) TestRuleTransactionIsCountedOnlyAtActiveHeadCommit() {

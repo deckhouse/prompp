@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sys/cpu"
 
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations"
 	"github.com/prometheus/prometheus/pp/go/util/stagestats"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -31,6 +32,7 @@ type Observations struct {
 	clock   stagestats.Clock
 	stripes []stripe
 	mask    uint32
+	metrics observations.MetricCache
 }
 
 // NewObservations initializes a fixed number of stripes in clock's monotonic domain.
@@ -75,35 +77,9 @@ func (o *Observations) BeginQuery(statement parser.Statement) promql.QueryObserv
 	return promql.QueryObservation{Started: start, Type: uint8(kind), Stripe: index}
 }
 
-// Collect exports the same consistent profiles available to in-process readers.
+// Collect exports consistent profiles through a shared cache lasting 15 seconds.
 func (o *Observations) Collect(ch chan<- prometheus.Metric) {
-	snapshot := o.Snapshot()
-
-	for kind := range TypeCount {
-		profile := snapshot.Profile(kind)
-		name := kind.String()
-		ch <- prometheus.MustNewConstMetric(
-			operationsDesc, prometheus.CounterValue, float64(profile.Started()), name, "started",
-		)
-		ch <- prometheus.MustNewConstMetric(
-			operationsDesc, prometheus.CounterValue, float64(profile.Completed()), name, "completed",
-		)
-		ch <- prometheus.MustNewConstMetric(
-			operationsDesc, prometheus.CounterValue, float64(profile.Canceled()), name, "canceled",
-		)
-		ch <- prometheus.MustNewConstMetric(
-			operationsDesc, prometheus.CounterValue, float64(profile.Failed()), name, "failed",
-		)
-		ch <- prometheus.MustNewConstMetric(inflightDesc, prometheus.GaugeValue, float64(profile.Inflight()), name)
-		latency := profile.Latency()
-		window := profile.EvaluationWindow()
-		series := profile.ResultSeries()
-		samples := profile.EvaluatedSamples()
-		ch <- latency.Metric(latencyDesc, 1/float64(time.Second), name)
-		ch <- window.Metric(windowDesc, 1/float64(time.Second), name)
-		ch <- series.Metric(seriesDesc, 1, name)
-		ch <- samples.Metric(samplesDesc, 1, name)
-	}
+	o.metrics.Collect(ch, o.clock, o.collectMetrics)
 }
 
 // Describe implements [prometheus.Collector].
@@ -173,6 +149,38 @@ func (o *Observations) Snapshot() Snapshot {
 	}
 
 	return snapshot
+}
+
+// collectMetrics builds immutable metrics for all query kinds from one fresh [Observations.Snapshot].
+func (o *Observations) collectMetrics() []prometheus.Metric {
+	snapshot := o.Snapshot()
+	metrics := make([]prometheus.Metric, 0, int(TypeCount)*9)
+
+	for kind := range TypeCount {
+		profile := snapshot.Profile(kind)
+		name := kind.String()
+		latency := profile.Latency()
+		window := profile.EvaluationWindow()
+		series := profile.ResultSeries()
+		samples := profile.EvaluatedSamples()
+		metrics = append(metrics,
+			prometheus.MustNewConstMetric(operationsDesc, prometheus.CounterValue, float64(profile.Started()), name, "started"),
+			prometheus.MustNewConstMetric(
+				operationsDesc, prometheus.CounterValue, float64(profile.Completed()), name, "completed",
+			),
+			prometheus.MustNewConstMetric(
+				operationsDesc, prometheus.CounterValue, float64(profile.Canceled()), name, "canceled",
+			),
+			prometheus.MustNewConstMetric(operationsDesc, prometheus.CounterValue, float64(profile.Failed()), name, "failed"),
+			prometheus.MustNewConstMetric(inflightDesc, prometheus.GaugeValue, float64(profile.Inflight()), name),
+			latency.Metric(latencyDesc, 1/float64(time.Second), name),
+			window.Metric(windowDesc, 1/float64(time.Second), name),
+			series.Metric(seriesDesc, 1, name),
+			samples.Metric(samplesDesc, 1, name),
+		)
+	}
+
+	return metrics
 }
 
 //

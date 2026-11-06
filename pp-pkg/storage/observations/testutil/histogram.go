@@ -15,7 +15,7 @@ import (
 var histogramDesc = prometheus.NewDesc("test_histogram", "Test histogram.", nil, nil)
 
 // Histogram exports a histogram through [observations.Histogram.Metric] in its raw units.
-func Histogram(t testing.TB, histogram observations.Histogram) *dto.Histogram {
+func Histogram(t testing.TB, histogram *observations.Histogram) *dto.Histogram {
 	t.Helper()
 	var metric dto.Metric
 	require.NoError(t, histogram.Metric(histogramDesc, 1).Write(&metric))

@@ -61,7 +61,7 @@ func (o *Observation) Admit(headID string, generation uint64) int64 {
 
 // Finish accounts completed input and accepted output or a returned error, then releases outstanding gauges.
 // It returns the boundary time shared with the concurrency integrals.
-func (o *Observation) Finish(added, series uint64, err error) int64 {
+func (o *Observation) Finish(added, series, cacheMissSeries uint64, err error) int64 {
 	r := o.stripe
 	r.mu.Lock()
 	now := o.release()
@@ -71,6 +71,7 @@ func (o *Observation) Finish(added, series uint64, err error) int64 {
 		r.load.Completed.Calls++
 		r.load.Completed.Samples += o.samples
 		r.load.AcceptedSamples += added
+		r.load.CacheMissSeries += cacheMissSeries
 		r.profile.AcceptedSamples.Observe(added)
 		r.profile.AcceptedSeries.Observe(series)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

@@ -68,11 +68,14 @@ func (s *ObservationsSuite) TestConcurrentExecSnapshotsPreserveOutcomeCensus() {
 				snapshot := load.Snapshot()
 				p := snapshot.Profile(queryobservations.Unknown)
 				terminal := p.Completed() + p.Canceled() + p.Failed()
+				latency := p.Latency()
+				samples := p.EvaluatedSamples()
+				series := p.ResultSeries()
 
 				if p.Started() != p.Inflight()+terminal ||
-					testutil.Histogram(s.T(), p.Latency()).GetSampleCount() != terminal ||
-					testutil.Histogram(s.T(), p.EvaluatedSamples()).GetSampleCount() != terminal ||
-					testutil.Histogram(s.T(), p.ResultSeries()).GetSampleCount() != p.Completed() {
+					testutil.Histogram(s.T(), &latency).GetSampleCount() != terminal ||
+					testutil.Histogram(s.T(), &samples).GetSampleCount() != terminal ||
+					testutil.Histogram(s.T(), &series).GetSampleCount() != p.Completed() {
 					return errors.New("incoherent query profile snapshot")
 				}
 			}
@@ -143,7 +146,8 @@ func (s *ObservationsSuite) TestEngineHookIncludesInflightAndCancellation() {
 	pending := snapshot.Profile(queryobservations.Unknown)
 	s.Equal(uint64(1), pending.Started())
 	s.Equal(uint64(1), pending.Inflight())
-	s.Zero(testutil.Histogram(s.T(), pending.Latency()).GetSampleCount())
+	latency := pending.Latency()
+	s.Zero(testutil.Histogram(s.T(), &latency).GetSampleCount())
 	unblock()
 
 	select {
@@ -158,9 +162,12 @@ func (s *ObservationsSuite) TestEngineHookIncludesInflightAndCancellation() {
 	s.Equal(uint64(1), finished.Canceled())
 	s.Zero(finished.Completed())
 	s.Zero(finished.Inflight())
-	s.Equal(float64(3*time.Second), testutil.Histogram(s.T(), finished.Latency()).GetSampleSum())
-	s.Equal(uint64(1), testutil.Histogram(s.T(), finished.EvaluatedSamples()).GetSampleCount())
-	s.Zero(testutil.Histogram(s.T(), finished.ResultSeries()).GetSampleCount())
+	latency = finished.Latency()
+	samples := finished.EvaluatedSamples()
+	series := finished.ResultSeries()
+	s.Equal(float64(3*time.Second), testutil.Histogram(s.T(), &latency).GetSampleSum())
+	s.Equal(uint64(1), testutil.Histogram(s.T(), &samples).GetSampleCount())
+	s.Zero(testutil.Histogram(s.T(), &series).GetSampleCount())
 }
 
 func (s *ObservationsSuite) TestExportKeepsBoundedKindsAndNoExpressionLabels() {
@@ -218,10 +225,14 @@ func (s *ObservationsSuite) TestRangeWindowAndSuccessfulSizesAreIndependent() {
 	s.Equal(uint64(1), profile.Started())
 	s.Equal(uint64(1), profile.Completed())
 	s.Zero(profile.Inflight())
-	s.Equal(float64(300*time.Second), testutil.Histogram(s.T(), profile.EvaluationWindow()).GetSampleSum())
-	s.Equal(float64(2*time.Second), testutil.Histogram(s.T(), profile.Latency()).GetSampleSum())
-	s.Equal(float64(3), testutil.Histogram(s.T(), profile.ResultSeries()).GetSampleSum())
-	s.Equal(float64(7), testutil.Histogram(s.T(), profile.EvaluatedSamples()).GetSampleSum())
+	window := profile.EvaluationWindow()
+	latency := profile.Latency()
+	series := profile.ResultSeries()
+	samples := profile.EvaluatedSamples()
+	s.Equal(float64(300*time.Second), testutil.Histogram(s.T(), &window).GetSampleSum())
+	s.Equal(float64(2*time.Second), testutil.Histogram(s.T(), &latency).GetSampleSum())
+	s.Equal(float64(3), testutil.Histogram(s.T(), &series).GetSampleSum())
+	s.Equal(float64(7), testutil.Histogram(s.T(), &samples).GetSampleSum())
 	snapshot = s.load.Snapshot()
 	instant := snapshot.Profile(queryobservations.Instant)
 	s.Zero(instant.Started())
@@ -252,10 +263,13 @@ func (s *ObservationsSuite) TestReturnedErrorsAndAbortsNeverBecomeCompletedZeroR
 	s.Equal(uint64(2), profile.Failed())
 	s.Zero(profile.Completed())
 	s.Zero(profile.Inflight())
-	s.Equal(uint64(6), testutil.Histogram(s.T(), profile.Latency()).GetSampleCount())
-	s.Equal(uint64(6), testutil.Histogram(s.T(), profile.EvaluatedSamples()).GetSampleCount())
-	s.Equal(float64(18), testutil.Histogram(s.T(), profile.EvaluatedSamples()).GetSampleSum())
-	s.Zero(testutil.Histogram(s.T(), profile.ResultSeries()).GetSampleCount())
+	latency := profile.Latency()
+	samples := profile.EvaluatedSamples()
+	series := profile.ResultSeries()
+	s.Equal(uint64(6), testutil.Histogram(s.T(), &latency).GetSampleCount())
+	s.Equal(uint64(6), testutil.Histogram(s.T(), &samples).GetSampleCount())
+	s.Equal(float64(18), testutil.Histogram(s.T(), &samples).GetSampleSum())
+	s.Zero(testutil.Histogram(s.T(), &series).GetSampleCount())
 }
 
 func (s *ObservationsSuite) begin(query promql.Query) func(*promql.Result) {
