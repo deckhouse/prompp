@@ -1,0 +1,253 @@
+package autosharding
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/suite"
+)
+
+// CoreSuite drives directional evidence through real append/query/resource observations.
+type CoreSuite struct {
+	suite.Suite
+	f *coreFixture
+}
+
+func TestCoreSuite(t *testing.T) {
+	suite.Run(t, new(CoreSuite))
+}
+
+func (s *CoreSuite) SetupTest() {
+	s.f = newCoreFixture(s.T())
+}
+
+func (s *CoreSuite) TestBurstDoesNotSupplyConsecutivePressure() {
+	// Arrange
+	s.Equal(Hold, s.f.high().Action)
+	s.Equal(Hold, s.f.low().Action)
+
+	// Act
+	got := s.f.high()
+
+	// Assert
+	s.Equal(Hold, got.Action)
+	s.Equal(coreTestConfirming, string(got.Reason))
+}
+
+func (s *CoreSuite) TestConsecutivePressureProposesOddNeighborWithoutChangingActual() {
+	// Arrange
+	first := s.f.high()
+
+	// Act
+	got := s.f.high()
+	actual := s.f.capture()
+
+	// Assert
+	s.Equal(Hold, first.Action)
+	s.Equal(Increase, got.Action)
+	s.Equal(uint16(2), got.CurrentShards)
+	s.Equal(uint16(3), got.CandidateShards)
+	s.True(got.QueriesObserved)
+	s.Equal(uint16(2), actual.Observation.Resource.Head().Shards)
+}
+
+func (s *CoreSuite) TestDuplicateSnapshotsDoNotConsumeOrDiscardEvidence() {
+	// Arrange
+	s.Equal(Hold, s.f.high().Action)
+	repeated := s.f.capture()
+	duplicate := s.f.core.Observe(repeated)
+
+	// Act
+	got := s.f.high()
+
+	// Assert
+	s.Equal(Hold, duplicate.Action)
+	s.Equal("duplicate_observation", string(duplicate.Reason))
+	s.Equal(Increase, got.Action)
+}
+
+func (s *CoreSuite) TestExplicitIdlePolicyProposesWithoutClaimingQueryLatency() {
+	// Arrange
+	s.f.emitQueries = false
+	s.f.policy.AllowQueryIdle = true
+	s.f.policy.UpWindows, s.f.policy.DownWindows = 1, 1
+	s.f.restart()
+
+	// Act
+	got := s.f.high()
+
+	// Assert
+	s.Equal(Increase, got.Action)
+	s.False(got.QueriesObserved)
+}
+
+func (s *CoreSuite) TestInvalidSameTimestampObservationBreaksEvidence() {
+	cases := []struct {
+		name   string
+		change func(*coreFixture)
+		reason string
+	}{
+		{"failed_probe", func(f *coreFixture) { f.processError = errors.New("probe unavailable") }, "telemetry_unavailable"},
+		{"cpu_change", func(f *coreFixture) { f.process.Budget.AllowedCPUs = "4-7" }, "cpu_changed"},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newCoreFixture(s.T())
+			s.Equal(Hold, f.high().Action)
+			budget := f.process.Budget
+			tc.change(f)
+
+			// Act
+			invalid := f.core.Observe(f.capture())
+			f.processError, f.process.Budget = nil, budget
+			next := f.high()
+
+			// Assert
+			s.Equal(tc.reason, string(invalid.Reason))
+			s.Equal(Hold, next.Action)
+		})
+	}
+}
+
+func (s *CoreSuite) TestIdentityChangesResetConsecutiveEvidence() {
+	cases := []struct {
+		name       string
+		change     func(*coreFixture)
+		nextAction Action
+		lastAction Action
+	}{
+		{"policy", func(f *coreFixture) { f.input.Observation.Epoch++ }, Hold, Increase},
+		{"external_profile", func(f *coreFixture) { f.input.Observation.Profile++ }, Hold, Increase},
+		{"head", func(f *coreFixture) { f.head.ID = "next-head" }, Hold, Increase},
+		{"generation", func(f *coreFixture) { f.head.Generation++ }, Hold, Increase},
+		{"cpu_affinity", func(f *coreFixture) { f.process.Budget.AllowedCPUs = "4-7" }, Hold, Increase},
+		{"quota", func(f *coreFixture) { f.process.Budget.QuotaCPUs = 2 }, Hold, Increase},
+		{"append_shape", func(f *coreFixture) { f.inputSamples = 256 }, Increase, Hold},
+		{"query_shape", func(f *coreFixture) { f.querySeries = 128 }, Increase, Hold},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newCoreFixture(s.T())
+			s.Equal(Hold, f.high().Action)
+			tc.change(f)
+
+			// Act
+			got := f.high()
+			next, last := f.high(), f.high()
+
+			// Assert
+			s.Equal(Hold, got.Action)
+			s.Zero(got.CandidateShards)
+			s.Equal(tc.nextAction, next.Action)
+			s.Equal(tc.lastAction, last.Action)
+		})
+	}
+}
+
+func (s *CoreSuite) TestKnownPendingSamplesRemainPressureDespiteFastCompletedCalls() {
+	// Arrange
+	for range 6 {
+		call := s.f.append.Begin()
+		call.SetInput(16, 4)
+		call.Wait()
+	}
+	s.Equal(Hold, s.f.low().Action)
+
+	// Act
+	for range 6 {
+		call := s.f.append.Begin()
+		call.SetInput(16, 4)
+		call.Wait()
+	}
+	got := s.f.low()
+
+	// Assert
+	s.Equal(Increase, got.Action)
+	s.Equal(uint16(3), got.CandidateShards)
+	s.Equal(coreTestPressure, string(got.Reason))
+}
+
+func (s *CoreSuite) TestNeutralWindowBreaksDirectionalEvidence() {
+	// Arrange
+	s.Equal(Hold, s.f.high().Action)
+	neutral := s.f.step(time.Millisecond, 23*time.Millisecond, 8*time.Millisecond)
+
+	// Act
+	got := s.f.high()
+
+	// Assert
+	s.Equal(Hold, neutral.Action)
+	s.Equal("within_hysteresis", string(neutral.Reason))
+	s.Equal(Hold, got.Action)
+}
+
+func (s *CoreSuite) TestPendingCallsNeverBecomeDownscaleHeadroom() {
+	// Arrange
+	s.f.policy.UpWindows, s.f.policy.DownWindows = 1, 1
+	s.f.restart()
+	for range 2 {
+		call := s.f.append.Begin()
+		call.SetInput(16, 4)
+		call.Wait()
+	}
+
+	// Act
+	got := s.f.low()
+
+	// Assert
+	s.NotEqual(Decrease, got.Action)
+	s.Zero(got.CandidateShards)
+}
+
+func (s *CoreSuite) TestShortSnapshotsAccumulateOneWindowAtATime() {
+	// Arrange
+	s.f.interval = 0
+	var first, second Decision
+
+	// Act
+	for range 7 {
+		first = s.f.high()
+	}
+	for range 7 {
+		second = s.f.high()
+	}
+
+	// Assert
+	s.Equal(Hold, first.Action)
+	s.Equal(coreTestConfirming, string(first.Reason))
+	s.Equal(Increase, second.Action)
+}
+
+func (s *CoreSuite) TestSpareCapacityRequiresLongerConfirmationThanGrowth() {
+	// Arrange
+	first := s.f.low()
+	second := s.f.low()
+
+	// Act
+	got := s.f.low()
+
+	// Assert
+	s.Equal(Hold, first.Action)
+	s.Equal(Hold, second.Action)
+	s.Equal(Decrease, got.Action)
+	s.Equal(uint16(1), got.CandidateShards)
+}
+
+func (s *CoreSuite) TestStraddlingAppendBucketDoesNotProvePressureOrReserve() {
+	// Arrange
+	s.f.policy.UpWindows, s.f.policy.DownWindows = 1, 1
+	s.f.restart()
+
+	// Act
+	got := s.f.step(time.Millisecond, 39*time.Millisecond, 8*time.Millisecond)
+
+	// Assert
+	s.Equal(Hold, got.Action)
+	s.Equal("append_budget_uncertain", string(got.Reason))
+	s.Zero(got.CandidateShards)
+}

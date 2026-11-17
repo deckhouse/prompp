@@ -18,7 +18,7 @@ func BenchmarkObservationsCollect(b *testing.B) {
 	clock := clockwork.NewRealClock()
 	observer := NewObservations(clock, appender.NewObservations(clock), func(context.Context) (Head, error) {
 		return Head{CreatedAt: clock.Now()}, nil
-	})
+	}, ReadProcess)
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(observer)
 	families, err := registry.Gather()
@@ -48,7 +48,7 @@ func TestUnavailableProbeExportsValidityWithoutInventingResourceValues(t *testin
 	clock := clockwork.NewFakeClockAt(time.Unix(0, 0))
 	observer := NewObservations(clock, appender.NewObservations(clock), func(context.Context) (Head, error) {
 		return Head{}, errors.New("head unavailable")
-	})
+	}, ReadProcess)
 	registry := prometheus.NewPedanticRegistry()
 	require.NoError(t, registry.Register(observer))
 

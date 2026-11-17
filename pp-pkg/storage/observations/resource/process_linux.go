@@ -3,6 +3,7 @@
 package resource
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -13,9 +14,13 @@ import (
 // bytesPerKiB converts procfs meminfo values, which retain the kernel's KiB units.
 const bytesPerKiB = 1024
 
-// readProcess samples process counters and resource budgets from procfs and visible cgroup v2 limits.
+// ReadProcess samples process counters and resource budgets from procfs and visible cgroup v2 limits.
 // Missing, malformed or unsupported inputs return an error instead of an estimated budget.
-func readProcess() (Process, error) {
+func ReadProcess(ctx context.Context) (Process, error) {
+	if err := ctx.Err(); err != nil {
+		return Process{}, fmt.Errorf("read process resources: %w", err)
+	}
+
 	fs, err := procfs.NewDefaultFS()
 	if err != nil {
 		return Process{}, fmt.Errorf("open proc filesystem: %w", err)

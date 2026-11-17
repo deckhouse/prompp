@@ -46,6 +46,7 @@ func (s *ResourceCollectSuite) SetupTest() {
 
 			return Head{}, s.headError
 		},
+		ReadProcess,
 	)
 	s.registry = prometheus.NewPedanticRegistry()
 	s.Require().NoError(s.registry.Register(s.observer))

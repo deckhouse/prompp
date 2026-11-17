@@ -44,19 +44,21 @@ var (
 
 // Observations samples process and head resources only on demand; it adds no periodic goroutine.
 type Observations struct {
-	clock    clockwork.Clock
-	append   *appender.Observations
-	readHead func(context.Context) (Head, error)
-	metrics  observations.MetricCache
+	clock       clockwork.Clock
+	append      *appender.Observations
+	readHead    func(context.Context) (Head, error)
+	readProcess func(context.Context) (Process, error)
+	metrics     observations.MetricCache
 }
 
-// NewObservations binds the resource sampler to the owner's actual-head reader and monotonic clock domain.
+// NewObservations binds the sampler to explicit process/head probes and the owner's monotonic clock domain.
 func NewObservations(
 	clock clockwork.Clock,
 	appendObserver *appender.Observations,
 	readHead func(context.Context) (Head, error),
+	readProcess func(context.Context) (Process, error),
 ) *Observations {
-	return &Observations{clock: clock, append: appendObserver, readHead: readHead}
+	return &Observations{clock: clock, append: appendObserver, readHead: readHead, readProcess: readProcess}
 }
 
 // Collect shares resource probes across scrapers for 15 seconds, including unavailable results.
@@ -75,7 +77,7 @@ func (*Observations) Describe(ch chan<- *prometheus.Desc) {
 // It bypasses the export cache for explicit in-process reads.
 func (o *Observations) Snapshot(ctx context.Context) Snapshot {
 	startedAt := o.append.Now()
-	process, processErr := readProcess()
+	process, processErr := o.readProcess(ctx)
 	head, headErr := o.readHead(ctx)
 	age := o.clock.Now().Sub(head.CreatedAt)
 	err := errors.Join(processErr, headErr)

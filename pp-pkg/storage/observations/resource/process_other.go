@@ -2,9 +2,12 @@
 
 package resource
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
-// readProcess reports that process resource sampling is unavailable on non-Linux platforms.
-func readProcess() (Process, error) {
+// ReadProcess reports that process resource sampling is unavailable on non-Linux platforms.
+func ReadProcess(context.Context) (Process, error) {
 	return Process{}, errors.New("process resource sampling is only supported on Linux")
 }

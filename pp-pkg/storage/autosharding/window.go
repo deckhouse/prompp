@@ -1,0 +1,180 @@
+package autosharding
+
+import (
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations"
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
+)
+
+// latencyPercentile selects the policy's nearest-rank p95 without interpolation.
+const latencyPercentile = 95
+
+// windowProfile bounds observable input/query shapes without retaining individual operations.
+type windowProfile struct {
+	samplesLower float64
+	samplesUpper float64
+	seriesLower  float64
+	seriesUpper  float64
+	queryTypes   uint8
+	queries      [query.TypeCount][6]float64
+}
+
+// window contains one non-overlapping, qualified interval and conservative latency bounds.
+type window struct {
+	before  appender.LoadSnapshot
+	current appender.LoadSnapshot
+	latency observations.Bounds
+	wait    observations.Bounds
+	profile windowProfile
+}
+
+// newWindow reuses resource eligibility before checking query timing and immutable histogram deltas.
+func newWindow(previous, current Observation, now int64, policy *Policy) (window, Reason) {
+	if reason := current.Resource.Qualify(&previous.Resource, now, policy.Window); reason != string(reasonQualified) {
+		return window{}, Reason(reason)
+	}
+
+	if current.QueryStartedAt < previous.QueryFinishedAt ||
+		current.QueryStartedAt < 0 || current.QueryStartedAt > now ||
+		now-current.QueryStartedAt > int64(policy.Window.MaxStaleness) {
+		return window{}, reasonQueryTiming
+	}
+
+	for _, point := range [...]*Observation{&previous, &current} {
+		at := point.Resource.ObservedAt()
+		profile := point.Resource.Head().Append
+		if profile.ObservedAt() < 0 || profile.ObservedAt() > at ||
+			at-profile.ObservedAt() > int64(policy.Window.MaxStaleness) {
+			return window{}, reasonAppendTiming
+		}
+
+		if at < 0 || point.QueryStartedAt < 0 || point.QueryStartedAt > point.QueryFinishedAt ||
+			point.QueryFinishedAt > now ||
+			point.QueryStartedAt-at > int64(policy.MaxQuerySkew) ||
+			at-point.QueryFinishedAt > int64(policy.MaxQuerySkew) ||
+			point.QueryFinishedAt-point.QueryStartedAt > int64(policy.MaxQuerySkew) {
+			return window{}, reasonQueryTiming
+		}
+	}
+
+	oldProfile, profile := previous.Resource.Head().Append, current.Resource.Head().Append
+	oldDistributions, distributions := oldProfile.Distributions(), profile.Distributions()
+	latency, latencyOK := distributions.Latency.Delta(&oldDistributions.Latency)
+	wait, waitOK := distributions.AdmissionWait.Delta(&oldDistributions.AdmissionWait)
+	samples, samplesOK := distributions.InputSamples.Delta(&oldDistributions.InputSamples)
+	series, seriesOK := distributions.InputSeries.Delta(&oldDistributions.InputSeries)
+	if !latencyOK || !waitOK || !samplesOK || !seriesOK {
+		return window{}, reasonHistogram
+	}
+
+	result := window{before: oldProfile.Load(), current: profile.Load()}
+	var latencyKnown, waitKnown, samplesKnown, seriesKnown bool
+	result.latency, latencyKnown = latency.Quantile(latencyPercentile)
+	result.wait, waitKnown = wait.Quantile(latencyPercentile)
+	inputSamples, samplesKnown := samples.Quantile(latencyPercentile)
+	inputSeries, seriesKnown := series.Quantile(latencyPercentile)
+	if !latencyKnown || !waitKnown || !samplesKnown || !seriesKnown ||
+		result.latency.Count != result.current.Completed.Calls-result.before.Completed.Calls {
+		return window{}, reasonHistogram
+	}
+
+	result.profile = windowProfile{
+		samplesLower: inputSamples.Lower, samplesUpper: inputSamples.Upper,
+		seriesLower: inputSeries.Lower, seriesUpper: inputSeries.Upper,
+	}
+
+	return result, result.qualifyQueries(previous, current, policy)
+}
+
+// pressure distinguishes proven overload from the stricter reserve required before a downscale trial.
+func (w *window) pressure(policy *Policy) Action {
+	beforePending := w.before.WaitingSamples + w.before.InflightSamples
+	pending := w.current.WaitingSamples + w.current.InflightSamples
+	if w.latency.Lower >= float64(policy.AppendP95) || w.wait.Lower >= float64(policy.WaitP95) ||
+		(pending > policy.PendingSamples && pending > beforePending) {
+		return Increase
+	}
+
+	if w.latency.Upper <= float64(policy.DownAppendP95) && w.wait.Upper <= float64(policy.DownWaitP95) &&
+		pending <= policy.DownPendingSamples && pending <= beforePending &&
+		w.current.Offered.Samples-w.before.Offered.Samples <= w.current.Completed.Samples-w.before.Completed.Samples {
+		return Decrease
+	}
+
+	return Hold
+}
+
+// qualifyQueries preserves missing/error/inflight outcomes and checks only observed absolute query budgets.
+// Relative candidate evaluation belongs to the later post-publication trial owner.
+func (w *window) qualifyQueries(previous, current Observation, policy *Policy) Reason {
+	for kind := range query.TypeCount {
+		before, after := previous.Queries.Profile(kind), current.Queries.Profile(kind)
+		if after.Started() < before.Started() || after.Completed() < before.Completed() ||
+			after.Failed() < before.Failed() || after.Canceled() < before.Canceled() {
+			return reasonQueryIncomplete
+		}
+
+		if before.Inflight() != 0 || after.Inflight() != 0 ||
+			before.Failed() != after.Failed() || before.Canceled() != after.Canceled() {
+			return reasonQueryIncomplete
+		}
+
+		completed := after.Completed() - before.Completed()
+		if after.Started()-before.Started() != completed {
+			return reasonQueryIncomplete
+		}
+
+		if completed == 0 {
+			continue
+		}
+
+		if kind == query.Unknown {
+			return reasonQueryProfile
+		}
+
+		if completed < policy.MinQueryCalls {
+			return reasonQueryExposure
+		}
+
+		oldLatency, latency := before.Latency(), after.Latency()
+		delta, valid := latency.Delta(&oldLatency)
+		bounds, known := delta.Quantile(latencyPercentile)
+		if !valid || !known || bounds.Count != completed {
+			return reasonQueryIncomplete
+		}
+
+		if bounds.Upper > float64(policy.QueryP95) {
+			if bounds.Lower >= float64(policy.QueryP95) {
+				return reasonQueryBudget
+			}
+
+			return reasonQueryUncertain
+		}
+
+		previousShapes := [...]observations.Histogram{
+			before.EvaluationWindow(), before.ResultSeries(), before.EvaluatedSamples(),
+		}
+		shapes := [...]observations.Histogram{
+			after.EvaluationWindow(), after.ResultSeries(), after.EvaluatedSamples(),
+		}
+
+		for index := range shapes {
+			shape, shapeValid := shapes[index].Delta(&previousShapes[index])
+			shapeBounds, shapeKnown := shape.Quantile(latencyPercentile)
+			if !shapeValid || !shapeKnown || shapeBounds.Count != completed {
+				return reasonQueryIncomplete
+			}
+
+			w.profile.queries[kind][index*2] = shapeBounds.Lower
+			w.profile.queries[kind][index*2+1] = shapeBounds.Upper
+		}
+
+		w.profile.queryTypes |= 1 << kind
+	}
+
+	if w.profile.queryTypes == 0 && !policy.AllowQueryIdle {
+		return reasonQueryIdle
+	}
+
+	return reasonQualified
+}

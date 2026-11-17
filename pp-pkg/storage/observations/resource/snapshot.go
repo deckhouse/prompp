@@ -113,6 +113,8 @@ func (s *Snapshot) Qualify(previous *Snapshot, now int64, requirements Requireme
 	if elapsed <= 0 || elapsed > requirements.MaxDuration ||
 		staleness < 0 || staleness > requirements.MaxStaleness ||
 		time.Duration(now-s.startedAt) > requirements.MaxStaleness ||
+		previous.startedAt < 0 || previous.observedAt < previous.startedAt ||
+		time.Duration(previous.observedAt-previous.startedAt) > requirements.MaxStaleness ||
 		s.startedAt < previous.observedAt {
 		return "stale_window"
 	}

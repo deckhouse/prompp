@@ -103,7 +103,9 @@ func NewAdapter(
 	ar.hashdexLimits.Store(cppbridge.DefaultWALHashdexLimits())
 	ar.queryObservations = util.MustRegisterOrGet(registerer, qobservations.NewObservations(ar.appendObservations))
 	ar.resourceObservations = util.MustRegisterOrGet(
-		registerer, robservations.NewObservations(clock, ar.appendObservations, ar.resourceSnapshot),
+		registerer, robservations.NewObservations(
+			clock, ar.appendObservations, ar.resourceSnapshot, robservations.ReadProcess,
+		),
 	)
 
 	return ar
