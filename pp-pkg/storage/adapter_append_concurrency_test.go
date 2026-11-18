@@ -120,9 +120,13 @@ func (s *AdapterAppendConcurrencySuite) TestQueuedAppendIsAttributedToPublishedH
 		release := f.holdAdmission(t)
 		defer release()
 		old := f.proxy.Get()
-		next, err := f.builder.Build(1, 3)
-		require.NoError(t, err)
-		require.NoError(t, f.proxy.AddWithReplace(old, 0))
+		next, publish := prepareTestRotation(
+			t,
+			f.builder,
+			f.proxy,
+			old.Generation()+1,
+			3,
+		)
 		done := make(chan error, 1)
 		go func() {
 			_, err := f.adapter.AppendTimeSeries(f.ctx, f.batch(3), f.state, false)
@@ -130,7 +134,7 @@ func (s *AdapterAppendConcurrencySuite) TestQueuedAppendIsAttributedToPublishedH
 		}()
 		synctest.Wait()
 		replaced := make(chan error, 1)
-		go func() { replaced <- f.proxy.Replace(f.ctx, next) }()
+		go func() { replaced <- publish(f.ctx) }()
 		synctest.Wait()
 		snapshot := f.adapter.appendObservations.Snapshot()
 		require.Equal(t, uint64(1), snapshot.Load().Waiting)

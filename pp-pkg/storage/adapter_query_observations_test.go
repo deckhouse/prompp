@@ -18,11 +18,14 @@ func TestQueryProfileCountsOneExecAcrossHeads(t *testing.T) {
 	fixture.SetupTest()
 	_, err := fixture.adapter.AppendTimeSeries(fixture.ctx, fixture.batch(3), fixture.state, false)
 	require.NoError(t, err)
-	old := fixture.proxy.Get()
-	next, err := fixture.builder.Build(1, 2)
-	require.NoError(t, err)
-	require.NoError(t, fixture.proxy.AddWithReplace(old, 0))
-	require.NoError(t, fixture.proxy.Replace(fixture.ctx, next))
+	_, publish := prepareTestRotation(
+		t,
+		fixture.builder,
+		fixture.proxy,
+		fixture.proxy.Get().Generation()+1,
+		2,
+	)
+	require.NoError(t, publish(fixture.ctx))
 	_, err = fixture.adapter.AppendTimeSeries(fixture.ctx, fixture.batch(3), fixture.state, false)
 	require.NoError(t, err)
 	engine := promql.NewEngine(promql.EngineOpts{

@@ -1,0 +1,427 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/go-kit/log"
+	"github.com/jonboulle/clockwork"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
+
+	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/pp/go/storage/catalog"
+	"github.com/prometheus/prometheus/pp/go/storage/head/container"
+	"github.com/prometheus/prometheus/pp/go/storage/head/head"
+	"github.com/prometheus/prometheus/pp/go/storage/head/keeper"
+	"github.com/prometheus/prometheus/pp/go/storage/head/services"
+	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
+)
+
+const (
+	// rotationTestSeed is the original unpinned actual shard count.
+	rotationTestSeed = 2
+	// rotationTestTarget is an odd automatic candidate, exercising the unequal-shard path.
+	rotationTestTarget = 3
+	// rotationTestPin is the manual target used to supersede a pending automatic request.
+	rotationTestPin = 5
+)
+
+// RotationRequestsSuite exercises the serialized owner, priority publication and real catalog/WAL lifecycle.
+type RotationRequestsSuite struct {
+	suite.Suite
+}
+
+func TestRotationRequestsSuite(t *testing.T) {
+	suite.Run(t, new(RotationRequestsSuite))
+}
+
+func (s *RotationRequestsSuite) TestAppliedReceiptSurvivesCleanupFailure() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		cleanupErr := errors.New("catalog status write failed")
+		f.informer.SetActiveStatusFunc = func(string) error { return cleanupErr }
+		f.start()
+		old := f.manager.proxy.Get()
+
+		// Act
+		result := <-f.submit(t.Context(), f.request())
+
+		// Assert
+		check := require.New(t)
+		check.True(result.Applied)
+		check.ErrorIs(result.Err, cleanupErr)
+		check.Equal(f.source(), result.Actual)
+		check.NotZero(result.PublishedAt)
+		check.True(old.IsReadOnly())
+		request := f.request()
+		request.Target = rotationTestPin
+		_, err := f.manager.rotationRequests.Submit(t.Context(), request)
+		check.ErrorIs(err, services.ErrRotationDegraded)
+	})
+}
+
+func (s *RotationRequestsSuite) TestCancellationBeforePublicationDiscardsCandidate() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		f.start()
+		old := f.manager.proxy.Get()
+		release := f.holdAppend()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		completion := f.submit(ctx, f.request())
+		synctest.Wait()
+		candidate := <-f.prepared
+
+		// Act
+		cancel()
+		result := <-completion
+		release()
+
+		// Assert
+		check := require.New(t)
+		check.ErrorIs(result.Err, context.Canceled)
+		check.False(result.Applied)
+		check.Zero(result.PublishedAt)
+		check.Same(old, f.manager.proxy.Get())
+		check.Empty(f.manager.proxy.Heads())
+		check.NoDirExists(filepath.Join(f.dir, candidate))
+		check.Len(f.catalog.List(nil, nil), 1)
+	})
+}
+
+func (s *RotationRequestsSuite) TestFullKeeperRejectsAutomaticWithoutEviction() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		for i := range keeper.MinHeadConvertingQueueSize {
+			h, err := f.manager.builder.Build(0, rotationTestSeed)
+			check.NoError(err)
+			check.NoError(f.manager.proxy.Add(h, time.Duration(i)))
+		}
+
+		old, retained := f.manager.proxy.Get(), f.manager.proxy.Heads()
+		f.start()
+
+		// Act
+		result := <-f.submit(t.Context(), f.request())
+
+		// Assert
+		check.False(result.Applied)
+		check.ErrorIs(result.Err, keeper.ErrorNoSlots)
+		check.Same(old, f.manager.proxy.Get())
+		check.ElementsMatch(retained, f.manager.proxy.Heads())
+		check.NoDirExists(filepath.Join(f.dir, <-f.prepared))
+	})
+}
+
+func (s *RotationRequestsSuite) TestManualReloadSupersedesCandidateAtPublication() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		f.start()
+		old := f.manager.proxy.Get()
+		release := f.holdAppend()
+		completion := f.submit(t.Context(), f.request())
+		synctest.Wait()
+		candidate := <-f.prepared
+		check.DirExists(filepath.Join(f.dir, candidate))
+		check.Len(f.catalog.List(nil, nil), 1)
+		check.Empty(f.manager.proxy.Heads())
+		check.Empty(completion)
+
+		// Act
+		f.applyPin(rotationTestPin)
+		release()
+		result := <-completion
+		synctest.Wait()
+
+		// Assert
+		check.ErrorIs(result.Err, services.ErrStaleRotation)
+		check.False(result.Applied)
+		check.Equal(old.ID(), result.Actual.ID)
+		check.NoDirExists(filepath.Join(f.dir, candidate))
+		check.Equal(uint16(rotationTestPin), f.manager.proxy.Get().NumberOfShards())
+		check.Equal(uint64(1), f.manager.proxy.Get().Generation())
+		check.Equal([]*Head{old}, f.manager.proxy.Heads())
+	})
+}
+
+func (s *RotationRequestsSuite) TestPinABAInvalidatesOlderEpoch() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		f.start()
+		release := f.holdAppend()
+		completion := f.submit(t.Context(), f.request())
+		synctest.Wait()
+		candidate := <-f.prepared
+
+		// Act
+		f.applyPin(rotationTestSeed)
+		f.applyPin(0)
+		release()
+		result := <-completion
+
+		// Assert
+		check := require.New(t)
+		check.ErrorIs(result.Err, services.ErrStaleRotation)
+		check.False(result.Applied)
+		check.Equal(uint16(rotationTestSeed), f.manager.proxy.Get().NumberOfShards())
+		check.Empty(f.manager.proxy.Heads())
+		check.NoDirExists(filepath.Join(f.dir, candidate))
+	})
+}
+
+func (s *RotationRequestsSuite) TestPreparedHeadDiscardIsIdempotent() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		prepared, err := f.manager.builder.PrepareRotation(1, rotationTestTarget)
+		check.NoError(err)
+		id := prepared.Head.ID()
+		check.DirExists(filepath.Join(f.dir, id))
+		_, err = f.catalog.Get(id)
+		check.Error(err)
+
+		// Act
+		first, second := prepared.Discard(), prepared.Discard()
+
+		// Assert
+		check.NoError(first)
+		check.NoError(second)
+		check.Error(prepared.Register())
+		check.NoDirExists(filepath.Join(f.dir, id))
+		check.Len(f.catalog.List(nil, nil), 1)
+	})
+}
+
+func (s *RotationRequestsSuite) TestPublicationAcknowledgesActualAndTimerKeepsTarget() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		f.start()
+		old := f.manager.proxy.Get()
+		release := f.holdAppend()
+		request := f.request()
+		completion := f.submit(t.Context(), request)
+		synctest.Wait()
+		check.Empty(completion)
+		check.Same(old, f.manager.proxy.Get())
+		_, err := f.manager.rotationRequests.Submit(t.Context(), request)
+		check.ErrorIs(err, services.ErrRotationBusy)
+
+		// Act
+		release()
+		result, received := <-completion
+		_, acceptsAnotherResult := <-completion
+		afterAuto := f.source()
+		replay := <-f.submit(t.Context(), request)
+		f.timer <- struct{}{}
+		synctest.Wait()
+
+		// Assert
+		check.True(received)
+		check.NotNil(result)
+		check.False(acceptsAnotherResult)
+		check.NoError(result.Err)
+		check.True(result.Applied)
+		check.NotZero(result.PublishedAt)
+		check.Equal(afterAuto, result.Actual)
+		check.Equal(uint16(rotationTestTarget), result.Actual.Shards)
+		check.Equal(old.Generation()+1, result.Actual.Generation)
+		check.ErrorIs(replay.Err, services.ErrStaleRotation)
+		check.Equal(result.Actual.Generation+1, f.source().Generation)
+		check.Equal(result.Actual.Shards, f.source().Shards)
+		check.Equal(result.Actual.Shards, f.manager.ShardingState().DesiredShards)
+		check.Len(f.manager.proxy.Heads(), 2)
+	})
+}
+
+func (s *RotationRequestsSuite) TestShutdownResolvesPendingRequest() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		completion := f.submit(t.Context(), f.request())
+		f.stop()
+
+		// Act
+		f.start()
+		result, received := <-completion
+		_, acceptsAnotherResult := <-completion
+		_, err := f.manager.rotationRequests.Submit(t.Context(), f.request())
+
+		// Assert
+		check := require.New(t)
+		check.True(received)
+		check.NotNil(result)
+		check.False(acceptsAnotherResult)
+		check.False(result.Applied)
+		check.ErrorIs(result.Err, services.ErrRotationStopped)
+		check.ErrorIs(err, services.ErrRotationStopped)
+		check.Equal(uint16(rotationTestSeed), f.source().Shards)
+	})
+}
+
+// rotationFixture owns native heads and lets a deterministic test hold append admission or service shutdown.
+type rotationFixture struct {
+	t        *testing.T
+	ctx      context.Context
+	stop     context.CancelFunc
+	catalog  *catalog.Catalog
+	manager  *Manager
+	informer *mock.HeadInformerMock
+	registry *prometheus.Registry
+	dir      string
+	prepared chan string
+	timer    chan struct{}
+}
+
+// newRotationFixture prepares one actual head, but starts the owner only on request.
+func newRotationFixture(t *testing.T) *rotationFixture {
+	t.Helper()
+	dir := t.TempDir()
+	journal, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, journal.Close()) })
+	registry := prometheus.NewRegistry()
+	ctlg, err := catalog.New(
+		clockwork.NewFakeClockAt(time.Unix(1000, 0)),
+		journal,
+		catalog.DefaultIDGenerator{},
+		catalog.DefaultMaxLogFileSize,
+		registry,
+	)
+	require.NoError(t, err)
+	builder := NewBuilder(ctlg, dir, 1024, registry, 0)
+	active, err := builder.Build(0, rotationTestSeed)
+	require.NoError(t, err)
+	info := &headInformer{catalog: ctlg}
+	require.NoError(t, info.SetActiveStatus(active.ID()))
+	proxy := NewProxy(
+		container.NewWeighted(active, container.DefaultBackPressure),
+		keeper.NewKeeper[Head](keeper.MinHeadConvertingQueueSize, NewTriggerNotifier()),
+		services.CFSViaRange[*shard.Shard, *Head],
+	)
+	t.Cleanup(func() { require.NoError(t, proxy.Close()) })
+	cfg := NewConfig(rotationTestSeed)
+	manager := &Manager{cfg: cfg, proxy: proxy, rotationRequests: services.NewRotationRequests(cfg), builder: builder}
+	ctx, stop := context.WithCancel(t.Context())
+	t.Cleanup(stop)
+
+	return &rotationFixture{
+		t: t, ctx: ctx, stop: stop, catalog: ctlg, manager: manager, registry: registry, dir: dir,
+		informer: &mock.HeadInformerMock{
+			CreatedAtFunc: info.CreatedAt, SetActiveStatusFunc: info.SetActiveStatus,
+			SetRotatedStatusFunc: info.SetRotatedStatus,
+		},
+		prepared: make(chan string, 4), timer: make(chan struct{}, 1),
+	}
+}
+
+// applyPin exercises the actual receiver-config reload rather than changing test-only state.
+func (f *rotationFixture) applyPin(shards uint16) {
+	f.t.Helper()
+	raw := ""
+	if shards != 0 {
+		raw = "number_of_shards: " + strconv.FormatUint(uint64(shards), 10) + "\n"
+	}
+
+	cfg, err := config.Load(raw, false, log.NewNopLogger())
+	require.NoError(f.t, err)
+
+	require.NoError(f.t, f.manager.ApplyConfig(cfg))
+}
+
+// holdAppend keeps one admitted operation active until the test calls the returned release.
+func (f *rotationFixture) holdAppend() func() {
+	f.t.Helper()
+	entered, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	unblock := sync.OnceFunc(func() { close(release) })
+	f.t.Cleanup(func() {
+		unblock()
+		require.NoError(f.t, <-done)
+	})
+	go func() {
+		done <- f.manager.proxy.With(f.ctx, func(*Head) error {
+			close(entered)
+			<-release
+
+			return nil
+		})
+	}()
+	<-entered
+
+	return unblock
+}
+
+// request binds the currently visible head and configuration revision.
+func (f *rotationFixture) request() services.RotationRequest {
+	return services.RotationRequest{
+		Source: f.source(), Target: rotationTestTarget, PolicyEpoch: f.manager.rotationRequests.PolicyEpoch(),
+	}
+}
+
+// source reads the actual head without accessing the configured target.
+func (f *rotationFixture) source() services.RotationHead {
+	h := f.manager.proxy.Get()
+
+	return services.RotationHead{ID: h.ID(), Generation: h.Generation(), Shards: h.NumberOfShards()}
+}
+
+// start launches the real owner and ensures it is joined before releasing the native fixture.
+func (f *rotationFixture) start() {
+	f.t.Helper()
+	m := f.manager
+	rotator := services.NewRotator(
+		m.proxy,
+		func(generation uint64, shards uint16) (services.PreparedHead[*Head], error) {
+			prepared, err := m.builder.PrepareRotation(generation, shards)
+			if err == nil {
+				f.prepared <- prepared.Head.ID()
+			}
+
+			return prepared, err
+		},
+		&mock.MediatorMock{CFunc: func() <-chan struct{} { return f.timer }},
+		m.cfg,
+		f.informer,
+		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](shard.CopyLSSWithShrink),
+		func() {},
+		f.registry,
+		m.rotationRequests,
+	)
+	m.rotationEpoch = rotator.RotationEpoch
+	done := make(chan error, 1)
+	go func() { done <- rotator.Execute(f.ctx) }()
+	f.t.Cleanup(func() {
+		f.stop()
+		require.NoError(f.t, <-done)
+	})
+}
+
+// submit returns only after the owner accepted the single outstanding request.
+func (f *rotationFixture) submit(
+	ctx context.Context, request services.RotationRequest,
+) <-chan *services.RotationResult {
+	f.t.Helper()
+	result, err := f.manager.rotationRequests.Submit(ctx, request)
+	require.NoError(f.t, err)
+
+	return result
+}

@@ -183,7 +183,7 @@ func (c *Catalog) Compact() error {
 	return c.compactLog()
 }
 
-// Create creates new [Record] and write to [Log].
+// Create writes a new [StatusNew] record to the journal and adds it to the catalog.
 func (c *Catalog) Create(numberOfShards uint16) (*Record, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
@@ -192,27 +192,12 @@ func (c *Catalog) Create(numberOfShards uint16) (*Record, error) {
 		return nil, fmt.Errorf(compactErr, err)
 	}
 
-	id := c.idGenerator.Generate()
-	now := c.clock.Now().UnixMilli()
-	r := NewRecordWithData(
-		id,
-		numberOfShards,
-		now,
-		now,
-		0,
-		false,
-		0,
-		StatusNew,
-		nil,
-	)
-
-	if err := c.log.Write(&r.SerializedRecord); err != nil {
-		return r, fmt.Errorf(logWriteErr, err)
+	r, id, err := c.prepareRecord(numberOfShards)
+	if err != nil {
+		return nil, err
 	}
-	c.logRecords++
-	c.records[id.String()] = r
 
-	return r, nil
+	return r, c.writeNewRecord(r, id)
 }
 
 // Delete record by ID.
@@ -272,6 +257,35 @@ func (c *Catalog) List(filterFn func(record *Record) bool, sortLess func(lhs, rh
 // OnDiskSize size of [Log] file on disk.
 func (c *Catalog) OnDiskSize() int64 {
 	return int64(c.log.Size())
+}
+
+// Prepare creates a detached [StatusNew] record for a head that is not yet ready to publish.
+// The record is not visible in the catalog or the journal until [Catalog.Register] succeeds.
+func (c *Catalog) Prepare(numberOfShards uint16) (*Record, error) {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+
+	r, _, err := c.prepareRecord(numberOfShards)
+
+	return r, err
+}
+
+// Register persists a detached record created by [Catalog.Prepare] on this catalog.
+// The caller must not use the head before registration or register the record again after success.
+func (c *Catalog) Register(r *Record) error {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+
+	id := r.ID()
+	if err := c.checkNewID(id); err != nil {
+		return err
+	}
+
+	if err := c.compactIfNeeded(); err != nil {
+		return fmt.Errorf(compactErr, err)
+	}
+
+	return c.writeNewRecord(r, id)
 }
 
 // SetCorrupted set corrupted flag for ID and returns [Record] if exist.
@@ -381,6 +395,15 @@ func (c *Catalog) applyLoadedRecord(sr *SerializedRecord, minUpdated map[uuid.UU
 
 	applyRecordChanges(&current.SerializedRecord, sr, sr.fields)
 	current.fields |= sr.fields
+}
+
+// checkNewID rejects collisions with both visible records and records awaiting startup recovery.
+func (c *Catalog) checkNewID(id string) error {
+	if c.records[id] != nil || c.pendingRecords[id] != nil {
+		return fmt.Errorf("head %s already exists", id)
+	}
+
+	return nil
 }
 
 // compactIfNeeded compact [Catalog] if necessary.
@@ -508,6 +531,30 @@ func (c *Catalog) persistStatusWithTimeBounds(r *Record, status Status, mint, ma
 	return r, nil
 }
 
+// prepareRecord creates a detached record with a new ID while the catalog lock is held.
+func (c *Catalog) prepareRecord(numberOfShards uint16) (*Record, string, error) {
+	recordID := c.idGenerator.Generate()
+	id := recordID.String()
+
+	if err := c.checkNewID(id); err != nil {
+		return nil, "", err
+	}
+
+	now := c.clock.Now().UnixMilli()
+
+	return NewRecordWithData(
+		recordID,
+		numberOfShards,
+		now,
+		now,
+		0,
+		false,
+		0,
+		StatusNew,
+		nil,
+	), id, nil
+}
+
 // recoveredCreationTime prefers the immutable UUID timestamp, then filesystem birth time.
 func (c *Catalog) recoveredCreationTime(id uuid.UUID, fallback int64) int64 {
 	if id.Version() == uuidVersion7 {
@@ -633,6 +680,18 @@ func (c *Catalog) sync() error {
 	if rewrite {
 		return c.compactLog()
 	}
+
+	return nil
+}
+
+// writeNewRecord persists the record before exposing it in the catalog; the caller holds the catalog lock.
+func (c *Catalog) writeNewRecord(r *Record, id string) error {
+	if err := c.log.Write(&r.SerializedRecord); err != nil {
+		return fmt.Errorf(logWriteErr, err)
+	}
+
+	c.logRecords++
+	c.records[id] = r
 
 	return nil
 }

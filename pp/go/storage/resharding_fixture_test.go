@@ -88,7 +88,7 @@ func (s *ReshardingSuite) SetupTest() {
 	s.trigger = trigger
 	s.rotated = rotated
 	rotator := services.NewRotator(
-		s.proxy, builder,
+		s.proxy, builder.PrepareRotation,
 		&mock.MediatorMock{CFunc: func() <-chan struct{} { return trigger }},
 		&mock.RotatorConfigMock{NumberOfShardsFunc: func() uint16 { return s.nextShards }},
 		&mock.HeadInformerMock{
@@ -107,7 +107,7 @@ func (s *ReshardingSuite) SetupTest() {
 			},
 		},
 		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](shard.CopyLSSWithShrink),
-		func() { rotated <- struct{}{} }, registry,
+		func() { rotated <- struct{}{} }, registry, nil,
 	)
 	done := make(chan error, 1)
 	go func() { done <- rotator.Execute(ctx) }()

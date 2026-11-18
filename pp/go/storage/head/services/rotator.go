@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/prometheus/prometheus/pp/go/logger"
+	"github.com/prometheus/prometheus/pp/go/storage/head/keeper"
 	"github.com/prometheus/prometheus/pp/go/util"
 )
 
@@ -27,6 +29,16 @@ type RotatorConfig interface {
 }
 
 //
+// RotationProxy
+//
+
+// RotationProxy serializes keeper admission and the actual head swap.
+type RotationProxy[THead any] interface {
+	Get() THead
+	PublishRotation(context.Context, RotationPublication[THead]) (bool, error)
+}
+
+//
 // Rotator
 //
 
@@ -37,10 +49,11 @@ type Rotator[
 	TShard, TGoShard Shard,
 	THead Head[TTask, TShard, TGoShard],
 ] struct {
-	proxyHead             ProxyHead[TTask, TShard, TGoShard, THead]
-	headBuilder           HeadBuilder[TTask, TShard, TGoShard, THead]
+	proxyHead             RotationProxy[THead]
+	prepareHead           func(uint64, uint16) (PreparedHead[THead], error)
 	m                     Mediator
 	cfg                   RotatorConfig
+	requests              *RotationRequests
 	headInformer          HeadInformer
 	headAddedSeriesCopier func(source, destination THead)
 	rotatedTrigger        func()
@@ -53,27 +66,33 @@ type Rotator[
 	rotationDuration       prometheus.Gauge
 }
 
-// NewRotator init new [Rotator].
+// NewRotator uses cfg for a timer-only owner, or the settings owned by requests for a controlled owner.
 func NewRotator[
 	TTask Task,
 	TShard, TGoShard Shard,
 	THead Head[TTask, TShard, TGoShard],
 ](
-	proxyHead ProxyHead[TTask, TShard, TGoShard, THead],
-	headBuilder HeadBuilder[TTask, TShard, TGoShard, THead],
+	proxyHead RotationProxy[THead],
+	prepareHead func(uint64, uint16) (PreparedHead[THead], error),
 	m Mediator,
 	cfg RotatorConfig,
 	headInformer HeadInformer,
 	headAddedSeriesCopier func(source, destination THead),
 	rotatedTrigger func(),
 	registerer prometheus.Registerer,
+	requests *RotationRequests,
 ) *Rotator[TTask, TShard, TGoShard, THead] {
+	if requests != nil {
+		cfg = requests.config
+	}
+
 	factory := util.NewUnconflictRegisterer(registerer)
 	return &Rotator[TTask, TShard, TGoShard, THead]{
 		proxyHead:             proxyHead,
-		headBuilder:           headBuilder,
+		prepareHead:           prepareHead,
 		m:                     m,
 		cfg:                   cfg,
+		requests:              requests,
 		headInformer:          headInformer,
 		headAddedSeriesCopier: headAddedSeriesCopier,
 		rotatedTrigger:        rotatedTrigger,
@@ -110,16 +129,41 @@ func NewRotator[
 //revive:disable-next-line:confusing-naming // other type of Service.
 func (s *Rotator[TTask, TShard, TGoShard, THead]) Execute(ctx context.Context) error {
 	logger.Infof("The Rotator is running.")
+	defer logger.Infof("The Rotator stopped.")
 
-	for range s.m.C() {
-		if err := s.rotate(ctx, s.cfg.NumberOfShards()); err != nil {
-			logger.Errorf("rotation failed: %v", err)
-		}
-
-		s.rotateCounter.Inc()
+	var manual <-chan struct{}
+	var automatic <-chan pendingRotation
+	if s.requests != nil {
+		manual, automatic = s.requests.manual, s.requests.auto
+		defer func() { s.requests.stop(rotationIdentity(s.proxyHead.Get())) }()
 	}
 
-	logger.Infof("The Rotator stopped.")
+	timer := s.m.C()
+	for ctx.Err() == nil {
+		// Reconcile a pending manual target before accepting more experimental work.
+		select {
+		case <-manual:
+			s.runFixed(ctx, true)
+
+			continue
+		default:
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case _, ok := <-timer:
+			if !ok {
+				return nil
+			}
+
+			s.runFixed(ctx, false)
+		case <-manual:
+			s.runFixed(ctx, true)
+		case pending := <-automatic:
+			s.runAutomatic(ctx, pending)
+		}
+	}
 
 	return nil
 }
@@ -130,83 +174,192 @@ func (s *Rotator[TTask, TShard, TGoShard, THead]) RotationEpoch() uint64 {
 	return s.rotationEpoch.Load()
 }
 
-// rotate it creates a new [Head] and makes it active, and sends the old [Head] to the [Keeper].
-//
-//revive:disable-next-line:cyclomatic // long but readable.
-func (s *Rotator[TTask, TShard, TGoShard, THead]) rotate(
-	ctx context.Context,
-	numberOfShards uint16,
-) error {
-	s.rotationEpoch.Add(1)
-	defer s.rotationEpoch.Add(1)
+// cleanup finalizes the published predecessor without changing the publication verdict.
+func (s *Rotator[TTask, TShard, TGoShard, THead]) cleanup(oldHead, newHead THead) error {
+	err := errors.Join(
+		s.headInformer.SetActiveStatus(newHead.ID()),
+		MergeOutOfOrderChunksWithHead(oldHead),
+		CFSViaRange(oldHead),
+		CloseWals(oldHead),
+		s.headInformer.SetRotatedStatus(oldHead.ID(), RefreshHeadTimeInterval(oldHead)),
+	)
 
-	start := time.Now()
-	oldHead := s.proxyHead.Get()
-	newHead, err := s.headBuilder.Build(oldHead.Generation()+1, numberOfShards)
-	if err != nil {
-		return fmt.Errorf("failed to build a new head: %w", err)
-	}
-
-	if oldHead.NumberOfShards() == newHead.NumberOfShards() {
-		s.headAddedSeriesCopier(oldHead, newHead)
-		if errCFS := LongCFSViaRange(newHead); errCFS != nil {
-			logger.Warnf("failed CFS new head: %s : %v", newHead.ID(), errCFS)
-		}
-	}
-
-	if err = backoff.Retry(
-		func() error {
-			return s.proxyHead.AddWithReplace(oldHead, s.headInformer.CreatedAt(oldHead.ID()))
-		},
-		backoff.WithContext(backoff.NewConstantBackOff(defaultRetryInterval), ctx),
-	); err != nil {
-		return fmt.Errorf("failed add to keeper old head: %w", err)
-	}
-
-	startWait := time.Now()
-	if err = s.proxyHead.Replace(ctx, newHead); err != nil {
-		if errClose := newHead.Close(); errClose != nil {
-			logger.Errorf("failed close new head: %s : %v", newHead.ID(), errClose)
-		}
-
-		return fmt.Errorf("failed to replace old to new head: %w", err)
-	}
-	s.waitLockRotateDuration.Set(float64(time.Since(startWait).Nanoseconds()))
-
-	if err = s.headInformer.SetActiveStatus(newHead.ID()); err != nil {
-		logger.Warnf("failed set status active for head{%s}: %s", newHead.ID(), err)
-	}
-
-	if err = MergeOutOfOrderChunksWithHead(oldHead); err != nil {
-		logger.Warnf("failed merge out of order chunks in data storage: %s", err)
-	}
-
-	if err = CFSViaRange(oldHead); err != nil {
-		logger.Warnf("failed commit and flush to wal: %s", err)
-	}
-
-	// CloseWals must run before SetReadOnly: concurrent consumers that
-	// iterate proxyHead.Heads() (Persistener, MetricsUpdater) are gated
-	// by IsReadOnly(), so closing the WAL while the head is still
-	// !IsReadOnly() guarantees no one races with the wal swap inside the
-	// shard. Once SetReadOnly is observed, the WAL is already [wal.ClosedWal]
-	// and every Wal* method is a safe no-op.
-	if err = CloseWals(oldHead); err != nil {
-		logger.Warnf("failed close wals: %s", err)
-	}
-
-	// The data of the old head is final only now: the cached time interval may have been computed by a query
-	// before the out-of-order chunks were merged, so it is refreshed for the catalog and for later readers.
-	if err = s.headInformer.SetRotatedStatus(oldHead.ID(), RefreshHeadTimeInterval(oldHead)); err != nil {
-		logger.Warnf("failed set status rotated for head{%s}: %s", oldHead.ID(), err)
-	}
-
+	// WAL swaps must precede SetReadOnly: persistence and metrics use that flag as the boundary.
 	oldHead.SetReadOnly()
 	ReleaseIngestionStructures(oldHead)
+
+	return err
+}
+
+// guard checks policy and pin under the gate that also covers the atomic publication.
+func (s *Rotator[TTask, TShard, TGoShard, THead]) guard(
+	ctx context.Context, target uint16, request *RotationRequest, commit func() error,
+) error {
+	if s.requests != nil {
+		s.requests.mu.Lock()
+		defer s.requests.mu.Unlock()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if request == nil {
+		if s.cfg.NumberOfShards() != target {
+			return ErrStaleRotation
+		}
+	} else if err := s.validateAutomatic(request); err != nil {
+		return err
+	}
+
+	return commit()
+}
+
+// publish retries only fixed rotations denied a keeper slot, without holding either gate during the delay.
+func (s *Rotator[TTask, TShard, TGoShard, THead]) publish(
+	ctx context.Context, oldHead THead, prepared *PreparedHead[THead], request *RotationRequest,
+) *RotationResult {
+	result := &RotationResult{Actual: rotationIdentity(oldHead)}
+	target := prepared.Head.NumberOfShards()
+	publication := RotationPublication[THead]{
+		OldHead: oldHead, NewHead: prepared.Head, CreatedAt: s.headInformer.CreatedAt(oldHead.ID()),
+		MayEvict: request == nil, Register: prepared.Register,
+		Guard: func(commit func() error) error { return s.guard(ctx, target, request, commit) },
+		OnPublish: func() {
+			result.Actual = rotationIdentity(prepared.Head)
+			result.PublishedAt, result.Applied = time.Now(), true
+			if request != nil {
+				s.requests.config.SetNumberOfShards(target, false)
+			}
+		},
+	}
+
+	attempt := func() error {
+		start := time.Now()
+		published, err := s.proxyHead.PublishRotation(ctx, publication)
+		if published {
+			s.waitLockRotateDuration.Set(float64(result.PublishedAt.Sub(start).Nanoseconds()))
+		}
+
+		return err
+	}
+
+	if request != nil {
+		result.Err = attempt()
+
+		return result
+	}
+
+	result.Err = backoff.Retry(func() error {
+		err := attempt()
+		if err != nil && (result.Applied || !errors.Is(err, keeper.ErrorNoSlots)) {
+			return backoff.Permanent(err)
+		}
+
+		return err
+	}, backoff.WithContext(backoff.NewConstantBackOff(defaultRetryInterval), ctx))
+
+	return result
+}
+
+// rotate performs one serialized build, guarded publication, and cleanup.
+func (s *Rotator[TTask, TShard, TGoShard, THead]) rotate(
+	ctx context.Context, target uint16, request *RotationRequest,
+) *RotationResult {
+	start := time.Now()
+	oldHead := s.proxyHead.Get()
+	if err := s.guard(ctx, target, request, func() error { return nil }); err != nil {
+		return &RotationResult{Actual: rotationIdentity(oldHead), Err: err}
+	}
+
+	s.rotationEpoch.Add(1)
+	defer s.rotationEpoch.Add(1)
+	s.rotateCounter.Inc()
+
+	prepared, err := s.prepareHead(oldHead.Generation()+1, target)
+	if err != nil {
+		return &RotationResult{
+			Actual: rotationIdentity(oldHead),
+			Err:    fmt.Errorf("build rotation candidate: %w", err),
+		}
+	}
+
+	newHead := prepared.Head
+	if oldHead.NumberOfShards() == newHead.NumberOfShards() {
+		s.headAddedSeriesCopier(oldHead, newHead)
+		if err := LongCFSViaRange(newHead); err != nil {
+			logger.Warnf("failed CFS new head: %s : %v", newHead.ID(), err)
+		}
+	}
+
+	result := s.publish(ctx, oldHead, &prepared, request)
+	if !result.Applied {
+		result.Err = errors.Join(result.Err, prepared.Discard())
+
+		return result
+	}
+
+	result.Err = errors.Join(result.Err, s.cleanup(oldHead, newHead))
+	if result.Err != nil && s.requests != nil {
+		s.requests.mu.Lock()
+		s.requests.degraded = true
+		s.requests.mu.Unlock()
+	}
 
 	s.events.WithLabelValues("rotated").Inc()
 	s.rotationDuration.Set(float64(time.Since(start).Nanoseconds()))
 	s.rotatedTrigger()
 
+	return result
+}
+
+// runAutomatic combines service shutdown and caller cancellation and completes the request once.
+func (s *Rotator[TTask, TShard, TGoShard, THead]) runAutomatic(ctx context.Context, pending pendingRotation) {
+	runCtx, cancel := context.WithCancel(pending.ctx)
+	stop := context.AfterFunc(ctx, cancel)
+	if ctx.Err() != nil {
+		cancel()
+	}
+
+	result := s.rotate(runCtx, pending.request.Target, &pending.request)
+	stop()
+	cancel()
+	s.requests.finish(pending.result, result)
+}
+
+// runFixed reconciles a manual target or performs a scheduled rotation at the effective count.
+func (s *Rotator[TTask, TShard, TGoShard, THead]) runFixed(ctx context.Context, manual bool) {
+	target := s.cfg.NumberOfShards()
+	if manual && target == s.proxyHead.Get().NumberOfShards() {
+		return
+	}
+
+	if result := s.rotate(ctx, target, nil); result.Err != nil && !errors.Is(result.Err, ErrStaleRotation) {
+		logger.Errorf("rotation failed (applied=%t): %v", result.Applied, result.Err)
+	}
+}
+
+// validateAutomatic is called with the config gate held, both before build and before publication.
+func (s *Rotator[TTask, TShard, TGoShard, THead]) validateAutomatic(request *RotationRequest) error {
+	if s.requests.degraded {
+		return ErrRotationDegraded
+	}
+
+	if s.requests.epoch != request.PolicyEpoch || s.requests.config.PinnedNumberOfShards() != 0 ||
+		s.cfg.NumberOfShards() != request.Source.Shards || rotationIdentity(s.proxyHead.Get()) != request.Source {
+		return ErrStaleRotation
+	}
+
 	return nil
+}
+
+// rotationIdentity copies only publication metadata, not a head or its resources.
+func rotationIdentity(
+	head interface {
+		ID() string
+		Generation() uint64
+		NumberOfShards() uint16
+	},
+) RotationHead {
+	return RotationHead{ID: head.ID(), Generation: head.Generation(), Shards: head.NumberOfShards()}
 }

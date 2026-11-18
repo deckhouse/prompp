@@ -86,16 +86,17 @@ type Options struct {
 
 // Manager manages services for the work of the heads.
 type Manager struct {
-	g               run.Group
-	closer          *util.Closer
-	builder         *Builder
-	proxy           *Proxy
-	cgogc           *cppbridge.CGOGC
-	cfg             *Config
-	rotatorMediator *mediator.Mediator
-	mergerMediator  *mediator.Mediator
-	rotationEpoch   func() uint64
-	isRunning       uint32
+	g                run.Group
+	closer           *util.Closer
+	builder          *Builder
+	proxy            *Proxy
+	cgogc            *cppbridge.CGOGC
+	cfg              *Config
+	rotatorMediator  *mediator.Mediator
+	rotationRequests *services.RotationRequests
+	mergerMediator   *mediator.Mediator
+	rotationEpoch    func() uint64
+	isRunning        uint32
 }
 
 // ShardingState is the desired shard count, manual pin, and rotation lifecycle snapshot.
@@ -141,6 +142,7 @@ func NewManager(
 	builder := NewBuilder(hcatalog, o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
 	loader := NewLoader(o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
 	cfg := NewConfig(o.NumberOfShards)
+	rotationRequests := services.NewRotationRequests(cfg)
 	h, err := UploadOrBuildHead(clock, hcatalog, builder, loader, o.BlockDuration, cfg.NumberOfShards())
 	if err != nil {
 		return nil, err
@@ -156,12 +158,13 @@ func NewManager(
 	)
 
 	m := &Manager{
-		g:       run.Group{},
-		closer:  util.NewCloser(),
-		builder: builder,
-		proxy:   NewProxy(container.NewWeighted(h, container.DefaultBackPressure), hKeeper, services.CFSViaRange),
-		cgogc:   cppbridge.NewCGOGC(r),
-		cfg:     cfg,
+		g:                run.Group{},
+		closer:           util.NewCloser(),
+		builder:          builder,
+		proxy:            NewProxy(container.NewWeighted(h, container.DefaultBackPressure), hKeeper, services.CFSViaRange),
+		cgogc:            cppbridge.NewCGOGC(r),
+		cfg:              cfg,
+		rotationRequests: rotationRequests,
 		rotatorMediator: mediator.NewMediator(
 			mediator.NewRotateTimerWithSeed(clock, o.BlockDuration, o.Seed),
 		),
@@ -181,13 +184,11 @@ func (m *Manager) ApplyConfig(cfg *config.Config) error {
 	logger.Infof("reconfiguration start")
 	defer logger.Infof("reconfiguration completed")
 
-	changed := m.cfg.SetNumberOfShards(
-		cfg.PPNumberOfShards(), cfg.ReceiverConfig.PinnedNumberOfShards() != 0,
+	m.rotationRequests.Reconfigure(
+		cfg.PPNumberOfShards(),
+		cfg.ReceiverConfig.PinnedNumberOfShards() != 0,
+		func() uint16 { return m.proxy.Get().NumberOfShards() },
 	)
-
-	if changed || m.proxy.Get().NumberOfShards() != m.cfg.NumberOfShards() {
-		m.rotatorMediator.Trigger()
-	}
 
 	return nil
 }
@@ -302,13 +303,14 @@ func (m *Manager) initServices(
 	rotatorCtx, rotatorCancel := context.WithCancel(baseCtx)
 	rotator := services.NewRotator(
 		m.proxy,
-		builder,
+		builder.PrepareRotation,
 		m.rotatorMediator,
 		m.cfg,
 		&headInformer{catalog: hcatalog},
 		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](m.shardCopier()),
 		persistenerMediator.TriggerWithResetTimer,
 		r,
+		m.rotationRequests,
 	)
 	m.rotationEpoch = rotator.RotationEpoch
 	m.g.Add(
@@ -316,8 +318,8 @@ func (m *Manager) initServices(
 			return rotator.Execute(rotatorCtx)
 		},
 		func(error) {
-			m.rotatorMediator.Close()
 			rotatorCancel()
+			m.rotatorMediator.Close()
 		},
 	)
 

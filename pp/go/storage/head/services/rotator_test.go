@@ -87,12 +87,13 @@ func (s *RotatorSuite) TestCopySeriesOnRotate() {
 
 	rotator := services.NewRotator(
 		proxyHead,
-		headBuilder,
+		prepareInMemoryHead(headBuilder.Build),
 		mediator,
 		cfg,
 		headInformer,
 		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](shard.CopyLSSWithShrink),
 		rotatedTrigger,
+		nil,
 		nil,
 	)
 
@@ -152,6 +153,8 @@ func (s *RotatorSuite) TestCopySeriesOnRotate() {
 	})
 }
 
+//revive:disable-next-line:cyclomatic // this is test.
+//revive:disable-next-line:cognitive-complexity // this is test.
 func (s *RotatorSuite) TestRotate() {
 	// Arrange
 	ctx, cancel := context.WithTimeout(s.baseCtx, 5*time.Second)
@@ -234,12 +237,13 @@ func (s *RotatorSuite) TestRotate() {
 
 	rotator := services.NewRotator(
 		proxyHead,
-		headBuilder,
+		prepareInMemoryHead(headBuilder.Build),
 		mediator,
 		cfg,
 		headInformer,
 		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](shard.CopyLSSWithShrink),
 		rotatedTrigger,
+		nil,
 		nil,
 	)
 
@@ -366,12 +370,13 @@ func (s *RotatorSuite) TestRotationEpochBuildFailure() {
 	}}
 	rotator := services.NewRotator(
 		proxy,
-		builder,
+		prepareInMemoryHead(builder.Build),
 		&mock.MediatorMock{CFunc: func() <-chan struct{} { return trigger }},
 		&mock.RotatorConfigMock{NumberOfShardsFunc: func() uint16 { return shardsCount }},
 		&mock.HeadInformerMock{},
 		func(*storage.Head, *storage.Head) { s.Fail("unexpected series copy") },
 		func() { s.Fail("unexpected publication trigger") },
+		nil,
 		nil,
 	)
 	s.T().Cleanup(func() {
@@ -501,4 +506,18 @@ type testWal struct {
 // MaxWrittenItemIndex returns the max item index written to the wal.
 func (w *testWal) MaxWrittenItemIndex() uint32 {
 	return w.maxWrittenItemIndex
+}
+
+// prepareInMemoryHead keeps the in-memory test fixture's native ownership without using a disk catalog.
+func prepareInMemoryHead(
+	build func(uint64, uint16) (*storage.Head, error),
+) func(uint64, uint16) (services.PreparedHead[*storage.Head], error) {
+	return func(generation uint64, shards uint16) (services.PreparedHead[*storage.Head], error) {
+		h, err := build(generation, shards)
+		if err != nil {
+			return services.PreparedHead[*storage.Head]{}, err
+		}
+
+		return services.PreparedHead[*storage.Head]{Head: h, Register: func() error { return nil }, Discard: h.Close}, nil
+	}
 }

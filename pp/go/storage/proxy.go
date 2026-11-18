@@ -3,10 +3,12 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/prometheus/prometheus/pp/go/storage/head/container"
 	"github.com/prometheus/prometheus/pp/go/storage/head/keeper"
+	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 )
 
 //
@@ -38,11 +40,6 @@ func (p *Proxy) Add(head *Head, createdAt time.Duration) error {
 	return p.keeper.Add(head, createdAt)
 }
 
-// AddWithReplace the [Head] to the [Keeper] with replace if the createdAt is earlier.
-func (p *Proxy) AddWithReplace(head *Head, createdAt time.Duration) error {
-	return p.keeper.AddWithReplace(head, createdAt)
-}
-
 // Close closes [ActiveHeadContainer] and [Keeper] for the inability work with [Head].
 func (p *Proxy) Close() error {
 	ahErr := p.activeHeadContainer.Close()
@@ -71,14 +68,66 @@ func (p *Proxy) Heads() []*Head {
 	return p.keeper.Heads()
 }
 
+// PublishRotation validates and commits a prepared replacement under priority admission and
+// the caller's config guard. A true result means the new head was stored even if eviction cleanup failed.
+func (p *Proxy) PublishRotation(ctx context.Context, request services.RotationPublication[*Head]) (bool, error) {
+	var evicted *Head
+	var published bool
+
+	err := p.activeHeadContainer.ReplaceWith(ctx, request.NewHead, func(current *Head, replace func()) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if current != request.OldHead {
+			return services.ErrStaleRotation
+		}
+
+		return request.Guard(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			retired, err := p.keeper.Admit(
+				current,
+				request.CreatedAt,
+				request.MayEvict,
+				func() error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+
+					return request.Register()
+				},
+			)
+			if err != nil {
+				return err
+			}
+			evicted = retired
+
+			replace()
+			published = true
+
+			if request.OnPublish != nil {
+				request.OnPublish()
+			}
+
+			return nil
+		})
+	})
+
+	if evicted != nil {
+		if closeErr := evicted.Close(); closeErr != nil {
+			return published, errors.Join(err, fmt.Errorf("close evicted head %s: %w", evicted.ID(), closeErr))
+		}
+	}
+
+	return published, err
+}
+
 // Remove removes [Head]s from the [Keeper].
 func (p *Proxy) Remove(headsForRemove []*Head) {
 	p.keeper.Remove(headsForRemove)
-}
-
-// Replace the active [Head] with a new [Head].
-func (p *Proxy) Replace(ctx context.Context, newHead *Head) error {
-	return p.activeHeadContainer.Replace(ctx, newHead)
 }
 
 // With calls fn(h Head) on active [Head].

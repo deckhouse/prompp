@@ -3,7 +3,6 @@ package storage
 import (
 	"path/filepath"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -19,7 +18,6 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
-	"github.com/prometheus/prometheus/pp/go/storage/mediator"
 )
 
 // ManagerConfigSuite checks manual pin metadata at the YAML-to-manager boundary.
@@ -52,63 +50,44 @@ func (s *ManagerConfigSuite) SetupTest() {
 		services.CFSViaRange[*shard.Shard, *Head],
 	)
 	s.T().Cleanup(func() { s.NoError(proxy.Close()) })
-	s.manager = &Manager{cfg: NewConfig(2), proxy: proxy, rotationEpoch: func() uint64 { return 0 }}
+	cfg := NewConfig(2)
+	s.manager = &Manager{
+		cfg: cfg, proxy: proxy, rotationRequests: services.NewRotationRequests(cfg),
+		rotationEpoch: func() uint64 { return 0 },
+	}
 }
 
 func (s *ManagerConfigSuite) TestApplyConfigPinAndUnpin() {
-	synctest.Test(s.T(), func(t *testing.T) {
-		check := require.New(t)
-		m := s.manager
-		clock := clockwork.NewFakeClockAt(time.Unix(0, 0))
-		m.rotatorMediator = mediator.NewMediator(
-			mediator.NewConstantIntervalTimer(clock, time.Hour, time.Hour),
-		)
-		defer m.rotatorMediator.Close()
-		events := make(chan struct{}, 1)
-		go func() {
-			for range m.rotatorMediator.C() {
-				events <- struct{}{}
-			}
-		}()
+	// Arrange
+	cases := []struct {
+		name      string
+		raw       string
+		effective uint16
+		pinned    uint16
+	}{
+		{name: "pin existing count", raw: "number_of_shards: 2\n", effective: 2, pinned: 2},
+		{name: "unpin omitted with receiver", raw: "remote_write_receivers:\n- name: receiver\n", effective: 2},
+		{name: "repin", raw: "number_of_shards: 2\n", effective: 2, pinned: 2},
+		{name: "unpin zero", raw: "number_of_shards: 0\n", effective: 2},
+		{name: "pin odd count", raw: "number_of_shards: 5\n", effective: 5, pinned: 5},
+		{name: "unpin omitted", raw: "{}\n", effective: DefaultNumberOfShards},
+	}
 
-		for _, tc := range []struct {
-			name      string
-			raw       string
-			effective uint16
-			pinned    uint16
-			rotate    bool
-		}{
-			{name: "pin existing count", raw: "number_of_shards: 2\n", effective: 2, pinned: 2},
-			{name: "unpin omitted with receiver", raw: "remote_write_receivers:\n- name: receiver\n", effective: 2},
-			{name: "repin", raw: "number_of_shards: 2\n", effective: 2, pinned: 2},
-			{name: "unpin zero", raw: "number_of_shards: 0\n", effective: 2},
-			{name: "pin odd count", raw: "number_of_shards: 5\n", effective: 5, pinned: 5, rotate: true},
-			{name: "unpin omitted", raw: "{}\n", effective: DefaultNumberOfShards, rotate: true},
-			{name: "unchanged default", raw: "{}\n", effective: DefaultNumberOfShards},
-		} {
-			cfg, err := config.Load(tc.raw, false, log.NewNopLogger())
-			check.NoError(err, tc.name)
-			copied, err := cfg.GetReceiverConfig()
-			check.NoError(err, tc.name)
-			cfg.ReceiverConfig = *copied
-			synctest.Wait()
+	for _, tc := range cases {
+		cfg, err := config.Load(tc.raw, false, log.NewNopLogger())
+		s.Require().NoError(err, tc.name)
+		copied, err := cfg.GetReceiverConfig()
+		s.Require().NoError(err, tc.name)
+		cfg.ReceiverConfig = *copied
 
-			check.NoError(m.ApplyConfig(cfg), tc.name)
-			synctest.Wait()
+		// Act
+		s.Require().NoError(s.manager.ApplyConfig(cfg), tc.name)
 
-			check.Equal(tc.effective, m.cfg.NumberOfShards(), tc.name)
-			check.Equal(tc.pinned, m.cfg.PinnedNumberOfShards(), tc.name)
-			check.Equal(ShardingState{
-				PinnedShards: tc.pinned, DesiredShards: tc.effective,
-			}, m.ShardingState(), tc.name)
-			select {
-			case <-events:
-				check.True(tc.rotate, tc.name)
-			default:
-				check.False(tc.rotate, tc.name)
-			}
-		}
-	})
+		// Assert
+		s.Equal(ShardingState{
+			PinnedShards: tc.pinned, DesiredShards: tc.effective,
+		}, s.manager.ShardingState(), tc.name)
+	}
 }
 
 func (s *ManagerConfigSuite) TestStartupSeedIsNotPinned() {

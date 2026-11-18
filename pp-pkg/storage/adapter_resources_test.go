@@ -69,10 +69,14 @@ func (s *AdapterResourcesSuite) TestPublicationBeforeAppendDoesNotQualifyOldEpoc
 	_, err := s.adapter.AppendTimeSeries(s.ctx, s.batch(1), s.state, false)
 	s.Require().NoError(err)
 	old := s.proxy.Get()
-	next, err := s.builder.Build(0, 3)
-	s.Require().NoError(err)
-	s.Require().NoError(s.proxy.AddWithReplace(old, 0))
-	s.Require().NoError(s.proxy.Replace(s.ctx, next))
+	next, publish := prepareTestRotation(
+		s.T(),
+		s.builder,
+		s.proxy,
+		old.Generation(),
+		3,
+	)
+	s.Require().NoError(publish(s.ctx))
 
 	// Act
 	snapshot, err := s.adapter.resourceSnapshot(s.ctx)

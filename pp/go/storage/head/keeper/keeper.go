@@ -9,18 +9,16 @@ import (
 	"github.com/prometheus/prometheus/pp/go/logger"
 )
 
-type addPolicy = uint8
-
 const (
 	// MinHeadConvertingQueueSize the minimum value of the [Keeper]'s queue.
 	MinHeadConvertingQueueSize = 2
-
-	add            addPolicy = 0
-	addWithReplace addPolicy = 1
 )
 
 // ErrorNoSlots error when keeper has no slots.
 var ErrorNoSlots = errors.New("keeper has no slots")
+
+// ErrHeadRetained rejects a duplicate head discovered from a stale persistence snapshot.
+var ErrHeadRetained = errors.New("head is already retained")
 
 //
 // RemovedHeadNotifier
@@ -102,20 +100,56 @@ func NewKeeper[T any, THead Head[T]](
 
 // Add the [Head] to the [Keeper] if there is a free slot.
 func (k *Keeper[T, THead]) Add(head THead, createdAt time.Duration) error {
-	k.lock.Lock()
-	result := k.addHead(head, createdAt, add)
-	k.lock.Unlock()
+	_, err := k.Admit(head, createdAt, false, nil)
 
-	return result
+	return err
 }
 
-// AddWithReplace the [Head] to the [Keeper] with replace if the createdAt is earlier.
-func (k *Keeper[T, THead]) AddWithReplace(head THead, createdAt time.Duration) error {
+// Admit inserts head if there is a free slot or, when mayEvict is true, a strictly older head
+// to evict. It runs register, if provided, under the keeper lock before mutating the queue.
+// The caller owns any returned evicted head and must close it.
+func (k *Keeper[T, THead]) Admit(
+	head THead,
+	createdAt time.Duration,
+	mayEvict bool,
+	register func() error,
+) (THead, error) {
 	k.lock.Lock()
-	result := k.addHead(head, createdAt, addWithReplace)
-	k.lock.Unlock()
+	defer k.lock.Unlock()
 
-	return result
+	id := head.ID()
+	for i := range k.heads {
+		if k.heads[i].head.ID() == id {
+			return nil, ErrHeadRetained
+		}
+	}
+
+	full := len(k.heads) == cap(k.heads)
+	if full {
+		canEvict := mayEvict && len(k.heads) != 0 && k.heads[0].createdAt < createdAt
+		if !canEvict {
+			return nil, ErrorNoSlots
+		}
+	}
+
+	if register != nil {
+		if err := register(); err != nil {
+			return nil, err
+		}
+	}
+
+	next := sortableHead[THead]{head: head, createdAt: createdAt}
+	if !full {
+		heap.Push(&k.heads, next)
+
+		return nil, nil
+	}
+
+	evicted := k.heads[0].head
+	k.heads[0] = next
+	heap.Fix(&k.heads, 0)
+
+	return evicted, nil
 }
 
 // Close closes for the inability work with [Head].
@@ -197,23 +231,6 @@ func (k *Keeper[T, THead]) Remove(headsForRemove []THead) {
 	if shouldNotify {
 		k.removedHeadNotifier.Notify()
 	}
-}
-
-func (k *Keeper[T, THead]) addHead(head THead, createdAt time.Duration, policy addPolicy) error {
-	if len(k.heads) < cap(k.heads) {
-		heap.Push(&k.heads, sortableHead[THead]{head: head, createdAt: createdAt})
-		return nil
-	}
-
-	if policy == addWithReplace && k.heads[0].createdAt < createdAt {
-		_ = k.heads[0].head.Close()
-		k.heads[0].head = head
-		k.heads[0].createdAt = createdAt
-		heap.Fix(&k.heads, 0)
-		return nil
-	}
-
-	return ErrorNoSlots
 }
 
 func (k *Keeper[T, THead]) setHeads(heads headSortedSlice[THead]) {

@@ -32,7 +32,7 @@ func (s *WeightedSuite) TestCanceledReplacePreservesHeadAndUnblocksAdmission() {
 		replaceCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		replaced := make(chan error, 1)
-		go func() { replaced <- c.Replace(replaceCtx, &testHead{c: 1}) }()
+		go func() { replaced <- c.ReplaceWith(replaceCtx, &testHead{c: 1}, commitReplacement) }()
 		synctest.Wait()
 		require.Empty(t, replaced)
 
@@ -67,6 +67,8 @@ func (s *WeightedSuite) TestCanceledReplacePreservesHeadAndUnblocksAdmission() {
 		require.Same(t, oldHead, actualHead)
 	})
 }
+
+//revive:disable-next-line:cognitive-complexity // this is test.
 func (s *WeightedSuite) TestReplaceResizesAdmission() {
 	for _, tc := range []struct {
 		name string
@@ -97,7 +99,7 @@ func (s *WeightedSuite) TestReplaceResizesAdmission() {
 				require.Same(t, oldHead, <-oldAdmitted)
 
 				replaced := make(chan error, 1)
-				go func() { replaced <- c.Replace(ctx, newHead) }()
+				go func() { replaced <- c.ReplaceWith(ctx, newHead, commitReplacement) }()
 				synctest.Wait()
 				require.Empty(t, replaced)
 
@@ -180,7 +182,7 @@ func (s *WeightedSuite) TestReplaceWaitsForAdmittedWithAndPrecedesQueuedWith() {
 		require.Empty(t, queued)
 
 		replaced := make(chan error, 1)
-		go func() { replaced <- c.Replace(ctx, newHead) }()
+		go func() { replaced <- c.ReplaceWith(ctx, newHead, commitReplacement) }()
 		synctest.Wait()
 		require.Empty(t, replaced)
 		require.Empty(t, queued)

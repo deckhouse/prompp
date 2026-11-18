@@ -2,12 +2,14 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
@@ -100,4 +102,26 @@ func (*AdapterAppendSuite) batch(samples int) *appendBatch {
 	}
 
 	return batch
+}
+
+// prepareTestRotation builds a detached head and returns a publication step that can wait for append admission.
+func prepareTestRotation(
+	t *testing.T, builder *pp_storage.Builder, proxy *pp_storage.Proxy, generation uint64, shards uint16,
+) (*pp_storage.Head, func(context.Context) error) {
+	t.Helper()
+	old := proxy.Get()
+	prepared, err := builder.PrepareRotation(generation, shards)
+	require.NoError(t, err)
+
+	return prepared.Head, func(ctx context.Context) error {
+		published, err := proxy.PublishRotation(ctx, services.RotationPublication[*pp_storage.Head]{
+			OldHead: old, NewHead: prepared.Head, Register: prepared.Register,
+			Guard: func(commit func() error) error { return commit() },
+		})
+		if !published {
+			return errors.Join(err, prepared.Discard())
+		}
+
+		return err
+	}
 }

@@ -65,7 +65,7 @@ func (s *KeeperSuite) TestAdd() {
 	s.Equal(err, ErrorNoSlots)
 }
 
-func (s *KeeperSuite) TestAddWithReplaceNoReplace() {
+func (s *KeeperSuite) TestAdmitDoesNotEvictSameAge() {
 	// Arrange
 	removedHeadNotifier := &testRemovedHeadNotifier{}
 	s.keeper = NewKeeper[headForTest](2, removedHeadNotifier)
@@ -73,17 +73,23 @@ func (s *KeeperSuite) TestAddWithReplaceNoReplace() {
 	// Act
 	_ = s.keeper.Add(newHeadForTest("d"), 4)
 	_ = s.keeper.Add(newHeadForTest("c"), 3)
-	err := s.keeper.AddWithReplace(newHeadForTest("b"), 3)
+	evicted, err := s.keeper.Admit(
+		newHeadForTest("b"),
+		3,
+		true,
+		nil,
+	)
 
 	// Assert
 	s.Equal(sortedSlice{
 		{head: newHeadForTest("c"), createdAt: 3},
 		{head: newHeadForTest("d"), createdAt: 4},
 	}, s.keeper.heads)
-	s.Equal(err, ErrorNoSlots)
+	s.ErrorIs(err, ErrorNoSlots)
+	s.Nil(evicted)
 }
 
-func (s *KeeperSuite) TestAddWithReplace() {
+func (s *KeeperSuite) TestAdmitEvictsOldestHead() {
 	// Arrange
 	removedHeadNotifier := &testRemovedHeadNotifier{}
 	s.keeper = NewKeeper[headForTest](2, removedHeadNotifier)
@@ -91,14 +97,20 @@ func (s *KeeperSuite) TestAddWithReplace() {
 	// Act
 	_ = s.keeper.Add(newHeadForTest("d"), 4)
 	_ = s.keeper.Add(newHeadForTest("c"), 3)
-	err := s.keeper.AddWithReplace(newHeadForTest("b"), 4)
+	evicted, err := s.keeper.Admit(
+		newHeadForTest("b"),
+		4,
+		true,
+		nil,
+	)
 
 	// Assert
 	s.Equal(sortedSlice{
 		{head: newHeadForTest("b"), createdAt: 4},
 		{head: newHeadForTest("d"), createdAt: 4},
 	}, s.keeper.heads)
-	s.NoError(err)
+	s.Require().NoError(err)
+	s.Equal(newHeadForTest("c"), evicted)
 }
 
 func (s *KeeperSuite) TestRemove() {
