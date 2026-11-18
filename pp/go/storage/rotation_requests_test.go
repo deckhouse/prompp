@@ -192,7 +192,7 @@ func (s *RotationRequestsSuite) TestPreparedHeadDiscardIsIdempotent() {
 		check := require.New(t)
 		prepared, err := f.manager.builder.PrepareRotation(1, rotationTestTarget)
 		check.NoError(err)
-		id := prepared.Head.ID()
+		id := prepared.Head().ID()
 		check.DirExists(filepath.Join(f.dir, id))
 		_, err = f.catalog.Get(id)
 		check.Error(err)
@@ -390,10 +390,10 @@ func (f *rotationFixture) start() {
 	m := f.manager
 	rotator := services.NewRotator(
 		m.proxy,
-		func(generation uint64, shards uint16) (services.PreparedHead[*Head], error) {
+		func(generation uint64, shards uint16) (*PreparedRotation, error) {
 			prepared, err := m.builder.PrepareRotation(generation, shards)
 			if err == nil {
-				f.prepared <- prepared.Head.ID()
+				f.prepared <- prepared.Head().ID()
 			}
 
 			return prepared, err

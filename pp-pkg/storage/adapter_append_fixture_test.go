@@ -113,9 +113,11 @@ func prepareTestRotation(
 	prepared, err := builder.PrepareRotation(generation, shards)
 	require.NoError(t, err)
 
-	return prepared.Head, func(ctx context.Context) error {
+	next := prepared.Head()
+
+	return next, func(ctx context.Context) error {
 		published := false
-		err := proxy.ReplaceWith(ctx, prepared.Head, func(current *pp_storage.Head, replace func()) error {
+		err := proxy.ReplaceWith(ctx, next, func(current *pp_storage.Head, replace func()) error {
 			if current != old {
 				return services.ErrStaleRotation
 			}

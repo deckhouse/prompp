@@ -24,12 +24,14 @@ var (
 // PreparedHead
 //
 
-// PreparedHead owns an unpublished candidate. Register makes its WAL discoverable at commit;
-// Discard releases it on failure before commit. The owner must call at most one successfully.
-type PreparedHead[THead any] struct {
-	Head     THead
-	Register func() error
-	Discard  func() error
+// PreparedHead is the candidate lifecycle required by [Rotator].
+type PreparedHead[THead any] interface {
+	// Discard releases an unpublished candidate without registering it.
+	Discard() error
+	// Head returns the candidate without transferring ownership.
+	Head() THead
+	// Register makes the candidate's WAL discoverable at commit.
+	Register() error
 }
 
 //

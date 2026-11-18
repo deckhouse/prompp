@@ -15,7 +15,6 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/catalog"
 	"github.com/prometheus/prometheus/pp/go/storage/head/head"
 	"github.com/prometheus/prometheus/pp/go/storage/head/poolprovider"
-	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/writer"
@@ -136,16 +135,16 @@ func NewBuilder(
 
 // Build creates a [Head] on disk and registers it in the catalog before returning it.
 func (b *Builder) Build(generation uint64, numberOfShards uint16) (*Head, error) {
-	prepared, err := b.prepareRotation(generation, numberOfShards)
+	prepared, err := b.PrepareRotation(generation, numberOfShards)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := prepared.register(); err != nil {
-		return nil, errors.Join(err, prepared.discard())
+	if err := prepared.Register(); err != nil {
+		return nil, errors.Join(err, prepared.Discard())
 	}
 
-	return prepared.head, nil
+	return prepared.Head(), nil
 }
 
 // BuildTransactionHead new [TransactionHead] - [transactionhead.Head]
@@ -187,16 +186,49 @@ func (b *Builder) CreatedAt(headID string) (time.Time, error) {
 // The caller must register the candidate before publishing it, or discard it if publication is abandoned.
 // Discard may be repeated but returns an error without touching the head after successful registration.
 // A crash before registration can leave a WAL directory, but startup does not replay uncatalogued heads.
-func (b *Builder) PrepareRotation(generation uint64, numberOfShards uint16) (services.PreparedHead[*Head], error) {
-	prepared, err := b.prepareRotation(generation, numberOfShards)
+func (b *Builder) PrepareRotation(generation uint64, numberOfShards uint16) (*PreparedRotation, error) {
+	headRecord, err := b.catalog.Prepare(numberOfShards)
 	if err != nil {
-		return services.PreparedHead[*Head]{}, err
+		return nil, err
 	}
 
-	return services.PreparedHead[*Head]{
-		Head:     prepared.head,
-		Register: prepared.register,
-		Discard:  prepared.discard,
+	id := headRecord.ID()
+	headDir := filepath.Join(b.dataDir, id)
+	//revive:disable-next-line:add-constant // this is already a constant
+	if err := os.Mkdir(headDir, 0o777); err != nil { //nolint:gosec // need this permissions
+		return nil, err
+	}
+
+	shards := make([]*shard.Shard, numberOfShards)
+	swn := writer.NewSegmentWriteNotifier(numberOfShards, headRecord.SetLastAppendedSegmentID)
+
+	for shardID := range numberOfShards {
+		s, err := b.createShardOnDisk(headDir, swn, headRecord, shardID)
+		if err != nil {
+			for _, built := range shards[:shardID] {
+				if closeErr := built.Close(); closeErr != nil {
+					err = errors.Join(err, closeErr)
+				}
+			}
+
+			return nil, errors.Join(err, os.RemoveAll(headDir))
+		}
+
+		shards[shardID] = s
+	}
+
+	return &PreparedRotation{
+		builder: b,
+		record:  headRecord,
+		dir:     headDir,
+		head: head.NewHead(
+			id,
+			shards,
+			shard.NewPerGoroutineShard[*Wal],
+			headRecord.Acquire(),
+			generation,
+			b.registerer,
+		),
 	}, nil
 }
 
@@ -264,59 +296,12 @@ func (b *Builder) createShardOnDisk(
 	), nil
 }
 
-// prepareRotation builds the candidate and leaves registration and cleanup to its owner.
-func (b *Builder) prepareRotation(generation uint64, numberOfShards uint16) (*preparedRotation, error) {
-	headRecord, err := b.catalog.Prepare(numberOfShards)
-	if err != nil {
-		return nil, err
-	}
-
-	id := headRecord.ID()
-	headDir := filepath.Join(b.dataDir, id)
-	//revive:disable-next-line:add-constant // this is already a constant
-	if err := os.Mkdir(headDir, 0o777); err != nil { //nolint:gosec // need this permissions
-		return nil, err
-	}
-
-	shards := make([]*shard.Shard, numberOfShards)
-	swn := writer.NewSegmentWriteNotifier(numberOfShards, headRecord.SetLastAppendedSegmentID)
-
-	for shardID := range numberOfShards {
-		s, err := b.createShardOnDisk(headDir, swn, headRecord, shardID)
-		if err != nil {
-			for _, built := range shards[:shardID] {
-				if closeErr := built.Close(); closeErr != nil {
-					err = errors.Join(err, closeErr)
-				}
-			}
-
-			return nil, errors.Join(err, os.RemoveAll(headDir))
-		}
-
-		shards[shardID] = s
-	}
-
-	return &preparedRotation{
-		builder: b,
-		record:  headRecord,
-		dir:     headDir,
-		head: head.NewHead(
-			id,
-			shards,
-			shard.NewPerGoroutineShard[*Wal],
-			headRecord.Acquire(),
-			generation,
-			b.registerer,
-		),
-	}, nil
-}
-
 //
-// preparedRotation
+// PreparedRotation
 //
 
-// preparedRotation owns the candidate and its directory until registration transfers ownership to the caller.
-type preparedRotation struct {
+// PreparedRotation owns the candidate and its WAL directory until registration transfers ownership to the caller.
+type PreparedRotation struct {
 	builder      *Builder
 	head         *Head
 	record       *catalog.Record
@@ -327,8 +312,8 @@ type preparedRotation struct {
 	discardErr   error
 }
 
-// discard closes the candidate and removes only its own WAL directory.
-func (p *preparedRotation) discard() error {
+// Discard closes the candidate and removes only its own WAL directory.
+func (p *PreparedRotation) Discard() error {
 	p.mtx.Lock()
 	defer p.mtx.Unlock()
 
@@ -344,8 +329,13 @@ func (p *preparedRotation) discard() error {
 	return p.discardErr
 }
 
-// register transfers ownership once the catalog has durably recorded the candidate.
-func (p *preparedRotation) register() error {
+// Head returns the candidate without transferring ownership.
+func (p *PreparedRotation) Head() *Head {
+	return p.head
+}
+
+// Register transfers ownership once the catalog has durably recorded the candidate.
+func (p *PreparedRotation) Register() error {
 	p.mtx.Lock()
 	defer p.mtx.Unlock()
 

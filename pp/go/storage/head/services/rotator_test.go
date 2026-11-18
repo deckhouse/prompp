@@ -508,16 +508,36 @@ func (w *testWal) MaxWrittenItemIndex() uint32 {
 	return w.maxWrittenItemIndex
 }
 
+// preparedInMemoryHead holds a test head without a catalog entry.
+type preparedInMemoryHead struct {
+	head *storage.Head
+}
+
+// Discard releases the test head when publication fails.
+func (p preparedInMemoryHead) Discard() error {
+	return p.head.Close()
+}
+
+// Head returns the test head without transferring ownership.
+func (p preparedInMemoryHead) Head() *storage.Head {
+	return p.head
+}
+
+// Register succeeds without catalog I/O because the candidate is in memory.
+func (preparedInMemoryHead) Register() error {
+	return nil
+}
+
 // prepareInMemoryHead keeps the in-memory test fixture's native ownership without using a disk catalog.
 func prepareInMemoryHead(
 	build func(uint64, uint16) (*storage.Head, error),
-) func(uint64, uint16) (services.PreparedHead[*storage.Head], error) {
-	return func(generation uint64, shards uint16) (services.PreparedHead[*storage.Head], error) {
+) func(uint64, uint16) (preparedInMemoryHead, error) {
+	return func(generation uint64, shards uint16) (preparedInMemoryHead, error) {
 		h, err := build(generation, shards)
 		if err != nil {
-			return services.PreparedHead[*storage.Head]{}, err
+			return preparedInMemoryHead{}, err
 		}
 
-		return services.PreparedHead[*storage.Head]{Head: h, Register: func() error { return nil }, Discard: h.Close}, nil
+		return preparedInMemoryHead{head: h}, nil
 	}
 }
