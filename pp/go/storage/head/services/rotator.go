@@ -15,7 +15,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/util"
 )
 
-// defaultRetryInterval is the default interval for retrying the proxy head add with replace.
+// defaultRetryInterval is how long fixed rotations wait before retrying a full keeper.
 const defaultRetryInterval = 30 * time.Second
 
 //
@@ -245,6 +245,8 @@ func (s *Rotator[TTask, TShard, TGoShard, THead]) publish(
 	}
 
 	if request != nil {
+		// A full keeper rejects the probe. Return control to the rotation loop rather than
+		// holding the candidate and delaying manual or timer work while waiting for capacity.
 		result.Err = attempt()
 
 		return result
