@@ -27,13 +27,13 @@ func BenchmarkCoreQualifiedObservation(b *testing.B) {
 			fixture.restart()
 			baseline := *fixture.core
 			input := fixture.prepare(tc.wait, tc.execute, 8*time.Millisecond)
-			require.Equal(b, tc.action, fixture.core.Observe(input).Action)
+			require.Equal(b, tc.action, fixture.core.Observe(&input).Action)
 			var decision Decision
 			b.ReportAllocs()
 
 			for b.Loop() {
 				state := baseline
-				decision = state.Observe(input)
+				decision = state.Observe(&input)
 			}
 
 			require.Equal(b, tc.action, decision.Action)
@@ -51,7 +51,7 @@ func BenchmarkWindowQualification(b *testing.B) {
 	b.ReportAllocs()
 
 	for b.Loop() {
-		measured, reason = newWindow(before, after.Observation, after.Now, &fixture.policy)
+		measured, reason = newWindow(&before, &after.Observation, after.Now, &fixture.policy)
 	}
 
 	require.Equal(b, reasonQualified, reason)

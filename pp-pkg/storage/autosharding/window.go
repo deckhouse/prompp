@@ -6,8 +6,16 @@ import (
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
 )
 
-// latencyPercentile selects the policy's nearest-rank p95 without interpolation.
-const latencyPercentile = 95
+const (
+	// latencyPercentile selects the policy's nearest-rank p95 without interpolation.
+	latencyPercentile = 95
+	// queryShapeBoundCount is the number of lower and upper bounds stored per query shape.
+	queryShapeBoundCount = 2
+)
+
+//
+// windowProfile
+//
 
 // windowProfile bounds observable input/query shapes without retaining individual operations.
 type windowProfile struct {
@@ -19,6 +27,10 @@ type windowProfile struct {
 	queries      [query.TypeCount][6]float64
 }
 
+//
+// window
+//
+
 // window contains one non-overlapping, qualified interval and conservative latency bounds.
 type window struct {
 	before  appender.LoadSnapshot
@@ -29,7 +41,11 @@ type window struct {
 }
 
 // newWindow reuses resource eligibility before checking query timing and immutable histogram deltas.
-func newWindow(previous, current Observation, now int64, policy *Policy) (window, Reason) {
+// Both observations must be non-nil and are read without modification.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func newWindow(previous, current *Observation, now int64, policy *Policy) (window, Reason) {
 	if reason := current.Resource.Qualify(&previous.Resource, now, policy.Window); reason != string(reasonQualified) {
 		return window{}, Reason(reason)
 	}
@@ -40,7 +56,7 @@ func newWindow(previous, current Observation, now int64, policy *Policy) (window
 		return window{}, reasonQueryTiming
 	}
 
-	for _, point := range [...]*Observation{&previous, &current} {
+	for _, point := range [...]*Observation{previous, current} {
 		at := point.Resource.ObservedAt()
 		profile := point.Resource.Head().Append
 		if profile.ObservedAt() < 0 || profile.ObservedAt() > at ||
@@ -105,8 +121,13 @@ func (w *window) pressure(policy *Policy) Action {
 }
 
 // qualifyQueries preserves missing/error/inflight outcomes and checks only observed absolute query budgets.
+// Both observations must be non-nil and are read without modification.
 // Relative candidate evaluation belongs to the later post-publication trial owner.
-func (w *window) qualifyQueries(previous, current Observation, policy *Policy) Reason {
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+//revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
+func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) Reason {
 	for kind := range query.TypeCount {
 		before, after := previous.Queries.Profile(kind), current.Queries.Profile(kind)
 		if after.Started() < before.Started() || after.Completed() < before.Completed() ||
@@ -165,8 +186,8 @@ func (w *window) qualifyQueries(previous, current Observation, policy *Policy) R
 				return reasonQueryIncomplete
 			}
 
-			w.profile.queries[kind][index*2] = shapeBounds.Lower
-			w.profile.queries[kind][index*2+1] = shapeBounds.Upper
+			w.profile.queries[kind][index*queryShapeBoundCount] = shapeBounds.Lower
+			w.profile.queries[kind][index*queryShapeBoundCount+1] = shapeBounds.Upper
 		}
 
 		w.profile.queryTypes |= 1 << kind

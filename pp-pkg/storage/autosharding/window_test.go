@@ -59,7 +59,7 @@ func (s *WindowSuite) TestAbsoluteQueryGuardUsesBoundsAndPreservesUnknownOutcome
 			after := f.prepare(64*time.Millisecond, 8*time.Millisecond, tc.duration)
 
 			// Act
-			_, reason := newWindow(before, after.Observation, after.Now, &f.policy)
+			_, reason := newWindow(&before, &after.Observation, after.Now, &f.policy)
 
 			// Assert
 			s.Equal(tc.reason, string(reason))
@@ -75,7 +75,7 @@ func (s *WindowSuite) TestInflightQueriesAreNotAnIdleWindow() {
 	after := s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 
 	// Act
-	_, reason := newWindow(before, after.Observation, after.Now, &s.f.policy)
+	_, reason := newWindow(&before, &after.Observation, after.Now, &s.f.policy)
 
 	// Assert
 	s.Equal(windowTestIncomplete, string(reason))
@@ -92,7 +92,7 @@ func (s *WindowSuite) TestOverlappingQueryReadsCannotQualify() {
 	after.Observation.QueryFinishedAt = after.Observation.QueryStartedAt
 
 	// Act
-	_, reason := newWindow(before, after.Observation, after.Now, &s.f.policy)
+	_, reason := newWindow(&before, &after.Observation, after.Now, &s.f.policy)
 
 	// Assert
 	s.Equal("query_timing", string(reason))
@@ -111,7 +111,7 @@ func (s *WindowSuite) TestPreviousSlowProbeCannotSeedAQualifiedWindow() {
 	after := s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 
 	// Act
-	_, reason := newWindow(before, after.Observation, after.Now, &s.f.policy)
+	_, reason := newWindow(&before, &after.Observation, after.Now, &s.f.policy)
 
 	// Assert
 	s.Equal("stale_window", string(reason))
@@ -150,7 +150,7 @@ func (s *WindowSuite) TestQueryReadFreshnessAndSkewAreIndependent() {
 			tc.change(&after, &f.policy)
 
 			// Act
-			_, reason := newWindow(before, after.Observation, after.Now, &f.policy)
+			_, reason := newWindow(&before, &after.Observation, after.Now, &f.policy)
 
 			// Assert
 			s.Equal("query_timing", string(reason))
@@ -168,7 +168,7 @@ func (s *WindowSuite) TestResetQueryCountersAreNotZeroLatency() {
 	after := s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 
 	// Act
-	_, reason := newWindow(before, after.Observation, after.Now, &s.f.policy)
+	_, reason := newWindow(&before, &after.Observation, after.Now, &s.f.policy)
 
 	// Assert
 	s.Equal(windowTestIncomplete, string(reason))
@@ -181,7 +181,7 @@ func (s *WindowSuite) TestResourceEligibilityCannotBeBypassed() {
 	after := s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 
 	// Act
-	_, reason := newWindow(before, after.Observation, after.Now, &s.f.policy)
+	_, reason := newWindow(&before, &after.Observation, after.Now, &s.f.policy)
 
 	// Assert
 	s.Equal("telemetry_unavailable", string(reason))
@@ -202,7 +202,7 @@ func (s *WindowSuite) TestStaleAppendDataCannotBorrowFreshProbeTimestamp() {
 	after := s.f.capture()
 
 	// Act
-	_, reason := newWindow(before, after.Observation, after.Now, &s.f.policy)
+	_, reason := newWindow(&before, &after.Observation, after.Now, &s.f.policy)
 
 	// Assert
 	s.Equal("append_timing", string(reason))

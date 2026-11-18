@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 )
 
@@ -206,6 +207,9 @@ func (noopFlagConfig) DisableBlockManagerStorage() {}
 
 // EnableNewUI implements FlagConfig.
 func (noopFlagConfig) EnableNewUI() {}
+
+// SetAutoSharding implements [FlagConfig].
+func (noopFlagConfig) SetAutoSharding(autosharding.Config) {}
 
 // SetLabelReplaceCacheSize implements FlagConfig.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}

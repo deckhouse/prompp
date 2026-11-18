@@ -94,7 +94,15 @@ type Manager struct {
 	cfg             *Config
 	rotatorMediator *mediator.Mediator
 	mergerMediator  *mediator.Mediator
+	rotationEpoch   func() uint64
 	isRunning       uint32
+}
+
+// ShardingState is the desired shard count, manual pin, and rotation lifecycle snapshot.
+type ShardingState struct {
+	PinnedShards  uint16
+	DesiredShards uint16
+	RotationEpoch uint64
 }
 
 // NewManager init new [Manager].
@@ -206,6 +214,20 @@ func (m *Manager) Run() error {
 	return m.g.Run()
 }
 
+// ShardingState returns a coherent count and pin with the current rotation epoch.
+func (m *Manager) ShardingState() ShardingState {
+	state := atomic.LoadUint32(&m.cfg.numberOfShards)
+	sharding := ShardingState{
+		DesiredShards: uint16(state), // #nosec G115 // upper bits contain the pin flag
+		RotationEpoch: m.rotationEpoch(),
+	}
+	if state&shardCountPinned != 0 {
+		sharding.PinnedShards = sharding.DesiredShards
+	}
+
+	return sharding
+}
+
 // Shutdown safe shutdown [Manager]: stop services and close [Head]'s.
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.close()
@@ -278,18 +300,20 @@ func (m *Manager) initServices(
 
 	// Rotator
 	rotatorCtx, rotatorCancel := context.WithCancel(baseCtx)
+	rotator := services.NewRotator(
+		m.proxy,
+		builder,
+		m.rotatorMediator,
+		m.cfg,
+		&headInformer{catalog: hcatalog},
+		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](m.shardCopier()),
+		persistenerMediator.TriggerWithResetTimer,
+		r,
+	)
+	m.rotationEpoch = rotator.RotationEpoch
 	m.g.Add(
 		func() error {
-			return services.NewRotator(
-				m.proxy,
-				builder,
-				m.rotatorMediator,
-				m.cfg,
-				&headInformer{catalog: hcatalog},
-				head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](m.shardCopier()),
-				persistenerMediator.TriggerWithResetTimer,
-				r,
-			).Execute(rotatorCtx)
+			return rotator.Execute(rotatorCtx)
 		},
 		func(error) {
 			m.rotatorMediator.Close()

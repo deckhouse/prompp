@@ -5,11 +5,13 @@ import (
 	"math"
 	"sync/atomic"
 
+	"github.com/go-kit/log"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/pp-pkg/model"
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 	aobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
 	qobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
 	robservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/resource"
@@ -58,6 +60,10 @@ type Adapter struct {
 	appendObservations    *aobservations.Observations
 	queryObservations     *qobservations.Observations
 	resourceObservations  *robservations.Observations
+
+	clock              clockwork.Clock
+	autoSharding       *autosharding.Observer
+	observationProfile atomic.Uint64
 }
 
 // NewAdapter init new [Adapter].
@@ -70,6 +76,7 @@ func NewAdapter(
 ) *Adapter {
 	factory := util.NewUnconflictRegisterer(registerer)
 	ar := &Adapter{
+		clock:                 clock,
 		proxy:                 proxy,
 		builder:               builder,
 		haTracker:             hatracker.NewHighAvailabilityTracker(clock, registerer),
@@ -101,6 +108,7 @@ func NewAdapter(
 		appendObservations: util.MustRegisterOrGet(registerer, aobservations.NewObservations(clock)),
 	}
 	ar.hashdexLimits.Store(cppbridge.DefaultWALHashdexLimits())
+	ar.observationProfile.Store(2)
 	ar.queryObservations = util.MustRegisterOrGet(registerer, qobservations.NewObservations(ar.appendObservations))
 	ar.resourceObservations = util.MustRegisterOrGet(
 		registerer, robservations.NewObservations(
@@ -199,6 +207,7 @@ func (ar *Adapter) Appender(ctx context.Context) storage.Appender {
 // ApplyConfig updates hashdex limits from the global config.
 // Label limit fields follow the same 0 = no limit semantics as scrape config.
 func (ar *Adapter) ApplyConfig(cfg *config.Config) error {
+	ar.observationProfile.Add(1)
 	limits := cppbridge.WALHashdexLimits{
 		MaxLabelNamesPerTimeseries: uint32(cfg.GlobalConfig.LabelLimit),            // #nosec G115 // no overflow
 		MaxLabelNameLength:         uint32(cfg.GlobalConfig.LabelNameLengthLimit),  // #nosec G115 // no overflow
@@ -206,6 +215,7 @@ func (ar *Adapter) ApplyConfig(cfg *config.Config) error {
 	}
 	ar.hashdexLimits.Store(limits)
 	ar.scrapeInterval.Store(int64(cfg.GlobalConfig.ScrapeInterval / 1e6)) //revive:disable-line:add-constant // ns to ms
+	ar.observationProfile.Add(1)
 
 	return nil
 }
@@ -260,6 +270,7 @@ func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) 
 // Close closes the storage and all its underlying resources.
 // Implements the [storage.Storage] interface.
 func (ar *Adapter) Close() error {
+	ar.StopAutoSharding()
 	ar.haTracker.Destroy()
 
 	return nil
@@ -351,10 +362,57 @@ func (ar *Adapter) QueryObserver() promql.QueryObserver {
 	return ar.queryObservations
 }
 
+// StartAutoSharding starts the immutable observe-only configuration before serving requests.
+// The source holds no publication capability; reload changes its workload profile.
+func (ar *Adapter) StartAutoSharding(
+	ctx context.Context,
+	cfg autosharding.Config,
+	state func() pp_storage.ShardingState,
+	logger log.Logger,
+	registerer prometheus.Registerer,
+) {
+	var previous pp_storage.ShardingState
+	var previousConfig uint64
+	profile := uint64(1)
+	ar.autoSharding = autosharding.NewObserver(ctx, &cfg, autosharding.Source{
+		Clock: ar.clock, Now: ar.appendObservations.Now, Logger: logger,
+		Read: func(ctx context.Context) autosharding.Input {
+			before, version := state(), ar.observationProfile.Load()
+			if before != previous || version != previousConfig {
+				profile++
+			}
+
+			previous, previousConfig = before, version
+			point := autosharding.Observation{
+				Resource: ar.resourceObservations.Snapshot(ctx), Epoch: 1, Profile: profile,
+			}
+			point.QueryStartedAt = ar.appendObservations.Now()
+			point.Queries = ar.queryObservations.Snapshot()
+			point.QueryFinishedAt = ar.appendObservations.Now()
+			after := state()
+
+			return autosharding.Input{
+				Observation: point, Now: ar.appendObservations.Now(), PinnedShards: after.PinnedShards,
+				RotationPending: before != after || before.RotationEpoch%2 != 0 || after.RotationEpoch%2 != 0 ||
+					version%2 != 0 ||
+					version != ar.observationProfile.Load() ||
+					point.Resource.Err() == nil && after.DesiredShards != point.Resource.Head().Shards,
+			}
+		},
+	}, registerer)
+}
+
 // StartTime returns the oldest timestamp stored in the storage.
 // Implements the [storage.Storage] interface.
 func (*Adapter) StartTime() (int64, error) {
 	return math.MaxInt64, nil
+}
+
+// StopAutoSharding joins sampling before the manager releases its head and native resources.
+func (ar *Adapter) StopAutoSharding() {
+	if ar.autoSharding != nil {
+		ar.autoSharding.Close()
+	}
 }
 
 // append filters HA replicas, waits for active-head admission and records the append outcome.

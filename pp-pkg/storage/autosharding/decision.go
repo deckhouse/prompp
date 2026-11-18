@@ -1,5 +1,9 @@
 package autosharding
 
+//
+// Action
+//
+
 // Action describes an intention, never an applied transition.
 type Action uint8
 
@@ -12,12 +16,18 @@ const (
 	Decrease
 )
 
+//
+// Reason
+//
+
 // Reason is a bounded explanation, including the existing resource window qualification labels.
 type Reason string
 
 const (
 	// reasonQualified identifies a successfully qualified window.
 	reasonQualified Reason = "qualified"
+	// reasonTelemetry preserves failed probes as unavailable, including the first baseline.
+	reasonTelemetry Reason = "telemetry_unavailable"
 	// reasonExposure retains the baseline while accumulating a short or lightly exposed window.
 	reasonExposure Reason = "insufficient_exposure"
 	// reasonBaseline requests an initial observation before forming a window.
@@ -81,6 +91,10 @@ const (
 	// reasonHeadroom proposes a smaller count after sustained spare capacity.
 	reasonHeadroom Reason = "downscale_headroom"
 )
+
+//
+// Decision
+//
 
 // Decision reports actual shards and an optional candidate; CandidateShards is zero for Hold.
 // For a non-Hold decision, QueriesObserved=false denotes permitted idle, not a passed latency guard.

@@ -153,14 +153,17 @@ func (f *coreFixture) recordQuery(duration time.Duration) {
 
 func (f *coreFixture) restart() {
 	f.tb.Helper()
-	core, err := New(f.policy, f.append.Now())
+	core, err := New(&f.policy, f.append.Now())
 	require.NoError(f.tb, err)
 	f.core = core
-	require.Equal(f.tb, Hold, f.core.Observe(f.capture()).Action)
+	input := f.capture()
+	require.Equal(f.tb, Hold, f.core.Observe(&input).Action)
 }
 
 func (f *coreFixture) step(wait, execute, queryLatency time.Duration) Decision {
-	return f.core.Observe(f.prepare(wait, execute, queryLatency))
+	input := f.prepare(wait, execute, queryLatency)
+
+	return f.core.Observe(&input)
 }
 
 // experimentalPolicy contains synthetic test parameters, never production calibration or defaults.

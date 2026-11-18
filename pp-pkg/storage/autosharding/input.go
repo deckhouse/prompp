@@ -39,8 +39,8 @@ type Input struct {
 	Now              int64
 	PinnedShards     uint16
 	RotationPending  bool
+	PublicationKnown bool
 	ReadyAt          int64
 	LastReshardAt    int64
-	PublicationKnown bool
 	Rejected         [2]Rejection
 }

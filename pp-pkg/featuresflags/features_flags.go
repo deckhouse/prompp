@@ -15,6 +15,7 @@ import (
 
 	"github.com/prometheus/prometheus/pp-pkg/handler"
 	"github.com/prometheus/prometheus/pp-pkg/handler/processor"
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 	pp_pkg_tsdb "github.com/prometheus/prometheus/pp-pkg/tsdb"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/storage"
@@ -60,6 +61,9 @@ type FlagConfig interface {
 	// SetLabelReplaceRegexCacheSize sets the capacity of the label_replace compiled-regex cache
 	// (0 keeps the engine default, a negative value disables the cache).
 	SetLabelReplaceRegexCacheSize(size int)
+
+	// SetAutoSharding configures active-head observation without enabling actuation.
+	SetAutoSharding(autosharding.Config)
 }
 
 // ReadPromPPFeatures reads the PROMPP_FEATURES environment variable
@@ -74,7 +78,12 @@ func ReadPromPPFeatures(logger log.Logger, cfg FlagConfig, registerer prometheus
 
 	logger = log.With(logger, "component", featuresEnv)
 	features := parseFeatures(os.Getenv(featuresEnv))
+	setAutoSharding(logger, cfg, features)
 	for _, fname := range slices.Sorted(maps.Keys(features)) {
+		if isAutoShardingFeature(fname) {
+			continue
+		}
+
 		applyFeature(logger, cfg, &cppFeatures, fname, features[fname])
 	}
 

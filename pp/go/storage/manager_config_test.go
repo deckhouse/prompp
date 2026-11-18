@@ -52,7 +52,7 @@ func (s *ManagerConfigSuite) SetupTest() {
 		services.CFSViaRange[*shard.Shard, *Head],
 	)
 	s.T().Cleanup(func() { s.NoError(proxy.Close()) })
-	s.manager = &Manager{cfg: NewConfig(2), proxy: proxy}
+	s.manager = &Manager{cfg: NewConfig(2), proxy: proxy, rotationEpoch: func() uint64 { return 0 }}
 }
 
 func (s *ManagerConfigSuite) TestApplyConfigPinAndUnpin() {
@@ -98,6 +98,9 @@ func (s *ManagerConfigSuite) TestApplyConfigPinAndUnpin() {
 
 			check.Equal(tc.effective, m.cfg.NumberOfShards(), tc.name)
 			check.Equal(tc.pinned, m.cfg.PinnedNumberOfShards(), tc.name)
+			check.Equal(ShardingState{
+				PinnedShards: tc.pinned, DesiredShards: tc.effective,
+			}, m.ShardingState(), tc.name)
 			select {
 			case <-events:
 				check.True(tc.rotate, tc.name)
@@ -113,4 +116,53 @@ func (s *ManagerConfigSuite) TestStartupSeedIsNotPinned() {
 
 	s.Equal(uint16(5), cfg.NumberOfShards())
 	s.Zero(cfg.PinnedNumberOfShards())
+}
+
+func (s *ManagerConfigSuite) TestShardingStateRotationEpoch() {
+	// Arrange
+	s.manager.rotationEpoch = func() uint64 { return 7 }
+
+	// Act
+	state := s.manager.ShardingState()
+
+	// Assert
+	s.Equal(ShardingState{DesiredShards: 2, RotationEpoch: 7}, state)
+}
+
+func TestManagerShardingStateCoherentConfig(t *testing.T) {
+	// Arrange
+	cfg := NewConfig(2)
+	manager := &Manager{cfg: cfg, rotationEpoch: func() uint64 { return 0 }}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("config writer did not stop during cleanup")
+		}
+	})
+
+	// Act
+	go func() {
+		defer close(done)
+		for range 10000 {
+			cfg.SetNumberOfShards(5, true)
+			cfg.SetNumberOfShards(2, false)
+		}
+	}()
+
+	// Assert
+	for range 10000 {
+		state := manager.ShardingState()
+		require.True(t,
+			state == (ShardingState{DesiredShards: 2}) ||
+				state == (ShardingState{PinnedShards: 5, DesiredShards: 5}),
+			"incoherent sharding state: %+v", state,
+		)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for config writer")
+	}
 }

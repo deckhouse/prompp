@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -43,6 +44,7 @@ type Rotator[
 	headInformer          HeadInformer
 	headAddedSeriesCopier func(source, destination THead)
 	rotatedTrigger        func()
+	rotationEpoch         atomic.Uint64
 
 	// stat
 	rotateCounter          prometheus.Counter
@@ -122,6 +124,12 @@ func (s *Rotator[TTask, TShard, TGoShard, THead]) Execute(ctx context.Context) e
 	return nil
 }
 
+// RotationEpoch advances at the beginning and end of each rotation.
+// An odd value means build, publication, or post-publication cleanup is in progress.
+func (s *Rotator[TTask, TShard, TGoShard, THead]) RotationEpoch() uint64 {
+	return s.rotationEpoch.Load()
+}
+
 // rotate it creates a new [Head] and makes it active, and sends the old [Head] to the [Keeper].
 //
 //revive:disable-next-line:cyclomatic // long but readable.
@@ -129,6 +137,9 @@ func (s *Rotator[TTask, TShard, TGoShard, THead]) rotate(
 	ctx context.Context,
 	numberOfShards uint16,
 ) error {
+	s.rotationEpoch.Add(1)
+	defer s.rotationEpoch.Add(1)
+
 	start := time.Now()
 	oldHead := s.proxyHead.Get()
 	newHead, err := s.headBuilder.Build(oldHead.Generation()+1, numberOfShards)

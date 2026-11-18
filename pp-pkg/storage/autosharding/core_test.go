@@ -56,7 +56,7 @@ func (s *CoreSuite) TestDuplicateSnapshotsDoNotConsumeOrDiscardEvidence() {
 	// Arrange
 	s.Equal(Hold, s.f.high().Action)
 	repeated := s.f.capture()
-	duplicate := s.f.core.Observe(repeated)
+	duplicate := s.f.core.Observe(&repeated)
 
 	// Act
 	got := s.f.high()
@@ -82,34 +82,20 @@ func (s *CoreSuite) TestExplicitIdlePolicyProposesWithoutClaimingQueryLatency() 
 	s.False(got.QueriesObserved)
 }
 
-func (s *CoreSuite) TestInvalidSameTimestampObservationBreaksEvidence() {
-	cases := []struct {
-		name   string
-		change func(*coreFixture)
-		reason string
-	}{
-		{"failed_probe", func(f *coreFixture) { f.processError = errors.New("probe unavailable") }, "telemetry_unavailable"},
-		{"cpu_change", func(f *coreFixture) { f.process.Budget.AllowedCPUs = "4-7" }, "cpu_changed"},
-	}
+func (s *CoreSuite) TestFailedInitialProbeDoesNotBecomeAnAvailableBaseline() {
+	// Arrange
+	s.f.processError = errors.New("process unavailable")
+	core, err := New(&s.f.policy, s.f.append.Now())
+	s.Require().NoError(err)
+	input := s.f.capture()
 
-	for _, tc := range cases {
-		s.Run(tc.name, func() {
-			// Arrange
-			f := newCoreFixture(s.T())
-			s.Equal(Hold, f.high().Action)
-			budget := f.process.Budget
-			tc.change(f)
+	// Act
+	got := core.Observe(&input)
 
-			// Act
-			invalid := f.core.Observe(f.capture())
-			f.processError, f.process.Budget = nil, budget
-			next := f.high()
-
-			// Assert
-			s.Equal(tc.reason, string(invalid.Reason))
-			s.Equal(Hold, next.Action)
-		})
-	}
+	// Assert
+	s.Equal(Hold, got.Action)
+	s.Equal("telemetry_unavailable", string(got.Reason))
+	s.Zero(got.CandidateShards)
 }
 
 func (s *CoreSuite) TestIdentityChangesResetConsecutiveEvidence() {
@@ -145,6 +131,37 @@ func (s *CoreSuite) TestIdentityChangesResetConsecutiveEvidence() {
 			s.Zero(got.CandidateShards)
 			s.Equal(tc.nextAction, next.Action)
 			s.Equal(tc.lastAction, last.Action)
+		})
+	}
+}
+
+func (s *CoreSuite) TestInvalidSameTimestampObservationBreaksEvidence() {
+	cases := []struct {
+		name   string
+		change func(*coreFixture)
+		reason string
+	}{
+		{"failed_probe", func(f *coreFixture) { f.processError = errors.New("probe unavailable") }, "telemetry_unavailable"},
+		{"cpu_change", func(f *coreFixture) { f.process.Budget.AllowedCPUs = "4-7" }, "cpu_changed"},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newCoreFixture(s.T())
+			s.Equal(Hold, f.high().Action)
+			budget := f.process.Budget
+			tc.change(f)
+			input := f.capture()
+
+			// Act
+			invalid := f.core.Observe(&input)
+			f.processError, f.process.Budget = nil, budget
+			next := f.high()
+
+			// Assert
+			s.Equal(tc.reason, string(invalid.Reason))
+			s.Equal(Hold, next.Action)
 		})
 	}
 }

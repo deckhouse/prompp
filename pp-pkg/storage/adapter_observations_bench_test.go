@@ -49,6 +49,7 @@ type adapterObservationBench struct {
 	samples  int
 	exporter *adapterObservationExport
 	profiler *adapterObservationProfiler
+	queries  *autoShardingBenchQueries
 }
 
 // newAdapterObservationBench warms a real two-shard head with isolated writer states and stable series.
@@ -250,6 +251,9 @@ func (f *adapterObservationBench) measure(b *testing.B) {
 	if f.exporter != nil {
 		f.exporter.Start(start)
 	}
+	if f.queries != nil {
+		f.queries.Start(start)
+	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -259,6 +263,9 @@ func (f *adapterObservationBench) measure(b *testing.B) {
 
 	if f.exporter != nil {
 		f.exporter.Stop()
+	}
+	if f.queries != nil {
+		f.queries.Stop()
 	}
 
 	cpuEnd := observationBenchCPU(b)
@@ -280,6 +287,9 @@ func (f *adapterObservationBench) measure(b *testing.B) {
 
 	if f.exporter != nil {
 		f.exporter.Report(b)
+	}
+	if f.queries != nil {
+		f.queries.Report(b)
 	}
 }
 

@@ -17,14 +17,14 @@ var ErrPolicy = errors.New("invalid auto-sharding policy")
 // Durations use the append observer's monotonic nanosecond domain.
 // Resource ceilings describe current headroom, not a reservation for a transition.
 type Policy struct {
-	MinShards uint16
-	MaxShards uint16
-	Window    resource.Requirements
-
-	MinQueryCalls  uint64
-	MaxQuerySkew   time.Duration
-	QueryP95       time.Duration
+	MinShards      uint16
+	MaxShards      uint16
 	AllowQueryIdle bool
+	Window         resource.Requirements
+
+	MinQueryCalls uint64
+	MaxQuerySkew  time.Duration
+	QueryP95      time.Duration
 
 	AppendP95          time.Duration
 	AppendSafetyP95    time.Duration
@@ -45,6 +45,8 @@ type Policy struct {
 }
 
 // validate checks policy once at the construction boundary.
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func (p *Policy) validate() error {
 	if p.MinShards == 0 || p.MaxShards < p.MinShards {
 		return fmt.Errorf("%w: shard bounds", ErrPolicy)

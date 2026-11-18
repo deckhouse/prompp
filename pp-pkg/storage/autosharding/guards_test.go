@@ -56,7 +56,7 @@ func (s *GuardsSuite) TestBackoffRequiresTheSameCandidateAndProfile() {
 			tc.change(&input, &f.policy)
 
 			// Act
-			got := f.core.Observe(input)
+			got := f.core.Observe(&input)
 
 			// Assert
 			s.Equal(tc.action, got.Action)
@@ -84,7 +84,7 @@ func (s *GuardsSuite) TestClockAndControlTimestampsCannotMoveBackwardOrIntoTheFu
 			tc.change(&input)
 
 			// Act
-			got := f.core.Observe(input)
+			got := f.core.Observe(&input)
 
 			// Assert
 			s.Equal(Hold, got.Action)

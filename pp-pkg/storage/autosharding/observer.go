@@ -1,0 +1,142 @@
+package autosharding
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/jonboulle/clockwork"
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// observerModeObserveOnly identifies observation without head publication in metrics and logs.
+const observerModeObserveOnly = "observe_only"
+
+//
+// Source
+//
+
+// Source binds fresh snapshots and scheduling to the owner's append clock domain.
+// Read must honor cancellation; it must never publish a head or modify a shard target.
+type Source struct {
+	Clock  clockwork.Clock
+	Now    func() int64
+	Read   func(context.Context) Input
+	Logger log.Logger
+}
+
+//
+// Observer
+//
+
+// Observer owns one serial observe-only loop and joins it before its sources are released.
+// Configuration is immutable for its lifetime; a blocked or disabled observer never reads its source.
+type Observer struct {
+	core    *Core
+	source  Source
+	config  Config
+	metrics *observerMetrics
+	cancel  context.CancelFunc
+	done    chan struct{}
+	stop    sync.Once
+}
+
+// NewObserver starts sampling only when the entire explicit configuration is valid.
+// It copies cfg, which must not be nil, and does not retain the caller's pointer.
+// Close cancels an in-progress read and waits for the loop; no publication API is held.
+func NewObserver(ctx context.Context, cfg *Config, source Source, registerer prometheus.Registerer) *Observer {
+	ctx, cancel := context.WithCancel(ctx)
+	o := &Observer{
+		source:  source,
+		config:  *cfg,
+		metrics: newObserverMetrics(registerer),
+		cancel:  cancel,
+		done:    make(chan struct{}),
+	}
+	if o.config.Observe && o.config.Err == nil {
+		o.config = NewConfig(&o.config.Policy, o.config.Interval)
+	}
+
+	if o.config.Err != nil {
+		o.metrics.state.WithLabelValues("blocked_config").Set(1)
+		cancel()
+		close(o.done)
+
+		return o
+	}
+
+	if !o.config.Observe {
+		o.metrics.state.WithLabelValues("disabled").Set(1)
+		cancel()
+		close(o.done)
+
+		return o
+	}
+
+	var err error
+	o.core, err = New(&o.config.Policy, source.Now())
+	if err != nil {
+		o.metrics.state.WithLabelValues("blocked_config").Set(1)
+		cancel()
+		close(o.done)
+
+		return o
+	}
+
+	o.metrics.state.WithLabelValues(observerModeObserveOnly).Set(1)
+	ticker := source.Clock.NewTicker(o.config.Interval)
+	go func() {
+		defer cancel()
+		o.run(ctx, ticker)
+	}()
+
+	return o
+}
+
+// Close cancels scheduled and in-progress sampling and joins the loop; repeated calls are safe.
+func (o *Observer) Close() {
+	o.stop.Do(o.cancel)
+	<-o.done
+}
+
+// run serializes collection and decisions without a queue of overdue samples.
+func (o *Observer) run(ctx context.Context, ticker clockwork.Ticker) {
+	defer close(o.done)
+	defer ticker.Stop()
+	defer o.metrics.state.WithLabelValues(observerModeObserveOnly).Set(0)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.Chan():
+			if ctx.Err() != nil {
+				return
+			}
+
+			o.sample(ctx)
+		}
+	}
+}
+
+// sample limits admission waiting and records a proposal without applying it.
+func (o *Observer) sample(ctx context.Context) {
+	started := o.source.Now()
+	probeCtx, cancel := context.WithTimeout(ctx, o.config.Policy.Window.MaxStaleness)
+	input := o.source.Read(probeCtx)
+	cancel()
+	if ctx.Err() != nil {
+		return
+	}
+
+	decision := o.core.Observe(&input)
+	o.metrics.record(decision, time.Duration(o.source.Now()-started))
+	_ = level.Debug(o.source.Logger).Log(
+		"msg", "Auto-sharding observation", "mode", observerModeObserveOnly,
+		"source_shards", decision.CurrentShards, "candidate_shards", decision.CandidateShards,
+		"epoch", input.Observation.Epoch, "profile", input.Observation.Profile,
+		"action", decision.Action, "reason", decision.Reason, "queries_observed", decision.QueriesObserved,
+	)
+}

@@ -26,7 +26,7 @@ func (s *PolicySuite) TestConstructionAcceptsFullUint16Range() {
 	s.policy.MaxShards = math.MaxUint16
 
 	// Act
-	core, err := New(s.policy, 0)
+	core, err := New(&s.policy, 0)
 
 	// Assert
 	s.Require().NoError(err)
@@ -72,7 +72,7 @@ func (s *PolicySuite) TestInvalidParametersNeverCreateAKernel() {
 			tc.change(&policy)
 
 			// Act
-			core, err := New(policy, 0)
+			core, err := New(&policy, 0)
 
 			// Assert
 			s.Require().ErrorIs(err, ErrPolicy)
@@ -86,7 +86,7 @@ func (s *PolicySuite) TestNegativeStartupClockIsRejected() {
 	policy := s.policy
 
 	// Act
-	core, err := New(policy, -1)
+	core, err := New(&policy, -1)
 
 	// Assert
 	s.Require().ErrorIs(err, ErrPolicy)
