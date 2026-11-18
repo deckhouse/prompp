@@ -10,18 +10,20 @@ import (
 // Actual publication history survives observation/profile resets and is never inferred from a proposal.
 type Core struct {
 	policy           Policy
+	acceleration     AccelerationPolicy
 	previous         Observation
 	lastProfile      windowProfile
-	up               uint32
-	down             uint32
 	lastNow          int64
 	lastReshard      int64
+	up               uint32
+	down             uint32
+	strongUp         uint32
 	havePrevious     bool
 	haveProfile      bool
 	publicationKnown bool
 }
 
-// New constructs a kernel with explicit policy and a nonnegative startup timestamp.
+// New constructs a neighbor-only kernel with explicit policy and a nonnegative startup timestamp.
 // It copies policy, which must not be nil.
 // Until actual publication history is supplied, startup begins a full minimum reshard interval.
 func New(policy *Policy, startedAt int64) (*Core, error) {
@@ -34,6 +36,23 @@ func New(policy *Policy, startedAt int64) (*Core, error) {
 	}
 
 	return &Core{policy: *policy, lastNow: startedAt, lastReshard: startedAt}, nil
+}
+
+// NewAccelerated enables bounded non-neighbor proposals with explicit experimental thresholds.
+// It does not install calibration data or grant access to head publication.
+func NewAccelerated(policy *Policy, acceleration AccelerationPolicy, startedAt int64) (*Core, error) {
+	if err := acceleration.validate(policy); err != nil {
+		return nil, err
+	}
+
+	core, err := New(policy, startedAt)
+	if err != nil {
+		return nil, err
+	}
+
+	core.acceleration = acceleration
+
+	return core, nil
 }
 
 // Observe consumes each qualified non-overlapping interval once and returns an intention.
@@ -72,11 +91,11 @@ func (c *Core) Observe(input *Input) Decision {
 	}
 
 	if c.haveProfile && measured.profile != c.lastProfile {
-		c.up, c.down = 0, 0
+		c.resetConfirmations()
 	}
 
 	c.previous, c.lastProfile, c.haveProfile = *point, measured.profile, true
-	if reason := c.qualifyResources(input, &measured); reason != reasonQualified {
+	if reason = c.qualifyResources(input, &measured); reason != reasonQualified {
 		return c.resetAndHold(input, reason)
 	}
 
@@ -85,9 +104,14 @@ func (c *Core) Observe(input *Input) Decision {
 		return decision
 	}
 
-	switch reason := c.qualifyProposal(input, decision.CandidateShards); reason {
+	if reason = c.qualifyTiming(input); reason != reasonQualified {
+		return c.hold(input, reason)
+	}
+
+	decision, reason = c.selectProbe(input, decision)
+	switch reason {
 	case reasonQualified:
-		c.up, c.down = 0, 0
+		c.resetConfirmations()
 
 		return decision
 	case reasonClock:
@@ -97,7 +121,7 @@ func (c *Core) Observe(input *Input) Decision {
 	}
 }
 
-// candidate advances directional confirmations and selects an in-bounds neighboring shard count.
+// candidate advances directional confirmations and selects an in-bounds adjacent starting point.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 //revive:disable-next-line:function-length // this is a complex algorithm.
@@ -109,7 +133,7 @@ func (c *Core) candidate(input *Input, measured *window) Decision {
 
 	switch action {
 	case Hold:
-		c.up, c.down = 0, 0
+		c.resetConfirmations()
 
 		if measured.latency.Lower < float64(c.policy.AppendP95) &&
 			measured.latency.Upper > float64(c.policy.AppendP95) ||
@@ -124,6 +148,8 @@ func (c *Core) candidate(input *Input, measured *window) Decision {
 			c.up++
 		}
 
+		c.observeStrongPressure(measured)
+
 		if c.up < c.policy.UpWindows {
 			return c.hold(input, reasonConfirming)
 		}
@@ -134,8 +160,8 @@ func (c *Core) candidate(input *Input, measured *window) Decision {
 
 		target, reason = shards+1, reasonPressure
 	case Decrease:
-		c.up = 0
-		if c.down < c.policy.DownWindows {
+		c.up, c.strongUp = 0, 0
+		if c.down < max(c.policy.DownWindows, c.acceleration.CoarseDownWindows) {
 			c.down++
 		}
 
@@ -159,6 +185,23 @@ func (c *Core) candidate(input *Input, measured *window) Decision {
 // hold preserves directional evidence and publication history.
 func (*Core) hold(input *Input, reason Reason) Decision {
 	return Decision{Reason: reason, CurrentShards: input.Observation.Resource.Head().Shards}
+}
+
+// observeStrongPressure counts consecutive windows whose lower p95 bound proves high append pressure.
+func (c *Core) observeStrongPressure(measured *window) {
+	if c.acceleration.MaxJump == 0 {
+		return
+	}
+
+	if measured.latency.Lower < float64(c.acceleration.StrongAppendP95) {
+		c.strongUp = 0
+
+		return
+	}
+
+	if c.strongUp < c.policy.UpWindows {
+		c.strongUp++
+	}
 }
 
 // qualifyObservation checks control gates, baseline identity and replay eligibility before window formation.
@@ -209,38 +252,6 @@ func (c *Core) qualifyObservation(input *Input) Reason {
 	return reasonQualified
 }
 
-// qualifyProposal checks publication spacing, external readiness and comparable candidate rejections.
-//
-//revive:disable-next-line:cyclomatic // this is a complex algorithm.
-func (c *Core) qualifyProposal(input *Input, target uint16) Reason {
-	if !elapsed(input.Now, c.lastReshard, c.policy.MinReshardInterval) {
-		return reasonInterval
-	}
-
-	if input.Now < input.ReadyAt {
-		return reasonCooldown
-	}
-
-	point := &input.Observation
-	budget := point.Resource.Process().Budget
-	for _, rejected := range input.Rejected {
-		if rejected.Target != target || rejected.Epoch != point.Epoch ||
-			rejected.Profile != point.Profile || rejected.CPU != budget {
-			continue
-		}
-
-		if rejected.At < 0 || rejected.At > input.Now {
-			return reasonClock
-		}
-
-		if !elapsed(input.Now, rejected.At, c.policy.Backoff) {
-			return reasonBackoff
-		}
-	}
-
-	return reasonQualified
-}
-
 // qualifyResources checks actual shard bounds, current headroom and conservative append safety.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
@@ -260,12 +271,51 @@ func (c *Core) qualifyResources(input *Input, measured *window) Reason {
 	return reasonQualified
 }
 
+// qualifyTarget checks exact-target backoff after common timing guards.
+func (c *Core) qualifyTarget(input *Input, target uint16) Reason {
+	reason := reasonQualified
+	for i := range input.Rejected {
+		rejected := &input.Rejected[i]
+		if rejected.Target != target || !rejected.matches(&input.Observation) {
+			continue
+		}
+
+		if rejected.At < 0 || rejected.At > input.Now {
+			return reasonClock
+		}
+
+		if !elapsed(input.Now, rejected.At, c.policy.Backoff) {
+			reason = reasonBackoff
+		}
+	}
+
+	return reason
+}
+
+// qualifyTiming checks actual publication spacing and external readiness for every probe.
+func (c *Core) qualifyTiming(input *Input) Reason {
+	if !elapsed(input.Now, c.lastReshard, c.policy.MinReshardInterval) {
+		return reasonInterval
+	}
+
+	if input.Now < input.ReadyAt {
+		return reasonCooldown
+	}
+
+	return reasonQualified
+}
+
 // resetAndHold replaces the baseline and discards directional evidence without discarding publication history.
 func (c *Core) resetAndHold(input *Input, reason Reason) Decision {
 	c.previous, c.havePrevious, c.haveProfile = input.Observation, true, false
-	c.up, c.down = 0, 0
+	c.resetConfirmations()
 
 	return c.hold(input, reason)
+}
+
+// resetConfirmations discards directional evidence without changing the actual publication clock.
+func (c *Core) resetConfirmations() {
+	c.up, c.down, c.strongUp = 0, 0, 0
 }
 
 // elapsed compares nonnegative monotonic timestamps without constructing an overflowing deadline.

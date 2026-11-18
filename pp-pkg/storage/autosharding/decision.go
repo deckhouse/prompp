@@ -10,9 +10,9 @@ type Action uint8
 const (
 	// Hold leaves the shard count unchanged without proposing a candidate.
 	Hold Action = iota
-	// Increase proposes the next larger integer shard count.
+	// Increase proposes a larger integer shard count.
 	Increase
-	// Decrease proposes the next smaller integer shard count.
+	// Decrease proposes a smaller integer shard count.
 	Decrease
 )
 
@@ -90,6 +90,12 @@ const (
 	reasonPressure Reason = "append_pressure"
 	// reasonHeadroom proposes a smaller count after sustained spare capacity.
 	reasonHeadroom Reason = "downscale_headroom"
+	// reasonProfileHint marks a bounded proposal from a current calibrated profile.
+	reasonProfileHint Reason = "profile_hint"
+	// reasonGeometricUp marks an accelerated proposal after evaluated upward progress.
+	reasonGeometricUp Reason = "geometric_up"
+	// reasonCoarseDown marks a bounded halving proposal after sustained reserve.
+	reasonCoarseDown Reason = "coarse_down"
 )
 
 //
