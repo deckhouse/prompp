@@ -146,7 +146,7 @@ func (s *GuardsSuite) TestMissingEpochsCannotBecomeAQualifiedBaseline() {
 		change func(*Input)
 		reason string
 	}{
-		{"policy", func(i *Input) { i.Observation.Epoch = 0 }, "policy_changed"},
+		{coreTestPolicyCase, func(i *Input) { i.Observation.Epoch = 0 }, "policy_changed"},
 		{"profile", func(i *Input) { i.Observation.Profile = 0 }, "profile_changed"},
 	}
 

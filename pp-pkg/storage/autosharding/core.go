@@ -38,7 +38,7 @@ func New(policy *Policy, startedAt int64) (*Core, error) {
 
 // Observe consumes each qualified non-overlapping interval once and returns an intention.
 // It does not modify input, which must not be nil.
-// Warmup, candidate evaluation, relative query guards, reservations and application belong to the later owner.
+// Candidate comparison is available through [Evaluator]; lifecycle, reservations and application need a later owner.
 //
 //revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
@@ -245,15 +245,8 @@ func (c *Core) qualifyProposal(input *Input, target uint16) Reason {
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func (c *Core) qualifyResources(input *Input, measured *window) Reason {
-	head, process := input.Observation.Resource.Head(), input.Observation.Resource.Process()
-	if head.Shards < c.policy.MinShards || head.Shards > c.policy.MaxShards {
-		return reasonBounds
-	}
-
-	if process.RSSBytes > c.policy.MaxRSSBytes || process.MemoryAvailableBytes < c.policy.MinAvailableBytes ||
-		process.OpenFDs > process.MaxFDs || process.MaxFDs-process.OpenFDs < c.policy.MinFreeFDs ||
-		head.RetainedHeads < 0 || head.RetainedHeads > c.policy.MaxRetainedHeads {
-		return reasonResource
+	if reason := qualifyHeadroom(&input.Observation.Resource, &c.policy); reason != reasonQualified {
+		return reason
 	}
 
 	if measured.latency.Upper > float64(c.policy.AppendSafetyP95) {

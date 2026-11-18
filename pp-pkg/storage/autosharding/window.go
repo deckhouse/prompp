@@ -4,6 +4,7 @@ import (
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations"
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/resource"
 )
 
 const (
@@ -33,11 +34,12 @@ type windowProfile struct {
 
 // window contains one non-overlapping, qualified interval and conservative latency bounds.
 type window struct {
-	before  appender.LoadSnapshot
-	current appender.LoadSnapshot
-	latency observations.Bounds
-	wait    observations.Bounds
-	profile windowProfile
+	before       appender.LoadSnapshot
+	current      appender.LoadSnapshot
+	latency      observations.Bounds
+	wait         observations.Bounds
+	queryLatency [query.TypeCount]observations.Bounds
+	profile      windowProfile
 }
 
 // newWindow reuses resource eligibility before checking query timing and immutable histogram deltas.
@@ -122,7 +124,7 @@ func (w *window) pressure(policy *Policy) Action {
 
 // qualifyQueries preserves missing/error/inflight outcomes and checks only observed absolute query budgets.
 // Both observations must be non-nil and are read without modification.
-// Relative candidate evaluation belongs to the later post-publication trial owner.
+// Relative candidate evaluation is performed by [Evaluator].
 //
 //revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
@@ -164,6 +166,8 @@ func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) 
 			return reasonQueryIncomplete
 		}
 
+		w.queryLatency[kind] = bounds
+
 		if bounds.Upper > float64(policy.QueryP95) {
 			if bounds.Lower >= float64(policy.QueryP95) {
 				return reasonQueryBudget
@@ -195,6 +199,22 @@ func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) 
 
 	if w.profile.queryTypes == 0 && !policy.AllowQueryIdle {
 		return reasonQueryIdle
+	}
+
+	return reasonQualified
+}
+
+// qualifyHeadroom checks current bounds and resources, not the owner's probe/return reservation.
+func qualifyHeadroom(snapshot *resource.Snapshot, policy *Policy) Reason {
+	head, process := snapshot.Head(), snapshot.Process()
+	if head.Shards < policy.MinShards || head.Shards > policy.MaxShards {
+		return reasonBounds
+	}
+
+	if process.RSSBytes > policy.MaxRSSBytes || process.MemoryAvailableBytes < policy.MinAvailableBytes ||
+		process.OpenFDs > process.MaxFDs || process.MaxFDs-process.OpenFDs < policy.MinFreeFDs ||
+		head.RetainedHeads < 0 || head.RetainedHeads > policy.MaxRetainedHeads {
+		return reasonResource
 	}
 
 	return reasonQualified

@@ -105,7 +105,7 @@ func (s *CoreSuite) TestIdentityChangesResetConsecutiveEvidence() {
 		nextAction Action
 		lastAction Action
 	}{
-		{"policy", func(f *coreFixture) { f.input.Observation.Epoch++ }, Hold, Increase},
+		{coreTestPolicyCase, func(f *coreFixture) { f.input.Observation.Epoch++ }, Hold, Increase},
 		{"external_profile", func(f *coreFixture) { f.input.Observation.Profile++ }, Hold, Increase},
 		{"head", func(f *coreFixture) { f.head.ID = "next-head" }, Hold, Increase},
 		{"generation", func(f *coreFixture) { f.head.Generation++ }, Hold, Increase},

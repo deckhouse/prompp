@@ -29,6 +29,8 @@ const (
 	coreTestInterval = "minimum_interval"
 	// coreTestPressure pins the public explanation for a qualified upscale proposal.
 	coreTestPressure = "append_pressure"
+	// coreTestPolicyCase names policy-epoch scenarios shared by the controller test suites.
+	coreTestPolicyCase = "policy"
 )
 
 // coreFixture drives real immutable observers and controlled process telemetry in one fake clock domain.
