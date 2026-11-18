@@ -26,7 +26,7 @@ func TestFunctionsSuite(t *testing.T) {
 	suite.Run(t, new(FunctionsSuite))
 }
 
-func (s *FunctionsSuite) newShard(
+func (*FunctionsSuite) newShard(
 	segmentWriter *mock.SegmentWriterMock,
 	shardID uint16,
 ) *shard.Shard {
