@@ -155,7 +155,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) Execute(ctx context
 		// Reconcile a pending manual target before accepting more experimental work.
 		select {
 		case <-manual:
-			s.runFixed(ctx, true)
+			s.runManual(ctx)
 
 			continue
 		default:
@@ -169,11 +169,11 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) Execute(ctx context
 				return nil
 			}
 
-			s.runFixed(ctx, false)
+			s.runFixed(ctx, s.cfg.NumberOfShards())
 		case <-manual:
-			s.runFixed(ctx, true)
+			s.runManual(ctx)
 		case pending := <-automatic:
-			s.runAutomatic(ctx, pending)
+			s.runAutomatic(ctx, &pending)
 		}
 	}
 
@@ -228,6 +228,10 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) guard(
 }
 
 // publish retries only fixed rotations denied a keeper slot, without holding either gate during the delay.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+//revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) publish(
 	ctx context.Context, oldHead, newHead THead, prepared TPrepared, request *RotationRequest,
 ) *RotationResult {
@@ -324,7 +328,6 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) rotate(
 	s.rotationEpoch.Add(1)
 	defer s.rotationEpoch.Add(1)
 	s.rotateCounter.Inc()
-
 	prepared, err := s.prepareHead(oldHead.Generation()+1, target)
 	if err != nil {
 		return &RotationResult{
@@ -370,7 +373,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) rotate(
 
 // runAutomatic combines service shutdown and caller cancellation and completes the request once.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runAutomatic(
-	ctx context.Context, pending pendingRotation,
+	ctx context.Context, pending *pendingRotation,
 ) {
 	runCtx, cancel := context.WithCancel(pending.ctx)
 	stop := context.AfterFunc(ctx, cancel)
@@ -384,15 +387,18 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runAutomatic(
 	s.requests.finish(pending.result, result)
 }
 
-// runFixed reconciles a manual target or performs a scheduled rotation at the effective count.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runFixed(ctx context.Context, manual bool) {
-	target := s.cfg.NumberOfShards()
-	if manual && target == s.proxyHead.Get().NumberOfShards() {
-		return
-	}
-
+// runFixed rotates to the given target unless it is superseded before publication.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runFixed(ctx context.Context, target uint16) {
 	if result := s.rotate(ctx, target, nil); result.Err != nil && !errors.Is(result.Err, ErrStaleRotation) {
 		logger.Errorf("rotation failed (applied=%t): %v", result.Applied, result.Err)
+	}
+}
+
+// runManual reconciles the configured target without replacing an already matching head.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runManual(ctx context.Context) {
+	target := s.cfg.NumberOfShards()
+	if target != s.proxyHead.Get().NumberOfShards() {
+		s.runFixed(ctx, target)
 	}
 }
 
