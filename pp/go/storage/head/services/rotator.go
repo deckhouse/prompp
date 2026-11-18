@@ -32,22 +32,32 @@ type RotatorConfig interface {
 // RotationProxy
 //
 
-// RotationProxy serializes keeper admission and the actual head swap.
+// RotationProxy provides the keeper admission and active-head swap primitives used by [Rotator].
 type RotationProxy[THead any] interface {
+	// Admit retains the old head and returns its evicted predecessor or the zero value.
+	// The caller must close any evicted head.
+	Admit(head THead, createdAt time.Duration, mayEvict bool, register func() error) (THead, error)
+	// Get returns the current active head.
 	Get() THead
-	PublishRotation(context.Context, RotationPublication[THead]) (bool, error)
+	// ReplaceWith runs publish under the append priority lock. The callback may veto the swap.
+	ReplaceWith(ctx context.Context, newHead THead, publish func(current THead, replace func()) error) error
+}
+
+// rotationHead supports identity checks under the append lock.
+type rotationHead[TTask Task, TShard, TGoShard Shard] interface {
+	Head[TTask, TShard, TGoShard]
+	comparable
 }
 
 //
 // Rotator
 //
 
-// Rotator at the end of the specified interval, it creates a new [Head] and makes it active,
-// and sends the old [Head] to the [Keeper].
+// Rotator prepares and publishes the next active [Head] and retains the previous head in the keeper.
 type Rotator[
 	TTask Task,
 	TShard, TGoShard Shard,
-	THead Head[TTask, TShard, TGoShard],
+	THead rotationHead[TTask, TShard, TGoShard],
 ] struct {
 	proxyHead             RotationProxy[THead]
 	prepareHead           func(uint64, uint16) (PreparedHead[THead], error)
@@ -70,7 +80,7 @@ type Rotator[
 func NewRotator[
 	TTask Task,
 	TShard, TGoShard Shard,
-	THead Head[TTask, TShard, TGoShard],
+	THead rotationHead[TTask, TShard, TGoShard],
 ](
 	proxyHead RotationProxy[THead],
 	prepareHead func(uint64, uint16) (PreparedHead[THead], error),
@@ -221,24 +231,59 @@ func (s *Rotator[TTask, TShard, TGoShard, THead]) publish(
 ) *RotationResult {
 	result := &RotationResult{Actual: rotationIdentity(oldHead)}
 	target := prepared.Head.NumberOfShards()
-	publication := RotationPublication[THead]{
-		OldHead: oldHead, NewHead: prepared.Head, CreatedAt: s.headInformer.CreatedAt(oldHead.ID()),
-		MayEvict: request == nil, Register: prepared.Register,
-		Guard: func(commit func() error) error { return s.guard(ctx, target, request, commit) },
-		OnPublish: func() {
+	createdAt := s.headInformer.CreatedAt(oldHead.ID())
+	var evicted THead
+
+	commit := func(current THead, replace func()) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if current != oldHead {
+			return ErrStaleRotation
+		}
+
+		return s.guard(ctx, target, request, func() error {
+			retired, err := s.proxyHead.Admit(
+				current,
+				createdAt,
+				request == nil,
+				func() error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+
+					return prepared.Register()
+				},
+			)
+			if err != nil {
+				return err
+			}
+
+			evicted = retired
+			replace()
 			result.Actual = rotationIdentity(prepared.Head)
 			result.PublishedAt, result.Applied = time.Now(), true
 			if request != nil {
 				s.requests.config.SetNumberOfShards(target, false)
 			}
-		},
+
+			return nil
+		})
 	}
 
 	attempt := func() error {
 		start := time.Now()
-		published, err := s.proxyHead.PublishRotation(ctx, publication)
-		if published {
+		err := s.proxyHead.ReplaceWith(ctx, prepared.Head, commit)
+		if result.Applied {
 			s.waitLockRotateDuration.Set(float64(result.PublishedAt.Sub(start).Nanoseconds()))
+		}
+
+		var zero THead
+		if evicted != zero {
+			if closeErr := evicted.Close(); closeErr != nil {
+				return errors.Join(err, fmt.Errorf("close evicted head %s: %w", evicted.ID(), closeErr))
+			}
 		}
 
 		return err

@@ -33,24 +33,6 @@ type PreparedHead[THead any] struct {
 }
 
 //
-// RotationPublication
-//
-
-// RotationPublication keeps the validation gate held across admission and replacement.
-// Guard calls commit synchronously under the owner's config lock or returns without publishing.
-// The proxy admits OldHead to the keeper before making NewHead active.
-type RotationPublication[THead any] struct {
-	OldHead   THead
-	NewHead   THead
-	CreatedAt time.Duration
-	MayEvict  bool
-	Register  func() error
-	Guard     func(commit func() error) error
-	// OnPublish records facts under both the admission and config locks, immediately after the store.
-	OnPublish func()
-}
-
-//
 // RotationHead
 //
 

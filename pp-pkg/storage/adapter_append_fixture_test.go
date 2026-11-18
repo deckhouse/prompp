@@ -114,9 +114,26 @@ func prepareTestRotation(
 	require.NoError(t, err)
 
 	return prepared.Head, func(ctx context.Context) error {
-		published, err := proxy.PublishRotation(ctx, services.RotationPublication[*pp_storage.Head]{
-			OldHead: old, NewHead: prepared.Head, Register: prepared.Register,
-			Guard: func(commit func() error) error { return commit() },
+		published := false
+		err := proxy.ReplaceWith(ctx, prepared.Head, func(current *pp_storage.Head, replace func()) error {
+			if current != old {
+				return services.ErrStaleRotation
+			}
+
+			_, err := proxy.Admit(
+				current,
+				0,
+				false,
+				prepared.Register,
+			)
+			if err != nil {
+				return err
+			}
+
+			replace()
+			published = true
+
+			return nil
 		})
 		if !published {
 			return errors.Join(err, prepared.Discard())
