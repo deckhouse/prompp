@@ -753,6 +753,12 @@ func newRotationFixture(t *testing.T) *rotationFixture {
 // newRotationFixtureInDir allows restart checks to reopen the fixture's durable storage.
 func newRotationFixtureInDir(t *testing.T, dir string) *rotationFixture {
 	t.Helper()
+	return newRotationFixtureWithKeeper(t, dir, keeper.MinHeadConvertingQueueSize)
+}
+
+// newRotationFixtureWithKeeper sets the retention envelope for native rotation scenarios.
+func newRotationFixtureWithKeeper(t *testing.T, dir string, capacity int) *rotationFixture {
+	t.Helper()
 	journal, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, journal.Close()) })
@@ -773,7 +779,7 @@ func newRotationFixtureInDir(t *testing.T, dir string) *rotationFixture {
 	require.NoError(t, info.SetActiveStatus(active.ID()))
 	proxy := NewProxy(
 		container.NewWeighted(active, container.DefaultBackPressure),
-		keeper.NewKeeper[Head](keeper.MinHeadConvertingQueueSize, NewTriggerNotifier()),
+		keeper.NewKeeper[Head](capacity, NewTriggerNotifier()),
 		services.CFSViaRange[*shard.Shard, *Head],
 	)
 	t.Cleanup(func() { require.NoError(t, proxy.Close()) })
