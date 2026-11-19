@@ -63,9 +63,15 @@ func RunTrialController(ctx context.Context, policy *TrialPolicy, source *TrialS
 		return err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := source.Rotations.ConfigureReshardInterval(policy.Evaluation.Core.MinReshardInterval); err != nil {
+		return fmt.Errorf("configure trial rotation interval: %w", err)
+	}
+
 	c := trialController{
 		policy: *policy, source: *source, core: core, evaluator: Evaluator{policy: policy.Evaluation},
-		lastReshardAt: startedAt,
 	}
 
 	return c.run(ctx)
@@ -119,10 +125,36 @@ func (p *TrialPolicy) validateLimits() error {
 
 // TrialRotations is the storage owner's publication and return contract.
 // Each accepted submission must complete exactly once, even after cancellation.
+// ConfigureReshardInterval binds an explicit positive interval before the first probe.
 type TrialRotations interface {
+	// ConfigureReshardInterval binds one explicit positive interval to this rotation owner.
+	// Repeating the same interval is safe; replacing it requires a new owner.
+	ConfigureReshardInterval(time.Duration) error
+
+	// PolicyEpoch is the current configuration revision to bind into a [services.RotationRequest].
 	PolicyEpoch() uint64
+
+	// ReleaseReturn accepts the trial as-is and releases its unused return reserve.
+	// A stale or foreign reservation has no effect.
 	ReleaseReturn(*services.ReturnReservation)
-	Submit(context.Context, *services.RotationRequest, *services.RotationBudget) (<-chan *services.RotationResult, error)
+
+	// ReshardStatus returns the current publication count and remaining minimum interval.
+	ReshardStatus() services.ReshardStatus
+
+	// Submit enqueues an experimental probe with an explicit peak resource budget.
+	// The owner must have a configured minimum interval.
+	// It copies request and budget before returning and retains neither pointer.
+	// Each accepted request sends one non-nil result, then closes its channel.
+	// The owner does not mutate the result after sending it.
+	Submit(
+		context.Context,
+		*services.RotationRequest,
+		*services.RotationBudget,
+	) (<-chan *services.RotationResult, error)
+
+	// SubmitReturn enqueues the one compensating transition for a live trial.
+	// An expired reservation is stale and releases its unused slot without enqueueing a return.
+	// Cancellation before publication does not permit a second return attempt.
 	SubmitReturn(context.Context, *services.ReturnReservation) (<-chan *services.RotationResult, error)
 }
 
@@ -146,6 +178,7 @@ type TrialSample struct {
 type TrialReport struct {
 	Phase      TrialPhase
 	Actual     services.RotationHead
+	Reshard    services.ReshardStatus
 	Reason     Reason
 	Evaluation Evaluation
 	Err        error
@@ -196,19 +229,18 @@ type activeTrial struct {
 
 // trialController owns pending receipts and trial evidence; no other goroutine mutates it.
 type trialController struct {
-	policy        TrialPolicy
-	source        TrialSource
-	core          *Core
-	evaluator     Evaluator
-	trial         *activeTrial
-	pending       <-chan *services.RotationResult
-	actual        services.RotationHead
-	reported      TrialReport
-	rejected      [2]Rejection
-	lastReshardAt int64
-	readyAt       int64
-	probes        uint32
-	phase         TrialPhase
+	policy    TrialPolicy
+	source    TrialSource
+	core      *Core
+	evaluator Evaluator
+	trial     *activeTrial
+	pending   <-chan *services.RotationResult
+	actual    services.RotationHead
+	reported  TrialReport
+	rejected  [2]Rejection
+	readyAt   int64
+	probes    uint32
+	phase     TrialPhase
 }
 
 // baselineReady avoids starting a trial against a head that could not qualify for comparison.
@@ -317,9 +349,6 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 	}
 
 	c.actual = result.Actual
-	if result.Applied {
-		c.recordPublication(result)
-	}
 	if errors.Is(result.Err, services.ErrRotationStopped) && !result.Applied {
 		return result.Err
 	}
@@ -336,7 +365,7 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 		} else {
 			c.releaseTrial()
 			c.phase = TrialObserve
-			c.report(reasonTrialAdmission, Evaluation{}, result.Err)
+			c.report(probeFailureReason(result.Err), Evaluation{}, result.Err)
 		}
 
 		return nil
@@ -387,10 +416,10 @@ func (c *trialController) finishReturn(result *services.RotationResult) {
 func (c *trialController) observe(ctx context.Context, input *Input) {
 	c.recordActual(input)
 
-	input.PublicationKnown, input.LastReshardAt = true, c.lastReshardAt
+	input.PublicationKnown = false
 	input.ReadyAt = max(input.ReadyAt, c.readyAt)
 	input.Rejected = c.rejected
-	decision := c.core.trialObserve(input, func(before *Observation, proposal *Decision) {
+	decision := c.core.trialObserve(input, c.qualifyTiming, func(before *Observation, proposal *Decision) {
 		c.admitProposal(ctx, input, before, proposal)
 	})
 	if decision.Action == Hold {
@@ -416,27 +445,22 @@ func (c *trialController) admitProposal(ctx context.Context, input *Input, befor
 	c.submitProbe(ctx, input, before, decision)
 }
 
-// recordActual incorporates a stable snapshot and conservatively spaces external changes in S.
+// recordActual incorporates a stable snapshot without inferring publication timing.
 func (c *trialController) recordActual(input *Input) {
 	if input.Observation.Resource.Err() != nil || input.RotationPending {
 		return
 	}
 
-	actual := trialHead(&input.Observation)
-	if c.actual.Shards != 0 && actual.Shards != c.actual.Shards {
-		c.lastReshardAt = max(c.lastReshardAt, input.Now)
-	}
-	c.actual = actual
+	c.actual = trialHead(&input.Observation)
 }
 
-// recordPublication converts an owner receipt to the observer clock, conservatively falling back to receipt time.
-func (c *trialController) recordPublication(result *services.RotationResult) {
-	now := c.source.Now()
-	age := c.source.Clock.Since(result.PublishedAt)
-	if !result.PublishedAt.IsZero() && age >= 0 && int64(age) <= now {
-		now -= int64(age)
+// qualifyTiming checks the owner's interval before evaluating the controller's cooldown.
+func (c *trialController) qualifyTiming(input *Input) Reason {
+	if c.source.Rotations.ReshardStatus().Remaining > 0 {
+		return reasonInterval
 	}
-	c.lastReshardAt = max(c.lastReshardAt, now)
+
+	return qualifyCooldown(input)
 }
 
 // releaseTrial releases any unconsumed reservation; stopped or superseded tokens are harmless.
@@ -449,7 +473,10 @@ func (c *trialController) releaseTrial() {
 
 // report emits one observation or transition with the current actual head.
 func (c *trialController) report(reason Reason, evaluation Evaluation, err error) {
-	c.reported = TrialReport{Phase: c.phase, Actual: c.actual, Reason: reason, Evaluation: evaluation, Err: err}
+	c.reported = TrialReport{
+		Phase: c.phase, Actual: c.actual, Reshard: c.source.Rotations.ReshardStatus(),
+		Reason: reason, Evaluation: evaluation, Err: err,
+	}
 	c.source.Report(&c.reported)
 }
 
@@ -569,7 +596,7 @@ func (c *trialController) submitProbe(ctx context.Context, input *Input, before 
 	}
 	c.pending, err = c.source.Rotations.Submit(ctx, &request, &budget)
 	if err != nil {
-		c.report(reasonTrialAdmission, Evaluation{}, err)
+		c.report(probeFailureReason(err), Evaluation{}, err)
 
 		return
 	}
@@ -629,6 +656,15 @@ func (c *trialController) trialContinuity(input *Input) Reason {
 // afterDuration computes an observer deadline without overflowing monotonic nanoseconds.
 func afterDuration(now int64, duration time.Duration) int64 {
 	return min(now, math.MaxInt64-int64(duration)) + int64(duration)
+}
+
+// probeFailureReason reports an owner-side timing rejection as an interval hold.
+func probeFailureReason(err error) Reason {
+	if errors.Is(err, services.ErrRotationInterval) {
+		return reasonInterval
+	}
+
+	return reasonTrialAdmission
 }
 
 // trialHead extracts the identity needed to bind an operation to the observed generation.

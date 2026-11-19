@@ -59,13 +59,15 @@ func NewAccelerated(policy *Policy, acceleration AccelerationPolicy, startedAt i
 // It does not modify input, which must not be nil.
 // Candidate comparison is available through [Evaluator]; the kernel never publishes a head.
 func (c *Core) Observe(input *Input) Decision {
-	return c.trialObserve(input, nil)
+	return c.trialObserve(input, c.qualifyTiming, nil)
 }
 
-// trialObserve lets the trial owner capture the baseline only when a qualified probe is proposed.
+// trialObserve accepts the owner's timing check and exposes the baseline only on a qualified proposal.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
-func (c *Core) trialObserve(input *Input, onProposal func(*Observation, *Decision)) Decision {
+func (c *Core) trialObserve(
+	input *Input, qualifyTiming func(*Input) Reason, onProposal func(*Observation, *Decision),
+) Decision {
 	point := &input.Observation
 	if input.Now < c.lastNow || input.ReadyAt < 0 ||
 		(input.PublicationKnown && (input.LastReshardAt < 0 || input.LastReshardAt > input.Now)) {
@@ -94,7 +96,7 @@ func (c *Core) trialObserve(input *Input, onProposal func(*Observation, *Decisio
 		return c.resetAndHold(input, reason)
 	}
 
-	decision := c.consumeWindow(input, &measured)
+	decision := c.consumeWindow(input, &measured, qualifyTiming)
 	if onProposal != nil && decision.Action != Hold {
 		onProposal(&c.previous, &decision)
 	}
@@ -104,7 +106,7 @@ func (c *Core) trialObserve(input *Input, onProposal func(*Observation, *Decisio
 }
 
 // consumeWindow updates confirmations and selects a probe without overwriting the baseline.
-func (c *Core) consumeWindow(input *Input, measured *window) Decision {
+func (c *Core) consumeWindow(input *Input, measured *window, qualifyTiming func(*Input) Reason) Decision {
 	if c.haveProfile && measured.profile != c.lastProfile {
 		c.resetConfirmations()
 	}
@@ -119,7 +121,7 @@ func (c *Core) consumeWindow(input *Input, measured *window) Decision {
 		return decision
 	}
 
-	if reason := c.qualifyTiming(input); reason != reasonQualified {
+	if reason := qualifyTiming(input); reason != reasonQualified {
 		return c.hold(input, reason)
 	}
 
@@ -313,6 +315,11 @@ func (c *Core) qualifyTiming(input *Input) Reason {
 		return reasonInterval
 	}
 
+	return qualifyCooldown(input)
+}
+
+// qualifyCooldown keeps evaluation cooldown separate from the minimum publication interval.
+func qualifyCooldown(input *Input) Reason {
 	if input.Now < input.ReadyAt {
 		return reasonCooldown
 	}

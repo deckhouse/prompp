@@ -211,7 +211,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) cleanup(oldH
 	return err
 }
 
-// guard checks policy, pin, and the automatic deadline under the gate that covers publication.
+// guard checks policy, pin, and automatic timing under the gate that covers publication.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) guard(
 	ctx context.Context, target uint16, pending *pendingRotation[TSlot], commit func() error,
 ) error {
@@ -235,6 +235,15 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) guard(
 	return commit()
 }
 
+// matchesAutomaticState checks that the request still describes the unpinned active head.
+// The caller holds the configuration and publication gate.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) matchesAutomaticState(
+	request *RotationRequest,
+) bool {
+	return s.requests.epoch == request.PolicyEpoch && s.requests.config.PinnedNumberOfShards() == 0 &&
+		s.cfg.NumberOfShards() == request.Source.Shards && rotationIdentity(s.proxyHead.Get()) == request.Source
+}
+
 // publish retries only fixed rotations denied a keeper slot, without holding either gate during the delay.
 //
 //revive:disable-next-line:function-length // this is a complex algorithm.
@@ -249,7 +258,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 	var evicted THead
 
 	now := time.Now
-	if pending != nil {
+	if s.requests != nil {
 		now = s.requests.clock.Now
 	}
 
@@ -300,6 +309,9 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 			replace()
 			result.Actual = rotationIdentity(newHead)
 			result.PublishedAt, result.Applied = now(), true
+			if s.requests != nil && current.NumberOfShards() != target {
+				s.requests.recordReshard(result.PublishedAt)
+			}
 			if pending != nil {
 				s.requests.config.SetNumberOfShards(target, false)
 			}
@@ -502,13 +514,15 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) validateAuto
 
 	request := &pending.request
 
-	if s.requests.epoch != request.PolicyEpoch || s.requests.config.PinnedNumberOfShards() != 0 ||
-		s.cfg.NumberOfShards() != request.Source.Shards || rotationIdentity(s.proxyHead.Get()) != request.Source {
+	if !s.matchesAutomaticState(request) {
 		return ErrStaleRotation
 	}
 
 	if s.requests.deadlineExpired(request) {
 		return ErrStaleRotation
+	}
+	if !pending.returning && s.requests.intervalRemaining() > 0 {
+		return ErrRotationInterval
 	}
 
 	return nil

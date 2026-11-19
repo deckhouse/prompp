@@ -128,6 +128,22 @@ func (s *TrialControllerSuite) TestFailedReturnDegradesWithoutLosingActual() {
 	s.Equal([]*services.ReturnReservation{f.rotations.token}, f.rotations.returns)
 }
 
+func (s *TrialControllerSuite) TestOwnerIntervalHoldsQualifiedProbe() {
+	// Arrange
+	f := s.f
+	f.rotations.status = services.ReshardStatus{Publications: 1, Remaining: time.Second}
+	f.controller.sample(s.T().Context())
+
+	// Act
+	f.sample(96*time.Millisecond, 32*time.Millisecond)
+
+	// Assert
+	s.Equal(TrialObserve, f.report.Phase)
+	s.Equal(reasonInterval, f.report.Reason)
+	s.Equal(f.rotations.status, f.report.Reshard)
+	s.Empty(f.rotations.probes)
+}
+
 func (s *TrialControllerSuite) TestScheduleMustFitEntireProbeAndReturn() {
 	// Arrange
 	f := s.f
@@ -203,7 +219,7 @@ func newTrialFixture(t *testing.T) *trialFixture {
 	require.NoError(t, err)
 	require.NoError(t, policy.validate())
 	f.controller = &trialController{
-		policy: policy, core: core, evaluator: Evaluator{policy: policy.Evaluation}, lastReshardAt: f.append.Now(),
+		policy: policy, core: core, evaluator: Evaluator{policy: policy.Evaluation},
 		source: TrialSource{
 			Clock: f.clock, Now: f.append.Now, Rotations: &f.rotations,
 			Read:      func(context.Context) TrialSample { return TrialSample{Input: f.capture(), Coverage: f.coverage} },
@@ -285,6 +301,15 @@ type trialTestRotations struct {
 	probes     []services.RotationRequest
 	returns    []*services.ReturnReservation
 	released   []*services.ReturnReservation
+	status     services.ReshardStatus
+	interval   time.Duration
+}
+
+// ConfigureReshardInterval records the interval bound by the controller startup.
+func (r *trialTestRotations) ConfigureReshardInterval(interval time.Duration) error {
+	r.interval = interval
+
+	return nil
 }
 
 // PolicyEpoch returns the epoch the test owner currently admits.
@@ -295,6 +320,11 @@ func (r *trialTestRotations) PolicyEpoch() uint64 {
 // ReleaseReturn records which live token was relinquished without changing the active head.
 func (r *trialTestRotations) ReleaseReturn(reservation *services.ReturnReservation) {
 	r.released = append(r.released, reservation)
+}
+
+// ReshardStatus returns the publication evidence supplied to the test owner.
+func (r *trialTestRotations) ReshardStatus() services.ReshardStatus {
+	return r.status
 }
 
 // Submit records a proposed transition but does not claim it has published.

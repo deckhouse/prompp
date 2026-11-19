@@ -21,6 +21,10 @@ var (
 	ErrInvalidRotation = errors.New("invalid head rotation request")
 	// ErrRotationDegraded blocks automatic requests after an unsafe transition outcome.
 	ErrRotationDegraded = errors.New("automatic head rotation degraded")
+	// ErrRotationInterval means the next ordinary automatic change is not due yet.
+	ErrRotationInterval = errors.New("minimum head reshard interval has not elapsed")
+	// ErrRotationIntervalPolicy means the owner has no positive interval or rejected a different one.
+	ErrRotationIntervalPolicy = errors.New("invalid or conflicting minimum head reshard interval")
 )
 
 //
@@ -144,6 +148,17 @@ type RotationSettings interface {
 }
 
 //
+// ReshardStatus
+//
+
+// ReshardStatus reports in-process changes of shard count and the remaining wait for an ordinary probe.
+// Publications includes both automatic and fixed changes, but excludes same-count rotations.
+type ReshardStatus struct {
+	Publications uint64
+	Remaining    time.Duration
+}
+
+//
 // RotationRequests
 //
 
@@ -158,6 +173,9 @@ type RotationRequests[TSlot any] struct {
 	clock        clockwork.Clock
 	nextRotation func() time.Time
 	trial        *rotationTrial[TSlot]
+	lastReshard  time.Time
+	minInterval  time.Duration
+	reshards     uint64
 	epoch        uint64
 	busy         bool
 	stopped      bool
@@ -190,8 +208,27 @@ func NewScheduledRotationRequests[TSlot any](
 		capacity:     capacity,
 		clock:        clock,
 		nextRotation: nextRotation,
+		lastReshard:  clock.Now(),
 		epoch:        1,
 	}
+}
+
+// ConfigureReshardInterval binds one explicit positive interval to this rotation owner.
+// Repeating the same interval is safe; replacing it requires a new owner.
+func (r *RotationRequests[TSlot]) ConfigureReshardInterval(interval time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.stopped {
+		return ErrRotationStopped
+	}
+	if interval <= 0 || (r.minInterval != 0 && r.minInterval != interval) {
+		return ErrRotationIntervalPolicy
+	}
+
+	r.minInterval = interval
+
+	return nil
 }
 
 // PolicyEpoch is the current configuration revision to bind into a [RotationRequest].
@@ -240,10 +277,21 @@ func (r *RotationRequests[TSlot]) ReleaseReturn(reservation *ReturnReservation) 
 	}
 }
 
+// ReshardStatus returns the current publication count and remaining minimum interval.
+func (r *RotationRequests[TSlot]) ReshardStatus() ReshardStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return ReshardStatus{Publications: r.reshards, Remaining: r.intervalRemaining()}
+}
+
 // Submit enqueues an experimental probe with an explicit peak resource budget.
+// The owner must have a configured minimum interval.
 // It copies request and budget before returning and retains neither pointer.
 // Each accepted request sends one non-nil result, then closes its channel.
 // The owner does not mutate the result after sending it.
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func (r *RotationRequests[TSlot]) Submit(
 	ctx context.Context,
 	request *RotationRequest,
@@ -274,6 +322,9 @@ func (r *RotationRequests[TSlot]) Submit(
 
 	if budget.Probe.FDs < uint64(request.Target) || budget.Return.FDs < uint64(request.Source.Shards) {
 		return nil, ErrRotationBudget
+	}
+	if r.minInterval == 0 {
+		return nil, ErrRotationIntervalPolicy
 	}
 
 	trial := &rotationTrial[TSlot]{
@@ -375,6 +426,21 @@ func (r *RotationRequests[TSlot]) enqueue(pending *pendingRotation[TSlot]) <-cha
 	r.auto <- *pending
 
 	return result
+}
+
+// intervalRemaining uses the owner's clock while the publication gate is held.
+func (r *RotationRequests[TSlot]) intervalRemaining() time.Duration {
+	if r.minInterval == 0 {
+		return 0
+	}
+
+	return r.minInterval - min(r.minInterval, max(0, r.clock.Since(r.lastReshard)))
+}
+
+// recordReshard records a committed change of shard count under the publication gate.
+func (r *RotationRequests[TSlot]) recordReshard(publishedAt time.Time) {
+	r.lastReshard = publishedAt
+	r.reshards++
 }
 
 // finish resolves the trial reservation and delivers the final result without blocking the owner.

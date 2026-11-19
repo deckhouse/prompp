@@ -34,6 +34,8 @@ const (
 	rotationTestTarget = 3
 	// rotationTestPin is the manual target used to supersede a pending automatic request.
 	rotationTestPin = 5
+	// rotationTestMinInterval is the ordinary pause used by native rotation fixtures.
+	rotationTestMinInterval = time.Second
 )
 
 // RotationRequestsSuite exercises the serialized owner, priority publication and real catalog/WAL lifecycle.
@@ -411,11 +413,13 @@ func (s *RotationRequestsSuite) TestPublicationAcknowledgesActualAndTimerKeepsTa
 		check.ErrorIs(err, services.ErrRotationBusy)
 
 		// Act
+		f.clock.Advance(rotationTestMinInterval / 2)
 		release()
 		result, received := <-completion
 		_, acceptsAnotherResult := <-completion
 		afterAuto := f.source()
 		_, busyErr := f.manager.rotationRequests.Submit(t.Context(), request, rotationTestBudget())
+		f.clock.Advance(rotationTestMinInterval / 2)
 		f.timer <- struct{}{}
 		synctest.Wait()
 		_, returnErr := f.manager.rotationRequests.SubmitReturn(t.Context(), result.Return)
@@ -438,6 +442,8 @@ func (s *RotationRequestsSuite) TestPublicationAcknowledgesActualAndTimerKeepsTa
 		check.Equal(result.Actual.Generation+1, f.source().Generation)
 		check.Equal(result.Actual.Shards, f.source().Shards)
 		check.Equal(result.Actual.Shards, f.manager.ShardingState().DesiredShards)
+		check.Equal(services.ReshardStatus{Publications: 1, Remaining: rotationTestMinInterval / 2},
+			f.manager.rotationRequests.ReshardStatus())
 		check.Len(f.manager.proxy.Heads(), 2)
 	})
 }
@@ -481,12 +487,13 @@ func (s *RotationRequestsSuite) TestReservedReturnUsesFinalSlotWithoutEviction()
 		check.False(f.manager.proxy.HasSlot(), "ordinary admission must see the return slot as reserved")
 
 		// Act
-		f.clock.Advance(time.Second)
+		f.clock.Advance(rotationTestMinInterval / 2)
 		completion, err := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
 		check.NoError(err)
 		result := <-completion
 		_, acceptsAnotherResult := <-completion
 		_, replayErr := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
+		early := <-f.submit(t.Context(), f.request())
 
 		// Assert
 		check.NoError(result.Err)
@@ -494,6 +501,9 @@ func (s *RotationRequestsSuite) TestReservedReturnUsesFinalSlotWithoutEviction()
 		check.Nil(result.Return)
 		check.False(acceptsAnotherResult)
 		check.ErrorIs(replayErr, services.ErrStaleRotation)
+		check.ErrorIs(early.Err, services.ErrRotationInterval)
+		check.Equal(services.ReshardStatus{Publications: 2, Remaining: rotationTestMinInterval},
+			f.manager.rotationRequests.ReshardStatus())
 		check.Equal(f.source(), result.Actual)
 		check.Equal(trial.Generation()+1, result.Actual.Generation)
 		check.Equal(old.NumberOfShards(), result.Actual.Shards)
@@ -527,6 +537,44 @@ func (s *RotationRequestsSuite) TestReturnRechecksHeadroomAndCannotBeRetried() {
 		check.Equal(probe.Actual, f.source())
 		check.Empty(f.prepared)
 		check.True(f.manager.proxy.HasSlot(), "failed return must release the unused slot")
+	})
+}
+
+func (s *RotationRequestsSuite) TestReshardIntervalStartsAtSwap() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange: require an explicit interval and start with no publication history.
+		f := newRotationFixtureInDir(t, t.TempDir())
+		check := require.New(t)
+		f.start()
+		requests := f.manager.rotationRequests
+		request := f.request()
+		_, err := requests.Submit(t.Context(), request, rotationTestBudget())
+		check.ErrorIs(err, services.ErrRotationIntervalPolicy)
+		check.ErrorIs(requests.ConfigureReshardInterval(0), services.ErrRotationIntervalPolicy)
+		check.NoError(requests.ConfigureReshardInterval(rotationTestMinInterval))
+		check.ErrorIs(requests.ConfigureReshardInterval(time.Nanosecond), services.ErrRotationIntervalPolicy)
+		f.clock.Advance(rotationTestMinInterval - time.Nanosecond)
+		tooEarly := <-f.submit(t.Context(), request)
+		check.ErrorIs(tooEarly.Err, services.ErrRotationInterval)
+		check.Empty(f.prepared)
+
+		// Act: the boundary admits a probe, but publication waits for append admission.
+		f.clock.Advance(time.Nanosecond)
+		release := f.holdAppend()
+		completion := f.submit(t.Context(), request)
+		synctest.Wait()
+		check.NotEmpty(f.prepared)
+		check.Zero(requests.ReshardStatus().Publications)
+		f.clock.Advance(rotationTestMinInterval)
+		release()
+		result := <-completion
+
+		// Assert: the whole interval remains after swap, not after submission or preparation.
+		check.NoError(result.Err)
+		check.True(result.Applied)
+		check.Equal(f.clock.Now(), result.PublishedAt)
+		check.Equal(services.ReshardStatus{Publications: 1, Remaining: rotationTestMinInterval},
+			requests.ReshardStatus())
 	})
 }
 
@@ -587,6 +635,7 @@ func (s *RotationRequestsSuite) TestUnpinnedReloadKeepsPublishedCount() {
 		check.NotNil(probe.Return)
 
 		// Act: reload with no pin while the return reservation is still live.
+		f.clock.Advance(rotationTestMinInterval / 2)
 		f.applyPin(0)
 		synctest.Wait()
 		_, err := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
@@ -595,6 +644,8 @@ func (s *RotationRequestsSuite) TestUnpinnedReloadKeepsPublishedCount() {
 		check.ErrorIs(err, services.ErrStaleRotation)
 		check.Equal(probe.Actual, f.source())
 		check.Equal(probe.Actual.Shards, f.manager.ShardingState().DesiredShards)
+		check.Equal(services.ReshardStatus{Publications: 1, Remaining: rotationTestMinInterval / 2},
+			f.manager.rotationRequests.ReshardStatus())
 
 		// A manual pin still changes the count, and removing it keeps the new head.
 		f.applyPin(rotationTestPin)
@@ -609,6 +660,10 @@ func (s *RotationRequestsSuite) TestUnpinnedReloadKeepsPublishedCount() {
 		state := f.manager.ShardingState()
 		check.Zero(state.PinnedShards)
 		check.Equal(pinned.Shards, state.DesiredShards)
+		check.Equal(services.ReshardStatus{Publications: 2, Remaining: rotationTestMinInterval},
+			f.manager.rotationRequests.ReshardStatus())
+		next := f.request()
+		check.ErrorIs((<-f.submit(t.Context(), next)).Err, services.ErrRotationInterval)
 	})
 }
 
@@ -621,11 +676,12 @@ func TestManagerRestartKeepsPublishedShardCount(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f := newRotationFixtureInDir(t, dir)
 			f.start()
-			f.clock.Advance(time.Second)
+			require.NoError(t, f.manager.rotationRequests.ConfigureReshardInterval(rotationTestMinInterval))
+			f.clock.Advance(rotationTestMinInterval)
 			result := <-f.submit(t.Context(), f.request())
 			require.NoError(t, result.Err)
 			require.True(t, result.Applied)
-			published, restartedAt = result.Actual, f.clock.Now()
+			published, restartedAt = result.Actual, f.clock.Now().Add(rotationTestMinInterval/2)
 		})
 	})
 	require.Equal(t, uint16(rotationTestTarget), published.Shards)
@@ -656,6 +712,15 @@ func TestManagerRestartKeepsPublishedShardCount(t *testing.T) {
 	require.Equal(t, published.ID, actual.ID())
 	require.Equal(t, published.Shards, actual.NumberOfShards())
 	require.Equal(t, ShardingState{DesiredShards: published.Shards}, manager.ShardingState())
+
+	requests, _ := manager.ExperimentalRotation()
+	require.NoError(t, requests.ConfigureReshardInterval(rotationTestMinInterval))
+	require.Equal(t, services.ReshardStatus{Remaining: rotationTestMinInterval}, requests.ReshardStatus())
+	clock.Advance(rotationTestMinInterval / 2)
+	require.NoError(t, requests.ConfigureReshardInterval(rotationTestMinInterval))
+	require.Equal(t, services.ReshardStatus{Remaining: rotationTestMinInterval / 2}, requests.ReshardStatus())
+	clock.Advance(rotationTestMinInterval / 2)
+	require.Zero(t, requests.ReshardStatus().Remaining)
 }
 
 // rotationFixture owns native heads and lets a deterministic test hold append admission or service shutdown.
@@ -678,7 +743,11 @@ type rotationFixture struct {
 // newRotationFixture prepares one actual head, but starts the owner only on request.
 func newRotationFixture(t *testing.T) *rotationFixture {
 	t.Helper()
-	return newRotationFixtureInDir(t, t.TempDir())
+	f := newRotationFixtureInDir(t, t.TempDir())
+	require.NoError(t, f.manager.rotationRequests.ConfigureReshardInterval(rotationTestMinInterval))
+	f.clock.Advance(rotationTestMinInterval)
+
+	return f
 }
 
 // newRotationFixtureInDir allows restart checks to reopen the fixture's durable storage.

@@ -17,7 +17,7 @@ import (
 func TestExperimentalTrialCompensatesThroughNativeRotator(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Arrange: feed synthetic workload measurements to the real controller and native rotation owner.
-		f := newRotationFixture(t)
+		f := newRotationFixtureInDir(t, t.TempDir())
 		check := require.New(t)
 		f.start()
 		original := f.manager.proxy.Get()
@@ -87,6 +87,7 @@ func TestExperimentalTrialCompensatesThroughNativeRotator(t *testing.T) {
 		check.Equal(f.source(), report.Actual)
 		check.Equal(original.NumberOfShards(), actual.NumberOfShards())
 		check.Equal(probe.Generation()+1, actual.Generation())
+		check.Equal(uint64(2), report.Reshard.Publications)
 		check.ElementsMatch([]*Head{original, probe}, f.manager.proxy.Heads())
 	})
 }
@@ -104,7 +105,7 @@ func nativeTrialTestPolicy() autosharding.TrialPolicy {
 				MinQueryCalls: 1, MaxQuerySkew: 100 * time.Millisecond, QueryP95: time.Second,
 				AppendP95: 32 * time.Millisecond, AppendSafetyP95: 128 * time.Millisecond, DownAppendP95: time.Millisecond,
 				WaitP95: 16 * time.Millisecond, DownWaitP95: time.Millisecond, PendingSamples: 16,
-				UpWindows: 1, DownWindows: 2, MinReshardInterval: time.Second, Backoff: 4 * time.Second,
+				UpWindows: 1, DownWindows: 2, MinReshardInterval: rotationTestMinInterval, Backoff: 4 * time.Second,
 				MinAvailableBytes: 1, MaxRSSBytes: 1 << 30, MinFreeFDs: 1, MaxRetainedHeads: 2,
 			},
 			MinHeadAge: time.Second, MinHeadSeries: 1,
