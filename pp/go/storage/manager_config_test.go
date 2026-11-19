@@ -52,7 +52,7 @@ func (s *ManagerConfigSuite) SetupTest() {
 	s.T().Cleanup(func() { s.NoError(proxy.Close()) })
 	cfg := NewConfig(2)
 	s.manager = &Manager{
-		cfg: cfg, proxy: proxy, rotationRequests: services.NewRotationRequests(cfg),
+		cfg: cfg, proxy: proxy, rotationRequests: services.NewRotationRequests[*keeper.SlotReservation](cfg, nil),
 		rotationEpoch: func() uint64 { return 0 },
 	}
 }

@@ -12,6 +12,9 @@ import (
 const (
 	// MinHeadConvertingQueueSize the minimum value of the [Keeper]'s queue.
 	MinHeadConvertingQueueSize = 2
+
+	// rotationReservationSlots covers one probe and one possible return.
+	rotationReservationSlots = 2
 )
 
 // ErrorNoSlots error when keeper has no slots.
@@ -19,6 +22,9 @@ var ErrorNoSlots = errors.New("keeper has no slots")
 
 // ErrHeadRetained rejects a duplicate head discovered from a stale persistence snapshot.
 var ErrHeadRetained = errors.New("head is already retained")
+
+// ErrInvalidSlotReservation rejects admission with a missing, foreign, released, or exhausted token.
+var ErrInvalidSlotReservation = errors.New("keeper: invalid slot reservation")
 
 //
 // RemovedHeadNotifier
@@ -76,6 +82,13 @@ type Head[T any] interface {
 	*T
 }
 
+// SlotReservation is an opaque token issued by [Keeper.ReserveRotation].
+// Only the original non-nil pointer from the issuing [Keeper] is valid.
+type SlotReservation struct {
+	// Nonzero size ensures distinct allocations have distinct addresses.
+	_ byte
+}
+
 //
 // Keeper
 //
@@ -84,6 +97,8 @@ type Head[T any] interface {
 type Keeper[T any, THead Head[T]] struct {
 	heads               headSortedSlice[THead]
 	removedHeadNotifier RemovedHeadNotifier
+	reservation         *SlotReservation
+	reservedSlots       int
 	lock                sync.RWMutex
 }
 
@@ -105,8 +120,9 @@ func (k *Keeper[T, THead]) Add(head THead, createdAt time.Duration) error {
 	return err
 }
 
-// Admit inserts head if there is a free slot or, when mayEvict is true, a strictly older head
-// to evict. It runs register, if provided, under the keeper lock before mutating the queue.
+// Admit inserts head if there is an unreserved slot or, when mayEvict is true,
+// a strictly older retained head to evict. It runs register, if provided, under
+// the keeper lock before mutating the queue; register must not reenter the keeper.
 // The caller owns any returned evicted head and must close it.
 func (k *Keeper[T, THead]) Admit(
 	head THead,
@@ -117,15 +133,12 @@ func (k *Keeper[T, THead]) Admit(
 	k.lock.Lock()
 	defer k.lock.Unlock()
 
-	id := head.ID()
-	for i := range k.heads {
-		if k.heads[i].head.ID() == id {
-			return nil, ErrHeadRetained
-		}
+	if k.retainsHead(head.ID()) {
+		return nil, ErrHeadRetained
 	}
 
-	full := len(k.heads) == cap(k.heads)
-	if full {
+	hasFreeSlot := k.unreservedSlots() > 0
+	if !hasFreeSlot {
 		canEvict := mayEvict && len(k.heads) != 0 && k.heads[0].createdAt < createdAt
 		if !canEvict {
 			return nil, ErrorNoSlots
@@ -139,7 +152,7 @@ func (k *Keeper[T, THead]) Admit(
 	}
 
 	next := sortableHead[THead]{head: head, createdAt: createdAt}
-	if !full {
+	if hasFreeSlot {
 		heap.Push(&k.heads, next)
 
 		return nil, nil
@@ -150,6 +163,42 @@ func (k *Keeper[T, THead]) Admit(
 	heap.Fix(&k.heads, 0)
 
 	return evicted, nil
+}
+
+// AdmitReserved inserts head without eviction using a slot from reservation.
+// It consumes the slot only after register, if provided, succeeds. Register runs
+// under the keeper lock and must not reenter the keeper.
+func (k *Keeper[T, THead]) AdmitReserved(
+	reservation *SlotReservation,
+	head THead,
+	createdAt time.Duration,
+	register func() error,
+) error {
+	k.lock.Lock()
+	defer k.lock.Unlock()
+
+	if reservation == nil || reservation != k.reservation {
+		return ErrInvalidSlotReservation
+	}
+
+	if k.retainsHead(head.ID()) {
+		return ErrHeadRetained
+	}
+
+	if register != nil {
+		if err := register(); err != nil {
+			return err
+		}
+	}
+
+	heap.Push(&k.heads, sortableHead[THead]{head: head, createdAt: createdAt})
+	k.reservedSlots--
+
+	if k.reservedSlots == 0 {
+		k.reservation = nil
+	}
+
+	return nil
 }
 
 // Close closes for the inability work with [Head].
@@ -169,10 +218,10 @@ func (k *Keeper[T, THead]) Close() error {
 	return errors.Join(errs...)
 }
 
-// HasSlot returns the tru if there is a slot in the [Keeper].
+// HasSlot reports whether an ordinary admission can use an unreserved slot without eviction.
 func (k *Keeper[T, THead]) HasSlot() bool {
 	k.lock.RLock()
-	result := cap(k.heads) > len(k.heads)
+	result := k.unreservedSlots() > 0
 	k.lock.RUnlock()
 	return result
 }
@@ -194,6 +243,17 @@ func (k *Keeper[T, THead]) Heads() []THead {
 	k.lock.RUnlock()
 
 	return headsCopy
+}
+
+// ReleaseRotation frees all unused slots in reservation without removing admitted heads.
+// It ignores nil, foreign, and stale reservations.
+func (k *Keeper[T, THead]) ReleaseRotation(reservation *SlotReservation) {
+	k.lock.Lock()
+	if reservation != nil && reservation == k.reservation {
+		k.reservation = nil
+		k.reservedSlots = 0
+	}
+	k.lock.Unlock()
 }
 
 // Remove removes [Head]s from the [Keeper].
@@ -233,7 +293,41 @@ func (k *Keeper[T, THead]) Remove(headsForRemove []THead) {
 	}
 }
 
+// ReserveRotation sets aside two free slots for a probe and its possible return.
+// Only one reservation may be active at a time. No retained heads are evicted.
+// Callers must release any unused slots with [Keeper.ReleaseRotation].
+func (k *Keeper[T, THead]) ReserveRotation() (*SlotReservation, error) {
+	k.lock.Lock()
+	defer k.lock.Unlock()
+
+	if k.reservation != nil || k.unreservedSlots() < rotationReservationSlots {
+		return nil, ErrorNoSlots
+	}
+
+	reservation := new(SlotReservation)
+	k.reservation = reservation
+	k.reservedSlots = rotationReservationSlots
+
+	return reservation, nil
+}
+
+// retainsHead reports whether id is already present. The caller holds the keeper lock.
+func (k *Keeper[T, THead]) retainsHead(id string) bool {
+	for i := range k.heads {
+		if k.heads[i].head.ID() == id {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (k *Keeper[T, THead]) setHeads(heads headSortedSlice[THead]) {
 	k.heads = heads
 	heap.Init(&k.heads)
+}
+
+// unreservedSlots returns the capacity available to ordinary admissions under the keeper lock.
+func (k *Keeper[T, THead]) unreservedSlots() int {
+	return cap(k.heads) - len(k.heads) - k.reservedSlots
 }

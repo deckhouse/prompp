@@ -259,6 +259,24 @@ func (c *Catalog) OnDiskSize() int64 {
 	return int64(c.log.Size())
 }
 
+// PersistenceBacklog counts cataloged heads other than activeHeadID that are not yet persisted.
+// Deferred records are included until their persistence status can be confirmed.
+func (c *Catalog) PersistenceBacklog(activeHeadID string) int {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+
+	backlog := 0
+	for _, records := range []map[string]*Record{c.records, c.pendingRecords} {
+		for id, record := range records {
+			if id != activeHeadID && record.deletedAt == 0 && record.status != StatusPersisted {
+				backlog++
+			}
+		}
+	}
+
+	return backlog
+}
+
 // Prepare creates a detached [StatusNew] record for a head that is not yet ready to publish.
 // The record is not visible in the catalog or the journal until [Catalog.Register] succeeds.
 func (c *Catalog) Prepare(numberOfShards uint16) (*Record, error) {

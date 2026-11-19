@@ -93,7 +93,7 @@ type Manager struct {
 	cgogc            *cppbridge.CGOGC
 	cfg              *Config
 	rotatorMediator  *mediator.Mediator
-	rotationRequests *services.RotationRequests
+	rotationRequests *services.RotationRequests[*keeper.SlotReservation]
 	mergerMediator   *mediator.Mediator
 	rotationEpoch    func() uint64
 	isRunning        uint32
@@ -142,7 +142,6 @@ func NewManager(
 	builder := NewBuilder(hcatalog, o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
 	loader := NewLoader(o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
 	cfg := NewConfig(o.NumberOfShards)
-	rotationRequests := services.NewRotationRequests(cfg)
 	h, err := UploadOrBuildHead(clock, hcatalog, builder, loader, o.BlockDuration, cfg.NumberOfShards())
 	if err != nil {
 		return nil, err
@@ -157,14 +156,19 @@ func NewManager(
 		removedHeadNotifier,
 	)
 
+	proxy := NewProxy(container.NewWeighted(h, container.DefaultBackPressure), hKeeper, services.CFSViaRange)
+	capacity := NewRotationCapacityReader(o.DataDir, func() int {
+		return hcatalog.PersistenceBacklog(proxy.Get().ID())
+	})
+
 	m := &Manager{
 		g:                run.Group{},
 		closer:           util.NewCloser(),
 		builder:          builder,
-		proxy:            NewProxy(container.NewWeighted(h, container.DefaultBackPressure), hKeeper, services.CFSViaRange),
+		proxy:            proxy,
 		cgogc:            cppbridge.NewCGOGC(r),
 		cfg:              cfg,
-		rotationRequests: rotationRequests,
+		rotationRequests: services.NewRotationRequests[*keeper.SlotReservation](cfg, capacity),
 		rotatorMediator: mediator.NewMediator(
 			mediator.NewRotateTimerWithSeed(clock, o.BlockDuration, o.Seed),
 		),

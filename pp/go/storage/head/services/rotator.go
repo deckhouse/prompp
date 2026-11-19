@@ -33,14 +33,20 @@ type RotatorConfig interface {
 //
 
 // RotationProxy provides the keeper admission and active-head swap primitives used by [Rotator].
-type RotationProxy[THead any] interface {
+type RotationProxy[THead, TSlot any] interface {
 	// Admit retains the old head and returns its evicted predecessor or the zero value.
 	// The caller must close any evicted head.
 	Admit(head THead, createdAt time.Duration, mayEvict bool, register func() error) (THead, error)
+	// AdmitReserved consumes one leased slot without eviction.
+	AdmitReserved(reservation TSlot, head THead, createdAt time.Duration, register func() error) error
 	// Get returns the current active head.
 	Get() THead
+	// ReleaseRotation relinquishes any unconsumed slots.
+	ReleaseRotation(reservation TSlot)
 	// ReplaceWith runs publish under the append priority lock. The callback may veto the swap.
 	ReplaceWith(ctx context.Context, newHead THead, publish func(current THead, replace func()) error) error
+	// ReserveRotation claims capacity for the probe and its possible return.
+	ReserveRotation() (TSlot, error)
 }
 
 // rotationHead supports identity checks under the append lock.
@@ -59,12 +65,13 @@ type Rotator[
 	TShard, TGoShard Shard,
 	THead rotationHead[TTask, TShard, TGoShard],
 	TPrepared PreparedHead[THead],
+	TSlot any,
 ] struct {
-	proxyHead             RotationProxy[THead]
+	proxyHead             RotationProxy[THead, TSlot]
 	prepareHead           func(uint64, uint16) (TPrepared, error)
 	m                     Mediator
 	cfg                   RotatorConfig
-	requests              *RotationRequests
+	requests              *RotationRequests[TSlot]
 	headInformer          HeadInformer
 	headAddedSeriesCopier func(source, destination THead)
 	rotatedTrigger        func()
@@ -83,8 +90,9 @@ func NewRotator[
 	TShard, TGoShard Shard,
 	THead rotationHead[TTask, TShard, TGoShard],
 	TPrepared PreparedHead[THead],
+	TSlot any,
 ](
-	proxyHead RotationProxy[THead],
+	proxyHead RotationProxy[THead, TSlot],
 	prepareHead func(uint64, uint16) (TPrepared, error),
 	m Mediator,
 	cfg RotatorConfig,
@@ -92,14 +100,14 @@ func NewRotator[
 	headAddedSeriesCopier func(source, destination THead),
 	rotatedTrigger func(),
 	registerer prometheus.Registerer,
-	requests *RotationRequests,
-) *Rotator[TTask, TShard, TGoShard, THead, TPrepared] {
+	requests *RotationRequests[TSlot],
+) *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot] {
 	if requests != nil {
 		cfg = requests.config
 	}
 
 	factory := util.NewUnconflictRegisterer(registerer)
-	return &Rotator[TTask, TShard, TGoShard, THead, TPrepared]{
+	return &Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]{
 		proxyHead:             proxyHead,
 		prepareHead:           prepareHead,
 		m:                     m,
@@ -139,12 +147,12 @@ func NewRotator[
 // Execute starts the [Rotator].
 //
 //revive:disable-next-line:confusing-naming // other type of Service.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) Execute(ctx context.Context) error {
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) Execute(ctx context.Context) error {
 	logger.Infof("The Rotator is running.")
 	defer logger.Infof("The Rotator stopped.")
 
 	var manual <-chan struct{}
-	var automatic <-chan pendingRotation
+	var automatic <-chan pendingRotation[TSlot]
 	if s.requests != nil {
 		manual, automatic = s.requests.manual, s.requests.auto
 		defer func() { s.requests.stop(rotationIdentity(s.proxyHead.Get())) }()
@@ -169,7 +177,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) Execute(ctx context
 				return nil
 			}
 
-			s.runFixed(ctx, s.cfg.NumberOfShards())
+			s.runTimer(ctx)
 		case <-manual:
 			s.runManual(ctx)
 		case pending := <-automatic:
@@ -182,12 +190,12 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) Execute(ctx context
 
 // RotationEpoch advances at the beginning and end of each rotation.
 // An odd value means build, publication, or post-publication cleanup is in progress.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) RotationEpoch() uint64 {
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) RotationEpoch() uint64 {
 	return s.rotationEpoch.Load()
 }
 
 // cleanup finalizes the published predecessor without changing the publication verdict.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) cleanup(oldHead, newHead THead) error {
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) cleanup(oldHead, newHead THead) error {
 	err := errors.Join(
 		s.headInformer.SetActiveStatus(newHead.ID()),
 		MergeOutOfOrderChunksWithHead(oldHead),
@@ -204,8 +212,8 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) cleanup(oldHead, ne
 }
 
 // guard checks policy and pin under the gate that also covers the atomic publication.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) guard(
-	ctx context.Context, target uint16, request *RotationRequest, commit func() error,
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) guard(
+	ctx context.Context, target uint16, pending *pendingRotation[TSlot], commit func() error,
 ) error {
 	if s.requests != nil {
 		s.requests.mu.Lock()
@@ -216,11 +224,11 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) guard(
 		return err
 	}
 
-	if request == nil {
+	if pending == nil {
 		if s.cfg.NumberOfShards() != target {
 			return ErrStaleRotation
 		}
-	} else if err := s.validateAutomatic(request); err != nil {
+	} else if err := s.validateAutomatic(pending); err != nil {
 		return err
 	}
 
@@ -232,8 +240,8 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) guard(
 //revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 //revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) publish(
-	ctx context.Context, oldHead, newHead THead, prepared TPrepared, request *RotationRequest,
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
+	ctx context.Context, oldHead, newHead THead, prepared TPrepared, pending *pendingRotation[TSlot],
 ) *RotationResult {
 	result := &RotationResult{Actual: rotationIdentity(oldHead)}
 	target := newHead.NumberOfShards()
@@ -249,28 +257,40 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) publish(
 			return ErrStaleRotation
 		}
 
-		return s.guard(ctx, target, request, func() error {
-			retired, err := s.proxyHead.Admit(
+		return s.guard(ctx, target, pending, func() error {
+			register := func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+
+				return prepared.Register()
+			}
+
+			if pending == nil {
+				retired, err := s.proxyHead.Admit(
+					current,
+					createdAt,
+					true,
+					register,
+				)
+				if err != nil {
+					return err
+				}
+
+				evicted = retired
+			} else if err := s.proxyHead.AdmitReserved(
+				pending.trial.slots,
 				current,
 				createdAt,
-				request == nil,
-				func() error {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-
-					return prepared.Register()
-				},
-			)
-			if err != nil {
+				register,
+			); err != nil {
 				return err
 			}
 
-			evicted = retired
 			replace()
 			result.Actual = rotationIdentity(newHead)
 			result.PublishedAt, result.Applied = time.Now(), true
-			if request != nil {
+			if pending != nil {
 				s.requests.config.SetNumberOfShards(target, false)
 			}
 
@@ -295,9 +315,8 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) publish(
 		return err
 	}
 
-	if request != nil {
-		// A full keeper rejects the probe. Return control to the rotation loop rather than
-		// holding the candidate and delaying manual or timer work while waiting for capacity.
+	if pending != nil {
+		// Never hold an automatic candidate and its reserve while retrying in the owner loop.
 		result.Err = attempt()
 
 		return result
@@ -316,13 +335,21 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) publish(
 }
 
 // rotate performs one serialized build, guarded publication, and cleanup.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) rotate(
-	ctx context.Context, target uint16, request *RotationRequest,
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) rotate(
+	ctx context.Context, target uint16, pending *pendingRotation[TSlot],
 ) *RotationResult {
 	start := time.Now()
 	oldHead := s.proxyHead.Get()
-	if err := s.guard(ctx, target, request, func() error { return nil }); err != nil {
+	if err := s.guard(ctx, target, pending, func() error { return nil }); err != nil {
 		return &RotationResult{Actual: rotationIdentity(oldHead), Err: err}
+	}
+
+	if pending != nil {
+		if err := s.reserveAutomatic(ctx, pending); err != nil {
+			return &RotationResult{Actual: rotationIdentity(oldHead), Err: err}
+		}
 	}
 
 	s.rotationEpoch.Add(1)
@@ -349,7 +376,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) rotate(
 		oldHead,
 		newHead,
 		prepared,
-		request,
+		pending,
 	)
 	if !result.Applied {
 		result.Err = errors.Join(result.Err, prepared.Discard())
@@ -371,9 +398,44 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) rotate(
 	return result
 }
 
+// reserveAutomatic checks live resources without holding the config or append locks.
+// Only a probe acquires new keeper slots; a return must use the original reservation.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) reserveAutomatic(
+	ctx context.Context, pending *pendingRotation[TSlot],
+) error {
+	capacity, err := s.requests.capacity(ctx)
+	if err != nil {
+		return errors.Join(ErrRotationBudget, err)
+	}
+
+	trial := pending.trial
+	if pending.returning {
+		if err := trial.budget.CheckReturn(&capacity); err != nil {
+			return err
+		}
+
+		return s.guard(ctx, pending.request.Target, pending, func() error { return nil })
+	}
+
+	if err := trial.budget.CheckProbe(&capacity); err != nil {
+		return err
+	}
+
+	return s.guard(ctx, pending.request.Target, pending, func() error {
+		slots, err := s.proxyHead.ReserveRotation()
+		if err != nil {
+			return err
+		}
+
+		trial.slots, trial.owner = slots, s.proxyHead
+
+		return nil
+	})
+}
+
 // runAutomatic combines service shutdown and caller cancellation and completes the request once.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runAutomatic(
-	ctx context.Context, pending *pendingRotation,
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) runAutomatic(
+	ctx context.Context, pending *pendingRotation[TSlot],
 ) {
 	runCtx, cancel := context.WithCancel(pending.ctx)
 	stop := context.AfterFunc(ctx, cancel)
@@ -381,32 +443,51 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runAutomatic(
 		cancel()
 	}
 
-	result := s.rotate(runCtx, pending.request.Target, &pending.request)
+	result := s.rotate(runCtx, pending.request.Target, pending)
 	stop()
 	cancel()
-	s.requests.finish(pending.result, result)
+	s.requests.finish(pending, result)
 }
 
 // runFixed rotates to the given target unless it is superseded before publication.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runFixed(ctx context.Context, target uint16) {
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) runFixed(ctx context.Context, target uint16) {
 	if result := s.rotate(ctx, target, nil); result.Err != nil && !errors.Is(result.Err, ErrStaleRotation) {
 		logger.Errorf("rotation failed (applied=%t): %v", result.Applied, result.Err)
 	}
 }
 
 // runManual reconciles the configured target without replacing an already matching head.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) runManual(ctx context.Context) {
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) runManual(ctx context.Context) {
 	target := s.cfg.NumberOfShards()
 	if target != s.proxyHead.Get().NumberOfShards() {
 		s.runFixed(ctx, target)
 	}
 }
 
+// runTimer ends any unresolved trial before taking the ordinary scheduled rotation path.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) runTimer(ctx context.Context) {
+	if s.requests != nil {
+		s.requests.mu.Lock()
+		s.requests.releaseTrial()
+		s.requests.mu.Unlock()
+	}
+
+	s.runFixed(ctx, s.cfg.NumberOfShards())
+}
+
 // validateAutomatic is called with the config gate held, both before build and before publication.
-func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared]) validateAutomatic(request *RotationRequest) error {
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) validateAutomatic(
+	pending *pendingRotation[TSlot],
+) error {
 	if s.requests.degraded {
 		return ErrRotationDegraded
 	}
+
+	if pending.returning && pending.trial != s.requests.trial {
+		return ErrStaleRotation
+	}
+
+	request := &pending.request
 
 	if s.requests.epoch != request.PolicyEpoch || s.requests.config.PinnedNumberOfShards() != 0 ||
 		s.cfg.NumberOfShards() != request.Source.Shards || rotationIdentity(s.proxyHead.Get()) != request.Source {

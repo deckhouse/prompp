@@ -45,6 +45,21 @@ func (p *Proxy) Admit(
 	return p.keeper.Admit(head, createdAt, mayEvict, register)
 }
 
+// AdmitReserved retains head using one reserved keeper slot without eviction.
+func (p *Proxy) AdmitReserved(
+	reservation *keeper.SlotReservation,
+	head *Head,
+	createdAt time.Duration,
+	register func() error,
+) error {
+	return p.keeper.AdmitReserved(
+		reservation,
+		head,
+		createdAt,
+		register,
+	)
+}
+
 // Close closes [ActiveHeadContainer] and [Keeper] for the inability work with [Head].
 func (p *Proxy) Close() error {
 	ahErr := p.activeHeadContainer.Close()
@@ -73,6 +88,11 @@ func (p *Proxy) Heads() []*Head {
 	return p.keeper.Heads()
 }
 
+// ReleaseRotation returns any unused keeper slots for reservation.
+func (p *Proxy) ReleaseRotation(reservation *keeper.SlotReservation) {
+	p.keeper.ReleaseRotation(reservation)
+}
+
 // Remove removes [Head]s from the [Keeper].
 func (p *Proxy) Remove(headsForRemove []*Head) {
 	p.keeper.Remove(headsForRemove)
@@ -81,6 +101,11 @@ func (p *Proxy) Remove(headsForRemove []*Head) {
 // ReplaceWith runs publish under the active container's priority lock.
 func (p *Proxy) ReplaceWith(ctx context.Context, newHead *Head, publish func(*Head, func()) error) error {
 	return p.activeHeadContainer.ReplaceWith(ctx, newHead, publish)
+}
+
+// ReserveRotation claims room for the heads retired by a probe and its return.
+func (p *Proxy) ReserveRotation() (*keeper.SlotReservation, error) {
+	return p.keeper.ReserveRotation()
 }
 
 // With calls fn(h Head) on active [Head].

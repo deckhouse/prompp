@@ -65,8 +65,10 @@ func (s *RotationRequestsSuite) TestAppliedReceiptSurvivesCleanupFailure() {
 		check.True(old.IsReadOnly())
 		request := f.request()
 		request.Target = rotationTestPin
-		_, err := f.manager.rotationRequests.Submit(t.Context(), request)
+		_, err := f.manager.rotationRequests.Submit(t.Context(), request, rotationTestBudget())
 		check.ErrorIs(err, services.ErrRotationDegraded)
+		check.Nil(result.Return)
+		check.True(f.manager.proxy.HasSlot(), "cleanup failure must release the return slot")
 	})
 }
 
@@ -97,19 +99,23 @@ func (s *RotationRequestsSuite) TestCancellationBeforePublicationDiscardsCandida
 		check.Empty(f.manager.proxy.Heads())
 		check.NoDirExists(filepath.Join(f.dir, candidate))
 		check.Len(f.catalog.List(nil, nil), 1)
+		slots, err := f.manager.proxy.ReserveRotation()
+		check.NoError(err, "cancellation must release both keeper slots")
+		f.manager.proxy.ReleaseRotation(slots)
 	})
 }
 
-func (s *RotationRequestsSuite) TestFullKeeperRejectsAutomaticWithoutEviction() {
+func (s *RotationRequestsSuite) TestKeeperWithoutReturnSlotRejectsProbeBeforeBuild() {
 	synctest.Test(s.T(), func(t *testing.T) {
 		// Arrange
 		f := newRotationFixture(t)
 		check := require.New(t)
-		for i := range keeper.MinHeadConvertingQueueSize {
-			h, err := f.manager.builder.Build(0, rotationTestSeed)
-			check.NoError(err)
-			check.NoError(f.manager.proxy.Add(h, time.Duration(i)))
-		}
+		h, err := f.manager.builder.Build(0, rotationTestSeed)
+		check.NoError(err)
+		_, err = f.catalog.SetStatus(h.ID(), catalog.StatusPersisted)
+		check.NoError(err)
+		check.NoError(f.manager.proxy.Add(h, 0))
+		check.True(f.manager.proxy.HasSlot(), "one slot is not enough for a probe")
 
 		old, retained := f.manager.proxy.Get(), f.manager.proxy.Heads()
 		f.start()
@@ -122,7 +128,52 @@ func (s *RotationRequestsSuite) TestFullKeeperRejectsAutomaticWithoutEviction() 
 		check.ErrorIs(result.Err, keeper.ErrorNoSlots)
 		check.Same(old, f.manager.proxy.Get())
 		check.ElementsMatch(retained, f.manager.proxy.Heads())
-		check.NoDirExists(filepath.Join(f.dir, <-f.prepared))
+		check.Empty(f.prepared)
+		check.Nil(result.Return)
+	})
+}
+
+func (s *RotationRequestsSuite) TestInsufficientProbeAndReturnBudgetDoesNotBuild() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange: the probe alone fits, but the combined WAL projection does not.
+		f := newRotationFixture(t)
+		f.capacity.WALAvailableBytes = rotationTestBudget().Probe.WALBytes
+		old := f.manager.proxy.Get()
+		f.start()
+
+		// Act
+		result := <-f.submit(t.Context(), f.request())
+
+		// Assert
+		check := require.New(t)
+		check.ErrorIs(result.Err, services.ErrRotationBudget)
+		check.False(result.Applied)
+		check.Nil(result.Return)
+		check.Empty(f.prepared)
+		check.Same(old, f.manager.proxy.Get())
+		check.Empty(f.manager.proxy.Heads())
+	})
+}
+
+func (s *RotationRequestsSuite) TestManualPinInvalidatesPublishedProbeReturn() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		f.start()
+		probe := <-f.submit(t.Context(), f.request())
+		check.NoError(probe.Err)
+		check.NotNil(probe.Return)
+
+		// Act: pin the already active count without replacing the head.
+		f.applyPin(rotationTestTarget)
+		synctest.Wait()
+		_, err := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
+
+		// Assert
+		check.ErrorIs(err, services.ErrStaleRotation)
+		check.Equal(probe.Actual, f.source())
+		check.True(f.manager.proxy.HasSlot())
 	})
 }
 
@@ -185,6 +236,41 @@ func (s *RotationRequestsSuite) TestPinABAInvalidatesOlderEpoch() {
 	})
 }
 
+func (s *RotationRequestsSuite) TestPinDuringProbeCleanupDiscardsReturnReservation() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange: wait after publication, before the owner hands out a return token.
+		f := newRotationFixture(t)
+		cleanup := make(chan struct{})
+		resume := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(resume) })
+		defer unblock()
+		setActive := f.informer.SetActiveStatusFunc
+		f.informer.SetActiveStatusFunc = func(id string) error {
+			close(cleanup)
+			<-resume
+
+			return setActive(id)
+		}
+
+		f.start()
+		completion := f.submit(t.Context(), f.request())
+		<-cleanup
+
+		// Act
+		f.applyPin(rotationTestTarget)
+		unblock()
+		result := <-completion
+
+		// Assert
+		check := require.New(t)
+		check.NoError(result.Err)
+		check.True(result.Applied)
+		check.Nil(result.Return)
+		check.Equal(result.Actual, f.source())
+		check.True(f.manager.proxy.HasSlot())
+	})
+}
+
 func (s *RotationRequestsSuite) TestPreparedHeadDiscardIsIdempotent() {
 	synctest.Test(s.T(), func(t *testing.T) {
 		// Arrange
@@ -222,7 +308,7 @@ func (s *RotationRequestsSuite) TestPublicationAcknowledgesActualAndTimerKeepsTa
 		synctest.Wait()
 		check.Empty(completion)
 		check.Same(old, f.manager.proxy.Get())
-		_, err := f.manager.rotationRequests.Submit(t.Context(), request)
+		_, err := f.manager.rotationRequests.Submit(t.Context(), request, rotationTestBudget())
 		check.ErrorIs(err, services.ErrRotationBusy)
 
 		// Act
@@ -230,12 +316,17 @@ func (s *RotationRequestsSuite) TestPublicationAcknowledgesActualAndTimerKeepsTa
 		result, received := <-completion
 		_, acceptsAnotherResult := <-completion
 		afterAuto := f.source()
-		replay := <-f.submit(t.Context(), request)
+		_, busyErr := f.manager.rotationRequests.Submit(t.Context(), request, rotationTestBudget())
 		f.timer <- struct{}{}
 		synctest.Wait()
+		_, returnErr := f.manager.rotationRequests.SubmitReturn(t.Context(), result.Return)
+		replay := <-f.submit(t.Context(), request)
 
 		// Assert
 		check.True(received)
+		check.NotNil(result.Return)
+		check.ErrorIs(busyErr, services.ErrRotationBusy)
+		check.ErrorIs(returnErr, services.ErrStaleRotation)
 		check.NotNil(result)
 		check.False(acceptsAnotherResult)
 		check.NoError(result.Err)
@@ -252,6 +343,90 @@ func (s *RotationRequestsSuite) TestPublicationAcknowledgesActualAndTimerKeepsTa
 	})
 }
 
+func (s *RotationRequestsSuite) TestReleaseReturnAcceptsProbeWithoutRotating() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		f.start()
+		probe := <-f.submit(t.Context(), f.request())
+		check.NoError(probe.Err)
+		check.NotNil(probe.Return)
+
+		// Act
+		f.manager.rotationRequests.ReleaseReturn(probe.Return)
+		f.manager.rotationRequests.ReleaseReturn(probe.Return)
+		_, err := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
+
+		// Assert
+		check.ErrorIs(err, services.ErrStaleRotation)
+		check.Equal(probe.Actual, f.source())
+		check.True(f.manager.proxy.HasSlot())
+	})
+}
+
+func (s *RotationRequestsSuite) TestReservedReturnUsesFinalSlotWithoutEviction() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		f.start()
+		old := f.manager.proxy.Get()
+		probe := <-f.submit(t.Context(), f.request())
+		check.NoError(probe.Err)
+		check.NotNil(probe.Return)
+		trial := f.manager.proxy.Get()
+		check.False(f.manager.proxy.HasSlot(), "ordinary admission must see the return slot as reserved")
+
+		// Act
+		completion, err := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
+		check.NoError(err)
+		result := <-completion
+		_, acceptsAnotherResult := <-completion
+		_, replayErr := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
+
+		// Assert
+		check.NoError(result.Err)
+		check.True(result.Applied)
+		check.Nil(result.Return)
+		check.False(acceptsAnotherResult)
+		check.ErrorIs(replayErr, services.ErrStaleRotation)
+		check.Equal(f.source(), result.Actual)
+		check.Equal(trial.Generation()+1, result.Actual.Generation)
+		check.Equal(old.NumberOfShards(), result.Actual.Shards)
+		check.Equal(result.Actual.Shards, f.manager.ShardingState().DesiredShards)
+		check.ElementsMatch([]*Head{old, trial}, f.manager.proxy.Heads())
+	})
+}
+
+func (s *RotationRequestsSuite) TestReturnRechecksHeadroomAndCannotBeRetried() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		f.start()
+		probe := <-f.submit(t.Context(), f.request())
+		check.NoError(probe.Err)
+		check.NotNil(probe.Return)
+		<-f.prepared
+		f.capacity.MaxFDs = f.capacity.OpenFDs
+
+		// Act
+		completion, err := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
+		check.NoError(err)
+		result := <-completion
+		_, replayErr := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
+
+		// Assert
+		check.ErrorIs(result.Err, services.ErrRotationBudget)
+		check.False(result.Applied)
+		check.ErrorIs(replayErr, services.ErrRotationDegraded)
+		check.Equal(probe.Actual, f.source())
+		check.Empty(f.prepared)
+		check.True(f.manager.proxy.HasSlot(), "failed return must release the unused slot")
+	})
+}
+
 func (s *RotationRequestsSuite) TestShutdownResolvesPendingRequest() {
 	synctest.Test(s.T(), func(t *testing.T) {
 		// Arrange
@@ -263,7 +438,7 @@ func (s *RotationRequestsSuite) TestShutdownResolvesPendingRequest() {
 		f.start()
 		result, received := <-completion
 		_, acceptsAnotherResult := <-completion
-		_, err := f.manager.rotationRequests.Submit(t.Context(), f.request())
+		_, err := f.manager.rotationRequests.Submit(t.Context(), f.request(), rotationTestBudget())
 
 		// Assert
 		check := require.New(t)
@@ -289,6 +464,7 @@ type rotationFixture struct {
 	dir      string
 	prepared chan string
 	timer    chan struct{}
+	capacity services.RotationCapacity
 }
 
 // newRotationFixture prepares one actual head, but starts the owner only on request.
@@ -319,18 +495,33 @@ func newRotationFixture(t *testing.T) *rotationFixture {
 	)
 	t.Cleanup(func() { require.NoError(t, proxy.Close()) })
 	cfg := NewConfig(rotationTestSeed)
-	manager := &Manager{cfg: cfg, proxy: proxy, rotationRequests: services.NewRotationRequests(cfg), builder: builder}
+	manager := &Manager{cfg: cfg, proxy: proxy, builder: builder}
 	ctx, stop := context.WithCancel(t.Context())
 	t.Cleanup(stop)
 
-	return &rotationFixture{
+	f := &rotationFixture{
 		t: t, ctx: ctx, stop: stop, catalog: ctlg, manager: manager, registry: registry, dir: dir,
 		informer: &mock.HeadInformerMock{
 			CreatedAtFunc: info.CreatedAt, SetActiveStatusFunc: info.SetActiveStatus,
 			SetRotatedStatusFunc: info.SetRotatedStatus,
 		},
 		prepared: make(chan string, 4), timer: make(chan struct{}, 1),
+		capacity: services.RotationCapacity{
+			RSSBytes: 128 << 20, MemoryAvailableBytes: 1 << 30,
+			MaxFDs: 1024, OpenFDs: 32, WALAvailableBytes: 1 << 30,
+		},
 	}
+	manager.rotationRequests = services.NewRotationRequests[*keeper.SlotReservation](
+		cfg,
+		func(context.Context) (services.RotationCapacity, error) {
+			capacity := f.capacity
+			capacity.Backlog = ctlg.PersistenceBacklog(proxy.Get().ID())
+
+			return capacity, nil
+		},
+	)
+
+	return f
 }
 
 // applyPin exercises the actual receiver-config reload rather than changing test-only state.
@@ -420,8 +611,18 @@ func (f *rotationFixture) submit(
 	ctx context.Context, request services.RotationRequest,
 ) <-chan *services.RotationResult {
 	f.t.Helper()
-	result, err := f.manager.rotationRequests.Submit(ctx, request)
+	result, err := f.manager.rotationRequests.Submit(ctx, request, rotationTestBudget())
 	require.NoError(f.t, err)
 
 	return result
+}
+
+// rotationTestBudget fits two small transitions against the fixture's sampled limits.
+func rotationTestBudget() *services.RotationBudget {
+	return &services.RotationBudget{
+		Probe:       services.RotationResources{MemoryBytes: 64 << 20, FDs: 16, WALBytes: 32 << 20},
+		Return:      services.RotationResources{MemoryBytes: 64 << 20, FDs: 16, WALBytes: 32 << 20},
+		MaxRSSBytes: 1 << 30,
+		MaxBacklog:  2,
+	}
 }
