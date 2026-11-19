@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
+	"github.com/prometheus/prometheus/pp/go/storage/ready"
 )
 
 const (
@@ -575,6 +576,88 @@ func (s *RotationRequestsSuite) TestSubmitSnapshotsRequestBeforeRotationStarts()
 	})
 }
 
+func (s *RotationRequestsSuite) TestUnpinnedReloadKeepsPublishedCount() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		check := require.New(t)
+		f.start()
+		probe := <-f.submit(t.Context(), f.request())
+		check.NoError(probe.Err)
+		check.NotNil(probe.Return)
+
+		// Act: reload with no pin while the return reservation is still live.
+		f.applyPin(0)
+		synctest.Wait()
+		_, err := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
+
+		// Assert
+		check.ErrorIs(err, services.ErrStaleRotation)
+		check.Equal(probe.Actual, f.source())
+		check.Equal(probe.Actual.Shards, f.manager.ShardingState().DesiredShards)
+
+		// A manual pin still changes the count, and removing it keeps the new head.
+		f.applyPin(rotationTestPin)
+		synctest.Wait()
+		pinned := f.source()
+		check.Equal(uint16(rotationTestPin), pinned.Shards)
+		check.Equal(pinned.Shards, f.manager.ShardingState().PinnedShards)
+
+		f.applyPin(0)
+		synctest.Wait()
+		check.Equal(pinned, f.source())
+		state := f.manager.ShardingState()
+		check.Zero(state.PinnedShards)
+		check.Equal(pinned.Shards, state.DesiredShards)
+	})
+}
+
+func TestManagerRestartKeepsPublishedShardCount(t *testing.T) {
+	// Arrange: publish a native head at a different shard count, then close the owner and catalog.
+	dir := t.TempDir()
+	var published services.RotationHead
+	var restartedAt time.Time
+	t.Run("publish probe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newRotationFixtureInDir(t, dir)
+			f.start()
+			f.clock.Advance(time.Second)
+			result := <-f.submit(t.Context(), f.request())
+			require.NoError(t, result.Err)
+			require.True(t, result.Applied)
+			published, restartedAt = result.Actual, f.clock.Now()
+		})
+	})
+	require.Equal(t, uint16(rotationTestTarget), published.Shards)
+
+	// Act: reopen the catalog and load startup config without a manual pin.
+	registry := prometheus.NewRegistry()
+	clock := clockwork.NewFakeClockAt(restartedAt)
+	journal, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, journal.Close()) })
+	ctlg, err := catalog.New(clock, journal, catalog.DefaultIDGenerator{}, catalog.DefaultMaxLogFileSize, registry)
+	require.NoError(t, err)
+	manager, err := NewManager(&Options{
+		DataDir: dir, BlockDuration: time.Hour, CommitInterval: time.Minute,
+		NumberOfShards: rotationTestSeed, KeeperCapacity: keeper.MinHeadConvertingQueueSize, MaxSegmentSize: 1024,
+	}, clock, ctlg, NewTriggerNotifier(), NewTriggerNotifier(), ready.NewNotifiableNotifier(), registry)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Second)
+		defer cancel()
+		require.NoError(t, manager.Shutdown(ctx))
+	})
+	require.Equal(t, published.Shards, manager.ShardingState().DesiredShards)
+	require.NoError(t, manager.ApplyConfig(&config.DefaultConfig))
+
+	// Assert: neither the seed nor startup ApplyConfig replaced the recovered target.
+	actual := manager.Proxy().Get()
+	require.Equal(t, published.ID, actual.ID())
+	require.Equal(t, published.Shards, actual.NumberOfShards())
+	require.Equal(t, ShardingState{DesiredShards: published.Shards}, manager.ShardingState())
+}
+
 // rotationFixture owns native heads and lets a deterministic test hold append admission or service shutdown.
 type rotationFixture struct {
 	t                 *testing.T
@@ -595,7 +678,12 @@ type rotationFixture struct {
 // newRotationFixture prepares one actual head, but starts the owner only on request.
 func newRotationFixture(t *testing.T) *rotationFixture {
 	t.Helper()
-	dir := t.TempDir()
+	return newRotationFixtureInDir(t, t.TempDir())
+}
+
+// newRotationFixtureInDir allows restart checks to reopen the fixture's durable storage.
+func newRotationFixtureInDir(t *testing.T, dir string) *rotationFixture {
+	t.Helper()
 	journal, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, journal.Close()) })

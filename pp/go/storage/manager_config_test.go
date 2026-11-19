@@ -42,7 +42,7 @@ func (s *ManagerConfigSuite) SetupTest() {
 	)
 	s.Require().NoError(err)
 	builder := NewBuilder(ctlg, dir, 1024, registry, 0)
-	active, err := builder.Build(0, 2)
+	active, err := builder.Build(0, rotationTestTarget)
 	s.Require().NoError(err)
 	proxy := NewProxy(
 		container.NewWeighted(active, container.DefaultBackPressure),
@@ -50,7 +50,7 @@ func (s *ManagerConfigSuite) SetupTest() {
 		services.CFSViaRange[*shard.Shard, *Head],
 	)
 	s.T().Cleanup(func() { s.NoError(proxy.Close()) })
-	cfg := NewConfig(2)
+	cfg := NewConfig(active.NumberOfShards())
 	s.manager = &Manager{
 		cfg: cfg, proxy: proxy, rotationRequests: services.NewRotationRequests[*keeper.SlotReservation](cfg, nil),
 		rotationEpoch: func() uint64 { return 0 },
@@ -65,12 +65,12 @@ func (s *ManagerConfigSuite) TestApplyConfigPinAndUnpin() {
 		effective uint16
 		pinned    uint16
 	}{
-		{name: "pin existing count", raw: "number_of_shards: 2\n", effective: 2, pinned: 2},
-		{name: "unpin omitted with receiver", raw: "remote_write_receivers:\n- name: receiver\n", effective: 2},
-		{name: "repin", raw: "number_of_shards: 2\n", effective: 2, pinned: 2},
-		{name: "unpin zero", raw: "number_of_shards: 0\n", effective: 2},
+		{name: "pin existing count", raw: "number_of_shards: 3\n", effective: 3, pinned: 3},
+		{name: "unpin omitted with receiver", raw: "remote_write_receivers:\n- name: receiver\n", effective: 3},
+		{name: "repin", raw: "number_of_shards: 3\n", effective: 3, pinned: 3},
+		{name: "unpin zero", raw: "number_of_shards: 0\n", effective: 3},
 		{name: "pin odd count", raw: "number_of_shards: 5\n", effective: 5, pinned: 5},
-		{name: "unpin omitted", raw: "{}\n", effective: DefaultNumberOfShards},
+		{name: "unpin omitted", raw: "{}\n", effective: 3},
 	}
 
 	for _, tc := range cases {
@@ -105,7 +105,7 @@ func (s *ManagerConfigSuite) TestShardingStateRotationEpoch() {
 	state := s.manager.ShardingState()
 
 	// Assert
-	s.Equal(ShardingState{DesiredShards: 2, RotationEpoch: 7}, state)
+	s.Equal(ShardingState{DesiredShards: rotationTestTarget, RotationEpoch: 7}, state)
 }
 
 func TestManagerShardingStateCoherentConfig(t *testing.T) {

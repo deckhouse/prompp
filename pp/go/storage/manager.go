@@ -77,7 +77,9 @@ type Options struct {
 	KeeperCapacity      int
 	DataDir             string
 	MaxSegmentSize      uint32
-	NumberOfShards      uint16
+
+	// NumberOfShards is the startup seed when no catalog head can be resumed; zero uses the default.
+	NumberOfShards uint16
 }
 
 //
@@ -142,8 +144,7 @@ func NewManager(
 
 	builder := NewBuilder(hcatalog, o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
 	loader := NewLoader(o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
-	cfg := NewConfig(o.NumberOfShards)
-	h, err := UploadOrBuildHead(clock, hcatalog, builder, loader, o.BlockDuration, cfg.NumberOfShards())
+	h, err := UploadOrBuildHead(clock, hcatalog, builder, loader, o.BlockDuration, o.NumberOfShards)
 	if err != nil {
 		return nil, err
 	}
@@ -152,6 +153,7 @@ func NewManager(
 		return nil, errors.Join(fmt.Errorf("failed to set active status: %w", err), h.Close())
 	}
 
+	cfg := NewConfig(h.NumberOfShards())
 	hKeeper := keeper.NewKeeper[Head](
 		o.KeeperCapacity,
 		removedHeadNotifier,
@@ -192,14 +194,13 @@ func NewManager(
 	return m, nil
 }
 
-// ApplyConfig update config.
+// ApplyConfig applies the manual shard pin or keeps the active shard count when unpinned.
 func (m *Manager) ApplyConfig(cfg *config.Config) error {
 	logger.Infof("reconfiguration start")
 	defer logger.Infof("reconfiguration completed")
 
 	m.rotationRequests.Reconfigure(
-		cfg.PPNumberOfShards(),
-		cfg.ReceiverConfig.PinnedNumberOfShards() != 0,
+		cfg.ReceiverConfig.PinnedNumberOfShards(),
 		func() uint16 { return m.proxy.Get().NumberOfShards() },
 	)
 

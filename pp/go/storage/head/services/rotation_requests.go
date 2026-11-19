@@ -203,17 +203,23 @@ func (r *RotationRequests[TSlot]) PolicyEpoch() uint64 {
 	return epoch
 }
 
-// Reconfigure supersedes pending automatic work even when the effective count is unchanged.
-// activeShards must read actual count without taking the append-admission lock.
-func (r *RotationRequests[TSlot]) Reconfigure(shards uint16, pinned bool, activeShards func() uint16) {
+// Reconfigure supersedes pending automatic work and reconciles to the pin, if nonzero.
+// Without a pin it keeps the active count, read under the publication gate.
+// activeShards must read the count without taking the append-admission lock.
+func (r *RotationRequests[TSlot]) Reconfigure(pin uint16, activeShards func() uint16) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.epoch++
 	r.releaseTrial()
-	r.config.SetNumberOfShards(shards, pinned)
+	active := activeShards()
+	target := pin
+	if target == 0 {
+		target = active
+	}
 
-	if r.stopped || activeShards() == r.config.NumberOfShards() {
+	r.config.SetNumberOfShards(target, pin != 0)
+	if r.stopped || active == target {
 		return
 	}
 

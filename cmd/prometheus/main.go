@@ -835,7 +835,7 @@ func main() {
 			KeeperCapacity:      2,
 			DataDir:             localStoragePath,
 			MaxSegmentSize:      cfg.WalMaxSamplesPerSegment,
-			NumberOfShards:      receiverConfig.NumberOfShards,
+			NumberOfShards:      receiverConfig.PinnedNumberOfShards(),
 		},
 		clock,
 		headCatalog,
