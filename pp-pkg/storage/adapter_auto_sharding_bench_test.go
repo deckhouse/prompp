@@ -16,6 +16,8 @@ import (
 
 // BenchmarkAdapterAutoSharding measures disabled/enabled sampling with the same append/query/export workload.
 // AUTO_SHARDING_BENCH_OBSERVE=1 enables the explicit synthetic policy at a 100ms stress cadence.
+//
+//revive:disable-next-line:cognitive-complexity // this is a benchmark.
 func BenchmarkAdapterAutoSharding(b *testing.B) {
 	for _, samples := range []int{1, 1000} {
 		for _, writers := range []int{1, 4} {

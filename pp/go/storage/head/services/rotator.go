@@ -211,7 +211,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) cleanup(oldH
 	return err
 }
 
-// guard checks policy and pin under the gate that also covers the atomic publication.
+// guard checks policy, pin, and the automatic deadline under the gate that covers publication.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) guard(
 	ctx context.Context, target uint16, pending *pendingRotation[TSlot], commit func() error,
 ) error {
@@ -248,6 +248,11 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 	createdAt := s.headInformer.CreatedAt(oldHead.ID())
 	var evicted THead
 
+	now := time.Now
+	if pending != nil {
+		now = s.requests.clock.Now
+	}
+
 	commit := func(current THead, replace func()) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -261,6 +266,11 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 			register := func() error {
 				if err := ctx.Err(); err != nil {
 					return err
+				}
+
+				// Keeper admission can wait for its own lock; recheck before registering the candidate.
+				if pending != nil && s.requests.deadlineExpired(&pending.request) {
+					return ErrStaleRotation
 				}
 
 				return prepared.Register()
@@ -289,7 +299,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 
 			replace()
 			result.Actual = rotationIdentity(newHead)
-			result.PublishedAt, result.Applied = time.Now(), true
+			result.PublishedAt, result.Applied = now(), true
 			if pending != nil {
 				s.requests.config.SetNumberOfShards(target, false)
 			}
@@ -299,7 +309,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 	}
 
 	attempt := func() error {
-		start := time.Now()
+		start := now()
 		err := s.proxyHead.ReplaceWith(ctx, newHead, commit)
 		if result.Applied {
 			s.waitLockRotateDuration.Set(float64(result.PublishedAt.Sub(start).Nanoseconds()))
@@ -428,6 +438,9 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) reserveAutom
 		}
 
 		trial.slots, trial.owner = slots, s.proxyHead
+		if s.requests.deadlineExpired(&pending.request) {
+			return ErrStaleRotation
+		}
 
 		return nil
 	})
@@ -491,6 +504,10 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) validateAuto
 
 	if s.requests.epoch != request.PolicyEpoch || s.requests.config.PinnedNumberOfShards() != 0 ||
 		s.cfg.NumberOfShards() != request.Source.Shards || rotationIdentity(s.proxyHead.Get()) != request.Source {
+		return ErrStaleRotation
+	}
+
+	if s.requests.deadlineExpired(request) {
 		return ErrStaleRotation
 	}
 

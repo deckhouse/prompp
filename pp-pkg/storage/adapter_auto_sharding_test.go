@@ -24,6 +24,8 @@ const (
 	autoShardingDecisions = "prompp_auto_sharding_decisions_total"
 	// autoShardingCandidate identifies the numeric proposal, which does not change actual S.
 	autoShardingCandidate = "prompp_auto_sharding_candidate_shards"
+	// autoShardingRotationPending is the decision reason exposed when rotation is pending.
+	autoShardingRotationPending = "rotation_pending"
 )
 
 // AdapterAutoShardingSuite exercises the real Adapter sampler inside deterministic scheduling bubbles.
@@ -71,9 +73,9 @@ func (s *AdapterAutoShardingSuite) TestControlChangesAndPendingPreventProposals(
 		reason string
 	}{
 		{"manual_pin", pp_storage.ShardingState{DesiredShards: 2, PinnedShards: 2}, false, "pinned"},
-		{"rotation", pp_storage.ShardingState{DesiredShards: 2, RotationEpoch: 1}, false, "rotation_pending"},
-		{"target_mismatch", pp_storage.ShardingState{DesiredShards: 3}, false, "rotation_pending"},
-		{"reload_during_probe", pp_storage.ShardingState{DesiredShards: 2}, true, "rotation_pending"},
+		{"rotation", pp_storage.ShardingState{DesiredShards: 2, RotationEpoch: 1}, false, autoShardingRotationPending},
+		{"target_mismatch", pp_storage.ShardingState{DesiredShards: 3}, false, autoShardingRotationPending},
+		{"reload_during_probe", pp_storage.ShardingState{DesiredShards: 2}, true, autoShardingRotationPending},
 	}
 
 	for _, tc := range cases {
@@ -165,7 +167,7 @@ func (s *AdapterAutoShardingSuite) TestHeadProbeFailureRemainsUnknownAndClearsTh
 
 		// Assert
 		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingDecisions, "telemetry_unavailable"))
-		require.Zero(t, autoShardingMetric(t, f, autoShardingDecisions, "rotation_pending"))
+		require.Zero(t, autoShardingMetric(t, f, autoShardingDecisions, autoShardingRotationPending))
 		require.Zero(t, autoShardingMetric(t, f, autoShardingCandidate, ""))
 		families, err := f.registry.Gather()
 		require.NoError(t, err)
@@ -269,8 +271,8 @@ func autoShardingMetric(t *testing.T, f *AdapterAppendSuite, name, reason string
 }
 
 // autoShardingTestConfig is an explicit synthetic policy, never an approved production default.
-func autoShardingTestConfig() autosharding.Config {
-	return autosharding.NewConfig(&autosharding.Policy{
+func autoShardingTestConfig() *autosharding.Config {
+	cfg := autosharding.NewConfig(&autosharding.Policy{
 		MinShards: 1, MaxShards: 64,
 		Window: resource.Requirements{
 			MinDuration: time.Second, MaxDuration: time.Minute, MaxStaleness: time.Second,
@@ -282,4 +284,6 @@ func autoShardingTestConfig() autosharding.Config {
 		UpWindows: 1, DownWindows: 1, MinReshardInterval: time.Nanosecond, Backoff: time.Second,
 		MinAvailableBytes: 1, MaxRSSBytes: math.MaxUint64, MinFreeFDs: 1, MaxRetainedHeads: 4,
 	}, time.Second)
+
+	return &cfg
 }

@@ -105,6 +105,88 @@ func (s *RotationRequestsSuite) TestCancellationBeforePublicationDiscardsCandida
 	})
 }
 
+func (s *RotationRequestsSuite) TestEarlierPeriodicDeadlineRejectsCandidateAtPublication() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		f.start()
+		old := f.source()
+		release := f.holdAppend()
+		request := f.request()
+		request.ProbeBefore = f.clock.Now().Add(time.Minute)
+		request.PublishBefore = f.clock.Now().Add(2 * time.Minute)
+		completion := f.submit(t.Context(), request)
+		synctest.Wait()
+		candidate := <-f.prepared
+
+		// Act: the timer still lies in the future, but no longer leaves room for return.
+		f.scheduledRotation = f.clock.Now().Add(90 * time.Second)
+		release()
+		result := <-completion
+
+		// Assert
+		check := require.New(t)
+		check.ErrorIs(result.Err, services.ErrStaleRotation)
+		check.False(result.Applied)
+		check.Zero(result.PublishedAt)
+		check.Equal(old, f.source())
+		check.NoDirExists(filepath.Join(f.dir, candidate))
+	})
+}
+
+func (s *RotationRequestsSuite) TestExpiredProbeDoesNotBuild() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		request := f.request()
+		request.ProbeBefore = f.clock.Now().Add(time.Second)
+		request.PublishBefore = f.clock.Now().Add(time.Minute)
+		completion := f.submit(t.Context(), request)
+
+		// Act
+		f.clock.Advance(time.Second)
+		f.start()
+		result := <-completion
+
+		// Assert
+		check := require.New(t)
+		check.ErrorIs(result.Err, services.ErrStaleRotation)
+		check.False(result.Applied)
+		check.Equal(request.Source, f.source())
+		check.Empty(f.prepared)
+	})
+}
+
+func (s *RotationRequestsSuite) TestExpiredReturnIsStale() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		f.start()
+		request := f.request()
+		request.ProbeBefore = f.clock.Now().Add(time.Second)
+		request.PublishBefore = f.clock.Now().Add(time.Minute)
+		requests, scheduled := f.manager.ExperimentalRotation()
+		probe := <-f.submit(t.Context(), request)
+		check := require.New(t)
+		check.NoError(probe.Err)
+		check.NotNil(probe.Return)
+		check.Equal(f.clock.Now(), probe.PublishedAt)
+		check.Equal(f.scheduledRotation, scheduled())
+		<-f.prepared
+
+		// Act
+		f.clock.Advance(time.Minute)
+		result, err := requests.SubmitReturn(t.Context(), probe.Return)
+
+		// Assert
+		check.ErrorIs(err, services.ErrStaleRotation)
+		check.Nil(result)
+		check.Equal(probe.Actual, f.source())
+		check.Empty(f.prepared)
+		check.True(f.manager.proxy.HasSlot(), "expired return must release the unused slot")
+	})
+}
+
 func (s *RotationRequestsSuite) TestKeeperWithoutReturnSlotRejectsProbeBeforeBuild() {
 	synctest.Test(s.T(), func(t *testing.T) {
 		// Arrange
@@ -153,6 +235,22 @@ func (s *RotationRequestsSuite) TestInsufficientProbeAndReturnBudgetDoesNotBuild
 		check.Same(old, f.manager.proxy.Get())
 		check.Empty(f.manager.proxy.Heads())
 	})
+}
+
+func (s *RotationRequestsSuite) TestInvalidDeadlineOrderRejectsProbe() {
+	// Arrange
+	t := s.T()
+	f := newRotationFixture(t)
+	request := f.request()
+	request.ProbeBefore = f.clock.Now().Add(time.Second)
+	request.PublishBefore = request.ProbeBefore
+
+	// Act
+	result, err := f.manager.rotationRequests.Submit(t.Context(), request, rotationTestBudget())
+
+	// Assert
+	s.Require().ErrorIs(err, services.ErrInvalidRotation)
+	s.Nil(result)
 }
 
 func (s *RotationRequestsSuite) TestManualPinInvalidatesPublishedProbeReturn() {
@@ -372,13 +470,17 @@ func (s *RotationRequestsSuite) TestReservedReturnUsesFinalSlotWithoutEviction()
 		check := require.New(t)
 		f.start()
 		old := f.manager.proxy.Get()
-		probe := <-f.submit(t.Context(), f.request())
+		request := f.request()
+		request.ProbeBefore = f.clock.Now().Add(time.Second)
+		request.PublishBefore = f.clock.Now().Add(time.Minute)
+		probe := <-f.submit(t.Context(), request)
 		check.NoError(probe.Err)
 		check.NotNil(probe.Return)
 		trial := f.manager.proxy.Get()
 		check.False(f.manager.proxy.HasSlot(), "ordinary admission must see the return slot as reserved")
 
 		// Act
+		f.clock.Advance(time.Second)
 		completion, err := f.manager.rotationRequests.SubmitReturn(t.Context(), probe.Return)
 		check.NoError(err)
 		result := <-completion
@@ -452,19 +554,42 @@ func (s *RotationRequestsSuite) TestShutdownResolvesPendingRequest() {
 	})
 }
 
+func (s *RotationRequestsSuite) TestSubmitSnapshotsRequestBeforeRotationStarts() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
+		f := newRotationFixture(t)
+		request := f.request()
+		target := request.Target
+		completion := f.submit(t.Context(), request)
+
+		// Act
+		request.Target = rotationTestPin
+		f.start()
+		result := <-completion
+
+		// Assert
+		check := require.New(t)
+		check.NoError(result.Err)
+		check.True(result.Applied)
+		check.Equal(target, f.source().Shards)
+	})
+}
+
 // rotationFixture owns native heads and lets a deterministic test hold append admission or service shutdown.
 type rotationFixture struct {
-	t        *testing.T
-	ctx      context.Context
-	stop     context.CancelFunc
-	catalog  *catalog.Catalog
-	manager  *Manager
-	informer *mock.HeadInformerMock
-	registry *prometheus.Registry
-	dir      string
-	prepared chan string
-	timer    chan struct{}
-	capacity services.RotationCapacity
+	t                 *testing.T
+	ctx               context.Context
+	stop              context.CancelFunc
+	catalog           *catalog.Catalog
+	manager           *Manager
+	informer          *mock.HeadInformerMock
+	registry          *prometheus.Registry
+	dir               string
+	prepared          chan string
+	timer             chan struct{}
+	capacity          services.RotationCapacity
+	clock             *clockwork.FakeClock
+	scheduledRotation time.Time
 }
 
 // newRotationFixture prepares one actual head, but starts the owner only on request.
@@ -475,8 +600,9 @@ func newRotationFixture(t *testing.T) *rotationFixture {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, journal.Close()) })
 	registry := prometheus.NewRegistry()
+	clock := clockwork.NewFakeClockAt(time.Unix(1000, 0))
 	ctlg, err := catalog.New(
-		clockwork.NewFakeClockAt(time.Unix(1000, 0)),
+		clock,
 		journal,
 		catalog.DefaultIDGenerator{},
 		catalog.DefaultMaxLogFileSize,
@@ -506,12 +632,14 @@ func newRotationFixture(t *testing.T) *rotationFixture {
 			SetRotatedStatusFunc: info.SetRotatedStatus,
 		},
 		prepared: make(chan string, 4), timer: make(chan struct{}, 1),
+		clock: clock, scheduledRotation: clock.Now().Add(time.Hour),
 		capacity: services.RotationCapacity{
 			RSSBytes: 128 << 20, MemoryAvailableBytes: 1 << 30,
 			MaxFDs: 1024, OpenFDs: 32, WALAvailableBytes: 1 << 30,
 		},
 	}
-	manager.rotationRequests = services.NewRotationRequests[*keeper.SlotReservation](
+	manager.nextRotation = func() time.Time { return f.scheduledRotation }
+	manager.rotationRequests = services.NewScheduledRotationRequests[*keeper.SlotReservation](
 		cfg,
 		func(context.Context) (services.RotationCapacity, error) {
 			capacity := f.capacity
@@ -519,6 +647,8 @@ func newRotationFixture(t *testing.T) *rotationFixture {
 
 			return capacity, nil
 		},
+		clock,
+		manager.nextRotation,
 	)
 
 	return f
@@ -562,8 +692,8 @@ func (f *rotationFixture) holdAppend() func() {
 }
 
 // request binds the currently visible head and configuration revision.
-func (f *rotationFixture) request() services.RotationRequest {
-	return services.RotationRequest{
+func (f *rotationFixture) request() *services.RotationRequest {
+	return &services.RotationRequest{
 		Source: f.source(), Target: rotationTestTarget, PolicyEpoch: f.manager.rotationRequests.PolicyEpoch(),
 	}
 }
@@ -608,7 +738,7 @@ func (f *rotationFixture) start() {
 
 // submit returns only after the owner accepted the single outstanding request.
 func (f *rotationFixture) submit(
-	ctx context.Context, request services.RotationRequest,
+	ctx context.Context, request *services.RotationRequest,
 ) <-chan *services.RotationResult {
 	f.t.Helper()
 	result, err := f.manager.rotationRequests.Submit(ctx, request, rotationTestBudget())

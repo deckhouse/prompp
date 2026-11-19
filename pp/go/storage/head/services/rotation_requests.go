@@ -5,16 +5,19 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/jonboulle/clockwork"
 )
 
 var (
-	// ErrStaleRotation means the source head, policy epoch, or manual target invalidated a proposal.
+	// ErrStaleRotation means the source head, policy epoch,
+	// manual target, or publication deadline invalidated a proposal.
 	ErrStaleRotation = errors.New("stale head rotation")
 	// ErrRotationBusy means an automatic request is pending or a trial still owns the return reserve.
 	ErrRotationBusy = errors.New("automatic head rotation or trial already pending")
 	// ErrRotationStopped means the owner no longer accepts automatic requests.
 	ErrRotationStopped = errors.New("head rotation owner stopped")
-	// ErrInvalidRotation means a request cannot describe an unequal-shard transition.
+	// ErrInvalidRotation means a request contains invalid source, target, or publication bounds.
 	ErrInvalidRotation = errors.New("invalid head rotation request")
 	// ErrRotationDegraded blocks automatic requests after an unsafe transition outcome.
 	ErrRotationDegraded = errors.New("automatic head rotation degraded")
@@ -56,10 +59,19 @@ type RotationRequest struct {
 	PolicyEpoch uint64
 	Target      uint16
 	Reason      string
+
+	// ProbeBefore is an optional exclusive probe cutoff, strictly earlier than PublishBefore.
+	ProbeBefore time.Time
+	// PublishBefore is the exclusive cutoff inherited by the return. Zero imposes no request cutoff.
+	PublishBefore time.Time
 }
 
-// valid rejects requests that cannot identify an actual source and a different positive target.
+// valid rejects malformed source, target, and publication bounds.
 func (r *RotationRequest) valid() bool {
+	if !r.ProbeBefore.IsZero() && (r.PublishBefore.IsZero() || !r.ProbeBefore.Before(r.PublishBefore)) {
+		return false
+	}
+
 	return r.Source.ID != "" &&
 		r.Source.Shards != 0 &&
 		r.PolicyEpoch != 0 &&
@@ -72,7 +84,7 @@ func (r *RotationRequest) valid() bool {
 //
 
 // RotationResult distinguishes a failed attempt from a publication followed by a cleanup failure.
-// PublishedAt is the in-process publication time, not the cleanup completion time or a persisted receipt.
+// PublishedAt uses the owner's clock for automatic rotations; it marks in-process publication, not cleanup.
 type RotationResult struct {
 	Actual      RotationHead
 	PublishedAt time.Time
@@ -88,6 +100,7 @@ type RotationResult struct {
 
 // ReturnReservation identifies one optional return to a published trial's previous shard count.
 // Callers may submit it once or release it through [RotationRequests].
+// Its publication deadline is bound to the probe and cannot be extended by the caller.
 type ReturnReservation struct {
 	// Nonzero size keeps pointer identities distinct for live trials.
 	_ byte
@@ -109,13 +122,14 @@ type slotReleaser[TSlot any] interface {
 
 // rotationTrial owns keeper slots and the resource envelope until the owner resolves the probe.
 type rotationTrial[TSlot any] struct {
-	token  ReturnReservation
-	budget RotationBudget
-	source RotationHead
-	target uint16
-	epoch  uint64
-	slots  TSlot
-	owner  slotReleaser[TSlot]
+	token         ReturnReservation
+	budget        RotationBudget
+	source        RotationHead
+	target        uint16
+	epoch         uint64
+	publishBefore time.Time
+	slots         TSlot
+	owner         slotReleaser[TSlot]
 }
 
 //
@@ -136,27 +150,47 @@ type RotationSettings interface {
 // RotationRequests coalesces manual reconciliations and accepts at most one automatic request
 // or trial at a time. It owns the gate shared between reconfiguration and publication.
 type RotationRequests[TSlot any] struct {
-	mu       sync.Mutex
-	config   RotationSettings
-	manual   chan struct{}
-	auto     chan pendingRotation[TSlot]
-	capacity RotationCapacityReader
-	trial    *rotationTrial[TSlot]
-	epoch    uint64
-	busy     bool
-	stopped  bool
-	degraded bool
+	mu           sync.Mutex
+	config       RotationSettings
+	manual       chan struct{}
+	auto         chan pendingRotation[TSlot]
+	capacity     RotationCapacityReader
+	clock        clockwork.Clock
+	nextRotation func() time.Time
+	trial        *rotationTrial[TSlot]
+	epoch        uint64
+	busy         bool
+	stopped      bool
+	degraded     bool
 }
 
 // NewRotationRequests binds settings and resource sampling to a single rotation owner.
 // A nil capacity reader leaves automatic admission unavailable but permits fixed rotations.
 func NewRotationRequests[TSlot any](config RotationSettings, capacity RotationCapacityReader) *RotationRequests[TSlot] {
+	return NewScheduledRotationRequests[TSlot](
+		config,
+		capacity,
+		clockwork.NewRealClock(),
+		nil,
+	)
+}
+
+// NewScheduledRotationRequests checks publication cutoffs on clock and against the armed periodic timer.
+// A nil nextRotation disables the schedule check; a zero timestamp from a non-nil callback disallows publication.
+func NewScheduledRotationRequests[TSlot any](
+	config RotationSettings,
+	capacity RotationCapacityReader,
+	clock clockwork.Clock,
+	nextRotation func() time.Time,
+) *RotationRequests[TSlot] {
 	return &RotationRequests[TSlot]{
-		config:   config,
-		manual:   make(chan struct{}, 1),
-		auto:     make(chan pendingRotation[TSlot], 1),
-		capacity: capacity,
-		epoch:    1,
+		config:       config,
+		manual:       make(chan struct{}, 1),
+		auto:         make(chan pendingRotation[TSlot], 1),
+		capacity:     capacity,
+		clock:        clock,
+		nextRotation: nextRotation,
+		epoch:        1,
 	}
 }
 
@@ -201,18 +235,19 @@ func (r *RotationRequests[TSlot]) ReleaseReturn(reservation *ReturnReservation) 
 }
 
 // Submit enqueues an experimental probe with an explicit peak resource budget.
+// It copies request and budget before returning and retains neither pointer.
 // Each accepted request sends one non-nil result, then closes its channel.
 // The owner does not mutate the result after sending it.
 func (r *RotationRequests[TSlot]) Submit(
 	ctx context.Context,
-	request RotationRequest,
+	request *RotationRequest,
 	budget *RotationBudget,
 ) (<-chan *RotationResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	if !request.valid() {
+	if request == nil || !request.valid() {
 		return nil, ErrInvalidRotation
 	}
 
@@ -235,12 +270,18 @@ func (r *RotationRequests[TSlot]) Submit(
 		return nil, ErrRotationBudget
 	}
 
-	trial := &rotationTrial[TSlot]{budget: *budget, target: request.Source.Shards, epoch: request.PolicyEpoch}
+	trial := &rotationTrial[TSlot]{
+		budget:        *budget,
+		target:        request.Source.Shards,
+		epoch:         request.PolicyEpoch,
+		publishBefore: request.PublishBefore,
+	}
 
-	return r.enqueue(&pendingRotation[TSlot]{ctx: ctx, request: request, trial: trial}), nil
+	return r.enqueue(&pendingRotation[TSlot]{ctx: ctx, request: *request, trial: trial}), nil
 }
 
 // SubmitReturn enqueues the one compensating transition for a live trial.
+// An expired reservation is stale and releases its unused slot without enqueueing a return.
 // Cancellation before publication does not permit a second return attempt.
 func (r *RotationRequests[TSlot]) SubmitReturn(
 	ctx context.Context,
@@ -265,8 +306,16 @@ func (r *RotationRequests[TSlot]) SubmitReturn(
 	pending := pendingRotation[TSlot]{
 		ctx: ctx, trial: trial, returning: true,
 		request: RotationRequest{
-			Source: trial.source, PolicyEpoch: trial.epoch, Target: trial.target,
+			Source:        trial.source,
+			PolicyEpoch:   trial.epoch,
+			Target:        trial.target,
+			PublishBefore: trial.publishBefore,
 		},
+	}
+	if r.deadlineExpired(&pending.request) {
+		r.releaseTrial()
+
+		return nil, ErrStaleRotation
 	}
 
 	return r.enqueue(&pending), nil
@@ -284,6 +333,32 @@ func (r *RotationRequests[TSlot]) checkSubmission() error {
 	default:
 		return nil
 	}
+}
+
+// deadlineExpired tests the earliest applicable cutoff using the clock that owns the periodic schedule.
+func (r *RotationRequests[TSlot]) deadlineExpired(request *RotationRequest) bool {
+	deadline := request.PublishBefore
+	if !request.ProbeBefore.IsZero() {
+		deadline = request.ProbeBefore
+	}
+
+	if r.nextRotation != nil {
+		next := r.nextRotation()
+		if next.IsZero() {
+			return true
+		}
+
+		// A probe must leave its entire evaluation and return window before the armed timer.
+		if !request.ProbeBefore.IsZero() && !request.PublishBefore.Before(next) {
+			return true
+		}
+
+		if deadline.IsZero() || next.Before(deadline) {
+			deadline = next
+		}
+	}
+
+	return !deadline.IsZero() && !r.clock.Now().Before(deadline)
 }
 
 // enqueue binds the single buffered receipt to an accepted request under the config gate.

@@ -870,7 +870,7 @@ func main() {
 		os.Exit(1)
 	}
 	adapter.StartAutoSharding(
-		context.Background(), cfg.autoSharding, hManager.ShardingState,
+		context.Background(), &cfg.autoSharding, hManager.ShardingState,
 		log.With(logger, "component", "auto_sharding"), prometheus.DefaultRegisterer,
 	)
 

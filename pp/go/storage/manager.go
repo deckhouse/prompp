@@ -93,6 +93,7 @@ type Manager struct {
 	cgogc            *cppbridge.CGOGC
 	cfg              *Config
 	rotatorMediator  *mediator.Mediator
+	nextRotation     func() time.Time
 	rotationRequests *services.RotationRequests[*keeper.SlotReservation]
 	mergerMediator   *mediator.Mediator
 	rotationEpoch    func() uint64
@@ -161,6 +162,15 @@ func NewManager(
 		return hcatalog.PersistenceBacklog(proxy.Get().ID())
 	})
 
+	rotateTimer := mediator.NewRotateTimerWithSeed(clock, o.BlockDuration, o.Seed)
+	nextRotation := rotateTimer.ArmedAt
+	requests := services.NewScheduledRotationRequests[*keeper.SlotReservation](
+		cfg,
+		capacity,
+		clock,
+		nextRotation,
+	)
+
 	m := &Manager{
 		g:                run.Group{},
 		closer:           util.NewCloser(),
@@ -168,10 +178,9 @@ func NewManager(
 		proxy:            proxy,
 		cgogc:            cppbridge.NewCGOGC(r),
 		cfg:              cfg,
-		rotationRequests: services.NewRotationRequests[*keeper.SlotReservation](cfg, capacity),
-		rotatorMediator: mediator.NewMediator(
-			mediator.NewRotateTimerWithSeed(clock, o.BlockDuration, o.Seed),
-		),
+		nextRotation:     nextRotation,
+		rotationRequests: requests,
+		rotatorMediator:  mediator.NewMediator(rotateTimer),
 		mergerMediator: mediator.NewMediator(
 			mediator.NewConstantIntervalTimer(clock, DefaultMergeDuration, DefaultMergeDuration),
 		),
@@ -200,6 +209,13 @@ func (m *Manager) ApplyConfig(cfg *config.Config) error {
 // Builder returns builder for [Head].
 func (m *Manager) Builder() *Builder {
 	return m.builder
+}
+
+// ExperimentalRotation exposes the existing rotation owner and its armed periodic deadline for explicit trials.
+// The deadline and automatic publication receipts use the clock supplied to [NewManager].
+// It does not start a controller or change the policy used by periodic and manual rotations.
+func (m *Manager) ExperimentalRotation() (*services.RotationRequests[*keeper.SlotReservation], func() time.Time) {
+	return m.rotationRequests, m.nextRotation
 }
 
 // MergeOutOfOrderChunks send signal to merge chunks with out of order data chunks.
@@ -231,13 +247,6 @@ func (m *Manager) ShardingState() ShardingState {
 	}
 
 	return sharding
-}
-
-// Shutdown safe shutdown [Manager]: stop services and close [Head]'s.
-func (m *Manager) Shutdown(ctx context.Context) error {
-	m.close()
-
-	return errors.Join(m.proxy.Close(), m.cgogc.Shutdown(ctx))
 }
 
 // initServices initializes services for startup.
@@ -406,9 +415,12 @@ func (m *Manager) shardCopier() func(source, destination *shard.Shard) {
 	return shard.CopyAddedSeries
 }
 
-//
-// headInformer
-//
+// Shutdown stops the manager's services before closing the heads and CGo collector.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.close()
+
+	return errors.Join(m.proxy.Close(), m.cgogc.Shutdown(ctx))
+}
 
 // headInformer wrapper over [catalog.Catalog] for set statuses and get info.
 type headInformer struct {

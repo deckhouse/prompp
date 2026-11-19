@@ -57,11 +57,15 @@ func NewAccelerated(policy *Policy, acceleration AccelerationPolicy, startedAt i
 
 // Observe consumes each qualified non-overlapping interval once and returns an intention.
 // It does not modify input, which must not be nil.
-// Candidate comparison is available through [Evaluator]; lifecycle, reservations and application need a later owner.
-//
-//revive:disable-next-line:function-length // this is a complex algorithm.
-//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+// Candidate comparison is available through [Evaluator]; the kernel never publishes a head.
 func (c *Core) Observe(input *Input) Decision {
+	return c.trialObserve(input, nil)
+}
+
+// trialObserve lets the trial owner capture the baseline only when a qualified probe is proposed.
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (c *Core) trialObserve(input *Input, onProposal func(*Observation, *Decision)) Decision {
 	point := &input.Observation
 	if input.Now < c.lastNow || input.ReadyAt < 0 ||
 		(input.PublicationKnown && (input.LastReshardAt < 0 || input.LastReshardAt > input.Now)) {
@@ -90,25 +94,36 @@ func (c *Core) Observe(input *Input) Decision {
 		return c.resetAndHold(input, reason)
 	}
 
+	decision := c.consumeWindow(input, &measured)
+	if onProposal != nil && decision.Action != Hold {
+		onProposal(&c.previous, &decision)
+	}
+	c.previous = *point
+
+	return decision
+}
+
+// consumeWindow updates confirmations and selects a probe without overwriting the baseline.
+func (c *Core) consumeWindow(input *Input, measured *window) Decision {
 	if c.haveProfile && measured.profile != c.lastProfile {
 		c.resetConfirmations()
 	}
 
-	c.previous, c.lastProfile, c.haveProfile = *point, measured.profile, true
-	if reason = c.qualifyResources(input, &measured); reason != reasonQualified {
+	c.lastProfile, c.haveProfile = measured.profile, true
+	if reason := c.qualifyResources(input, measured); reason != reasonQualified {
 		return c.resetAndHold(input, reason)
 	}
 
-	decision := c.candidate(input, &measured)
+	decision := c.candidate(input, measured)
 	if decision.Action == Hold {
 		return decision
 	}
 
-	if reason = c.qualifyTiming(input); reason != reasonQualified {
+	if reason := c.qualifyTiming(input); reason != reasonQualified {
 		return c.hold(input, reason)
 	}
 
-	decision, reason = c.selectProbe(input, decision)
+	decision, reason := c.selectProbe(input, decision)
 	switch reason {
 	case reasonQualified:
 		c.resetConfirmations()
