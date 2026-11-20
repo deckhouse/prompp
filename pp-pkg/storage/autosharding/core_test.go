@@ -203,6 +203,22 @@ func (s *CoreSuite) TestNeutralWindowBreaksDirectionalEvidence() {
 	s.Equal(Hold, got.Action)
 }
 
+func (s *CoreSuite) TestDecodedPreparationKeepsDownscaleOnHold() {
+	// Arrange: keep a decoded packet above the reserve limit at both boundaries.
+	f := s.f
+	f.policy.UpWindows, f.policy.DownWindows = 1, 1
+	call := f.append.Begin()
+	call.SetInput(f.policy.DownPendingSamples+1, 4)
+	f.restart()
+
+	// Act
+	got := f.low()
+
+	// Assert
+	s.Equal(Hold, got.Action)
+	s.Zero(got.CandidateShards)
+}
+
 func (s *CoreSuite) TestPendingCallsNeverBecomeDownscaleHeadroom() {
 	// Arrange
 	s.f.policy.UpWindows, s.f.policy.DownWindows = 1, 1
@@ -219,6 +235,23 @@ func (s *CoreSuite) TestPendingCallsNeverBecomeDownscaleHeadroom() {
 	// Assert
 	s.NotEqual(Decrease, got.Action)
 	s.Zero(got.CandidateShards)
+}
+
+func (s *CoreSuite) TestQualifiedPressureSurvivesDecodedPreparationAcrossWindows() {
+	// Arrange: the baseline includes a decoded call that has not entered admission.
+	f := s.f
+	call := f.append.Begin()
+	call.SetInput(f.inputSamples, 4)
+	f.restart()
+
+	// Act
+	first := f.high()
+	second := f.high()
+
+	// Assert
+	s.Equal(coreTestConfirming, string(first.Reason))
+	s.Equal(Increase, second.Action)
+	s.Equal(coreTestPressure, string(second.Reason))
 }
 
 func (s *CoreSuite) TestShortSnapshotsAccumulateOneWindowAtATime() {

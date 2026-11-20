@@ -103,6 +103,7 @@ func (o *Observation) SetInput(samples, series uint64) {
 	o.samples = samples
 	o.known = true
 	o.stripe.mu.Lock()
+	o.stripe.load.Undecoded--
 	o.stripe.load.Offered.Samples += samples
 	o.stripe.profile.InputSamples.Observe(samples)
 	o.stripe.profile.InputSeries.Observe(series)
@@ -147,6 +148,7 @@ func (o *Observation) release() int64 {
 	}
 
 	if !o.known {
+		r.load.Undecoded--
 		r.load.UnknownSamples++
 	}
 

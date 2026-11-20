@@ -57,7 +57,9 @@ type LoadSnapshot struct {
 	CacheMissSeries uint64
 
 	// UnknownSamples counts finished requests whose input sample count could not be decoded.
-	UnknownSamples  uint64
+	UnknownSamples uint64
+	// Undecoded counts outstanding calls whose input sample count is not known yet.
+	Undecoded       uint64
 	Preparing       uint64
 	Waiting         uint64
 	Inflight        uint64
@@ -72,6 +74,13 @@ type LoadSnapshot struct {
 	HeadID     string
 	Generation uint64
 	HeadEpoch  uint64
+}
+
+// PendingSamples returns decoded input still outstanding across preparation, admission and execution.
+// The outcome totals and offered input are collected under the same stripe locks.
+// Their difference remains exact across cumulative counter wrap if outstanding input fits in uint64.
+func (s *LoadSnapshot) PendingSamples() uint64 {
+	return s.Offered.Samples - s.Completed.Samples - s.Canceled.Samples - s.Rejected.Samples - s.Failed.Samples
 }
 
 //
@@ -123,6 +132,7 @@ func (o *Observations) Begin() Observation {
 	stripe.mu.Lock()
 	stripe.load.Offered.Calls++
 	stripe.load.Preparing++
+	stripe.load.Undecoded++
 	now := o.Now()
 	stripe.mu.Unlock()
 
@@ -190,6 +200,7 @@ func (o *Observations) Snapshot() ProfileSnapshot {
 		snapshot.load.AcceptedSamples += stripe.load.AcceptedSamples
 		snapshot.load.CacheMissSeries += stripe.load.CacheMissSeries
 		snapshot.load.UnknownSamples += stripe.load.UnknownSamples
+		snapshot.load.Undecoded += stripe.load.Undecoded
 		snapshot.load.Preparing += stripe.load.Preparing
 		snapshot.load.Waiting += stripe.load.Waiting
 		snapshot.load.Inflight += stripe.load.Inflight

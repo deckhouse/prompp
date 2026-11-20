@@ -134,7 +134,7 @@ func (s *Snapshot) Qualify(previous *Snapshot, now int64, requirements Requireme
 
 	if current.Canceled != before.Canceled || current.Rejected != before.Rejected ||
 		current.Failed != before.Failed || current.UnknownSamples != before.UnknownSamples ||
-		current.Preparing != 0 || before.Preparing != 0 {
+		current.Undecoded != 0 || before.Undecoded != 0 {
 		return "incomplete_input"
 	}
 

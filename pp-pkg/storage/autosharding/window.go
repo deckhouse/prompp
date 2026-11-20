@@ -129,15 +129,17 @@ func measureAppendWindow(previous, current *resource.Snapshot) (window, Reason) 
 
 // pressure distinguishes proven overload from the stricter reserve required before a downscale trial.
 func (w *window) pressure(policy *Policy) Action {
-	beforePending := w.before.WaitingSamples + w.before.InflightSamples
-	pending := w.current.WaitingSamples + w.current.InflightSamples
+	beforeAdmissionBacklog := w.before.WaitingSamples + w.before.InflightSamples
+	admissionBacklog := w.current.WaitingSamples + w.current.InflightSamples
 	if w.latency.Lower >= float64(policy.AppendP95) || w.wait.Lower >= float64(policy.WaitP95) ||
-		(pending > policy.PendingSamples && pending > beforePending) {
+		(admissionBacklog > policy.PendingSamples && admissionBacklog > beforeAdmissionBacklog) {
 		return Increase
 	}
 
+	pending := w.current.PendingSamples()
+
 	if w.latency.Upper <= float64(policy.DownAppendP95) && w.wait.Upper <= float64(policy.DownWaitP95) &&
-		pending <= policy.DownPendingSamples && pending <= beforePending &&
+		pending <= policy.DownPendingSamples && pending <= w.before.PendingSamples() &&
 		w.current.Offered.Samples-w.before.Offered.Samples <= w.current.Completed.Samples-w.before.Completed.Samples {
 		return Decrease
 	}

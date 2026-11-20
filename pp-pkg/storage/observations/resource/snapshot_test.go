@@ -74,6 +74,19 @@ func (s *SnapshotSuite) TestAcceptsExactMinimumExposureWithOutstandingKnownInput
 	s.Equal(uint64(1), s.current.head.Append.Load().Waiting)
 }
 
+func (s *SnapshotSuite) TestDecodedPreparationWithZeroSamplesQualifies() {
+	// Arrange: the call is still preparing, but zero is a measured size.
+	call := s.append.Begin()
+	call.SetInput(0, 0)
+	s.current = s.capture()
+
+	// Act
+	reason := s.current.Qualify(&s.before, s.current.observedAt, s.requirements)
+
+	// Assert
+	s.Equal("qualified", reason)
+}
+
 func (s *SnapshotSuite) TestHoldsInvalidOrInsufficientWindows() {
 	cases := []struct {
 		name   string
@@ -128,6 +141,12 @@ func (s *SnapshotSuite) TestHoldsInvalidOrInsufficientWindows() {
 		}, snapshotTestIncompleteInput},
 		{"preparing", func() {
 			s.append.Begin()
+			s.current = s.capture()
+		}, snapshotTestIncompleteInput},
+		{"preparing_at_start", func() {
+			call := s.append.Begin()
+			s.before.head.Append = s.append.Snapshot()
+			call.SetInput(0, 0)
 			s.current = s.capture()
 		}, snapshotTestIncompleteInput},
 		{"canceled", func() {

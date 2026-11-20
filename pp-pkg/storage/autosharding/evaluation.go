@@ -3,9 +3,7 @@ package autosharding
 import (
 	"fmt"
 	"math"
-	"math/bits"
 
-	"github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/resource"
 )
@@ -161,6 +159,7 @@ func (e *Evaluator) Evaluate(trial *Trial) Evaluation {
 
 // comparable requires calibrated age/cardinality/layout and stable input, CPU, policy and query shapes.
 //
+//revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func (e *Evaluator) comparable(trial *Trial, baseline, candidate *window) Reason {
 	before, after := &trial.Baseline, &trial.Candidate
@@ -227,10 +226,10 @@ func (e *Evaluator) downscale(candidate *window) (EvaluationOutcome, Reason) {
 		return EvaluationRejected, reasonTrialAppend
 	}
 
-	pending, carry := bits.Add64(candidate.current.WaitingSamples, candidate.current.InflightSamples, 0)
+	pending := candidate.current.PendingSamples()
 	hasReserve := candidate.latency.Upper <= float64(e.policy.Core.DownAppendP95) &&
 		candidate.wait.Upper <= float64(e.policy.Core.DownWaitP95) &&
-		carry == 0 && pending <= e.policy.Core.DownPendingSamples
+		pending <= e.policy.Core.DownPendingSamples
 	if hasReserve {
 		return EvaluationAccepted, reasonTrialReserve
 	}
@@ -466,7 +465,7 @@ func evaluationForSafety(reason Reason) Evaluation {
 
 // evaluationGrowth returns the approximate change in pending samples for pressure-rate comparisons.
 func evaluationGrowth(measured *window) float64 {
-	return evaluationPending(&measured.current) - evaluationPending(&measured.before)
+	return float64(measured.current.PendingSamples()) - float64(measured.before.PendingSamples())
 }
 
 // evaluationNear checks relative drift in percentage points; a zero baseline permits only a zero candidate.
@@ -478,23 +477,14 @@ func evaluationNear(before, after, percent float64) bool {
 	return math.Abs(after/before-1)*evaluationPercentScale <= percent
 }
 
-// evaluationPending returns an approximate pending-sample total without overflowing an integer sum.
-func evaluationPending(load *appender.LoadSnapshot) float64 {
-	return float64(load.WaitingSamples) + float64(load.InflightSamples)
-}
-
 // evaluationRegression returns relative growth in percentage points and requires a positive baseline.
 func evaluationRegression(after, before float64) float64 {
 	return (after/before - 1) * evaluationPercentScale
 }
 
-// evaluationServed requires completed input to cover offered input and compares pending totals without overflow.
+// evaluationServed requires completed input to cover offered input without growing outstanding work.
 func evaluationServed(measured *window) bool {
-	before, beforeCarry := bits.Add64(measured.before.WaitingSamples, measured.before.InflightSamples, 0)
-	current, currentCarry := bits.Add64(measured.current.WaitingSamples, measured.current.InflightSamples, 0)
-	notGrowing := currentCarry < beforeCarry || currentCarry == beforeCarry && current <= before
-
-	return notGrowing &&
+	return measured.current.PendingSamples() <= measured.before.PendingSamples() &&
 		measured.current.Offered.Samples-measured.before.Offered.Samples <=
 			measured.current.Completed.Samples-measured.before.Completed.Samples
 }

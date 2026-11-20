@@ -127,7 +127,7 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 
 		// Act
 		synctest.Wait()
-		expected := LoadSnapshot{Offered: LoadCount{Calls: 5, Samples: 17}, Preparing: 5}
+		expected := LoadSnapshot{Offered: LoadCount{Calls: 5, Samples: 17}, Preparing: 5, Undecoded: 1}
 
 		// Assert
 		snapshot := s.load.Snapshot()
@@ -135,7 +135,7 @@ func (s *SnapshotSuite) TestConcurrentLifecycleSnapshotsIncludeAllOutcomes() {
 		s.clock.Advance(1250 * time.Millisecond)
 		startWaiting()
 		synctest.Wait()
-		expected.Preparing = 0
+		expected.Preparing, expected.Undecoded = 0, 0
 		expected.Waiting, expected.WaitingSamples = 3, 10
 		expected.Rejected, expected.UnknownSamples = LoadCount{Calls: 2, Samples: 7}, 1
 		snapshot = s.load.Snapshot()
