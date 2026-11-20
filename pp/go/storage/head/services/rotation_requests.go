@@ -66,7 +66,7 @@ type RotationRequest struct {
 
 	// ProbeBefore is an optional exclusive probe cutoff, strictly earlier than PublishBefore.
 	ProbeBefore time.Time
-	// PublishBefore is the exclusive cutoff inherited by the return. Zero imposes no request cutoff.
+	// PublishBefore is the exclusive publication cutoff, inherited by a live return. Zero imposes no request cutoff.
 	PublishBefore time.Time
 }
 
@@ -111,6 +111,34 @@ type ReturnReservation struct {
 }
 
 //
+// rotationSlots
+//
+
+// rotationOperation determines the admission checks and slot ownership for an automatic request.
+type rotationOperation uint8
+
+const (
+	// rotationOperationProbe starts a trial with a two-slot reserve.
+	rotationOperationProbe rotationOperation = iota + 1
+	// rotationOperationTrialReturn uses the unused slot of a live trial.
+	rotationOperationTrialReturn
+	// rotationOperationLateReturn independently reserves one slot after the trial has ended.
+	rotationOperationLateReturn
+)
+
+// rotationSlots holds any keeper capacity set aside for a rotation.
+type rotationSlots[TSlot any] struct {
+	value TSlot
+	owner slotReleaser[TSlot]
+}
+
+func (s *rotationSlots[TSlot]) release() {
+	if s.owner != nil {
+		s.owner.ReleaseRotation(s.value)
+	}
+}
+
+//
 // slotReleaser
 //
 
@@ -132,8 +160,30 @@ type rotationTrial[TSlot any] struct {
 	target        uint16
 	epoch         uint64
 	publishBefore time.Time
-	slots         TSlot
-	owner         slotReleaser[TSlot]
+	slots         rotationSlots[TSlot]
+}
+
+//
+// lateReturn
+//
+
+// lateReturn owns the one-transition budget and any slot acquired for a queued late return.
+type lateReturn[TSlot any] struct {
+	budget      RotationBudget
+	publication uint64
+	slots       rotationSlots[TSlot]
+}
+
+//
+// probePublication
+//
+
+// probePublication records the last successful probe without retaining its head or keeper reserve.
+type probePublication struct {
+	count                uint64
+	epoch                uint64
+	previousShards       uint16
+	hasLateReturnAttempt bool
 }
 
 //
@@ -173,6 +223,7 @@ type RotationRequests[TSlot any] struct {
 	clock        clockwork.Clock
 	nextRotation func() time.Time
 	trial        *rotationTrial[TSlot]
+	lastProbe    probePublication
 	lastReshard  time.Time
 	minInterval  time.Duration
 	reshards     uint64
@@ -334,7 +385,68 @@ func (r *RotationRequests[TSlot]) Submit(
 		publishBefore: request.PublishBefore,
 	}
 
-	return r.enqueue(&pendingRotation[TSlot]{ctx: ctx, request: *request, trial: trial}), nil
+	return r.enqueue(&pendingRotation[TSlot]{
+		ctx: ctx, request: *request, trial: trial, operation: rotationOperationProbe,
+	}), nil
+}
+
+// SubmitLateReturn queues one return to the previous shard count of a successful probe,
+// bound to its committed reshard count and policy epoch. The live trial must already be released.
+// Only [RotationBudget.Return] is used as the resource increment. PublishBefore must be set and ProbeBefore zero.
+// A matching submission consumes the attempt even if its resource budget is refused.
+// It copies request and budget; an accepted request delivers one result and no return token.
+//
+//revive:disable-next-line:cyclomatic // validates the one-shot late-return submission.
+func (r *RotationRequests[TSlot]) SubmitLateReturn(
+	ctx context.Context,
+	request *RotationRequest,
+	budget *RotationBudget,
+	publication uint64,
+) (<-chan *RotationResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if request == nil || !request.valid() {
+		return nil, ErrInvalidRotation
+	}
+	if request.PublishBefore.IsZero() || !request.ProbeBefore.IsZero() {
+		return nil, ErrInvalidRotation
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if err := r.checkSubmission(); err != nil {
+		return nil, err
+	}
+
+	if r.trial != nil {
+		return nil, ErrRotationBusy
+	}
+
+	if r.lastProbe.hasLateReturnAttempt || !r.matchesLateReturn(request, publication) {
+		return nil, ErrStaleRotation
+	}
+
+	r.lastProbe.hasLateReturnAttempt = true
+	if budget == nil || budget.Return.FDs < uint64(request.Target) {
+		return nil, ErrRotationBudget
+	}
+
+	return r.enqueue(&pendingRotation[TSlot]{
+		ctx:       ctx,
+		request:   *request,
+		operation: rotationOperationLateReturn,
+		lateReturn: &lateReturn[TSlot]{
+			publication: publication,
+			budget: RotationBudget{
+				Return:      budget.Return,
+				MaxRSSBytes: budget.MaxRSSBytes,
+				MaxBacklog:  budget.MaxBacklog,
+			},
+		},
+	}), nil
 }
 
 // SubmitReturn enqueues the one compensating transition for a live trial.
@@ -361,7 +473,7 @@ func (r *RotationRequests[TSlot]) SubmitReturn(
 
 	trial := r.trial
 	pending := pendingRotation[TSlot]{
-		ctx: ctx, trial: trial, returning: true,
+		ctx: ctx, trial: trial, operation: rotationOperationTrialReturn,
 		request: RotationRequest{
 			Source:        trial.source,
 			PolicyEpoch:   trial.epoch,
@@ -448,9 +560,9 @@ func (r *RotationRequests[TSlot]) finish(pending *pendingRotation[TSlot], result
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	trial := pending.trial
-	switch {
-	case pending.returning:
+	switch pending.operation {
+	case rotationOperationTrialReturn:
+		trial := pending.trial
 		if r.trial == trial {
 			if !result.Applied {
 				r.degraded = true
@@ -458,17 +570,33 @@ func (r *RotationRequests[TSlot]) finish(pending *pendingRotation[TSlot], result
 
 			r.releaseTrial()
 		}
-	case result.Applied && result.Err == nil && trial.epoch == r.epoch:
-		trial.source = result.Actual
-		r.trial = trial
-		result.Return = &trial.token
-	case trial.owner != nil:
-		trial.owner.ReleaseRotation(trial.slots)
+	case rotationOperationLateReturn:
+		if !result.Applied {
+			pending.lateReturn.slots.release()
+		}
+	case rotationOperationProbe:
+		trial := pending.trial
+		if result.Applied && result.Err == nil && trial.epoch == r.epoch {
+			trial.source = result.Actual
+			r.trial = trial
+			r.lastProbe = probePublication{count: r.reshards, epoch: trial.epoch, previousShards: trial.target}
+			result.Return = &trial.token
+		} else {
+			trial.slots.release()
+		}
 	}
 
 	r.busy = false
 	pending.result <- result
 	close(pending.result)
+}
+
+// matchesLateReturn binds the target to the last probe and rejects an intervening reshard or reload.
+// The caller holds the publication gate.
+func (r *RotationRequests[TSlot]) matchesLateReturn(request *RotationRequest, publication uint64) bool {
+	probe := &r.lastProbe
+	return publication != 0 && publication == r.reshards && publication == probe.count &&
+		request.PolicyEpoch == r.epoch && request.PolicyEpoch == probe.epoch && request.Target == probe.previousShards
 }
 
 // releaseTrial clears the active trial and releases any unused slots under the config gate.
@@ -477,7 +605,7 @@ func (r *RotationRequests[TSlot]) releaseTrial() {
 		return
 	}
 
-	r.trial.owner.ReleaseRotation(r.trial.slots)
+	r.trial.slots.release()
 	r.trial = nil
 }
 
@@ -503,9 +631,33 @@ func (r *RotationRequests[TSlot]) stop(actual RotationHead) {
 
 // pendingRotation owns the completion channel and the caller's cancellation for one queued request.
 type pendingRotation[TSlot any] struct {
-	ctx       context.Context
-	request   RotationRequest
-	result    chan<- *RotationResult
-	trial     *rotationTrial[TSlot]
-	returning bool
+	ctx        context.Context
+	request    RotationRequest
+	result     chan<- *RotationResult
+	trial      *rotationTrial[TSlot]
+	lateReturn *lateReturn[TSlot]
+	operation  rotationOperation
+}
+
+// checkBudget compares the operation's peak demand with the live capacity snapshot.
+func (p *pendingRotation[TSlot]) checkBudget(capacity *RotationCapacity) error {
+	switch p.operation {
+	case rotationOperationProbe:
+		return p.trial.budget.CheckProbe(capacity)
+	case rotationOperationTrialReturn:
+		return p.trial.budget.CheckReturn(capacity)
+	case rotationOperationLateReturn:
+		return p.lateReturn.budget.CheckReturn(capacity)
+	default:
+		return ErrInvalidRotation
+	}
+}
+
+// reservation returns the slots that this request uses for publication.
+func (p *pendingRotation[TSlot]) reservation() *rotationSlots[TSlot] {
+	if p.operation == rotationOperationLateReturn {
+		return &p.lateReturn.slots
+	}
+
+	return &p.trial.slots
 }

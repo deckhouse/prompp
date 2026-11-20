@@ -12,6 +12,8 @@ import (
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/resource"
+	"github.com/prometheus/prometheus/pp/go/storage/catalog"
+	"github.com/prometheus/prometheus/pp/go/storage/head/keeper"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -25,6 +27,10 @@ const (
 	nativeTrialQueryBudget = 128 * time.Millisecond
 	// nativeTrialWindow is the fixed interval between controller observations.
 	nativeTrialWindow = time.Second
+	// nativeLateReturnInterval leaves time for the idle trial to expire before another change is due.
+	nativeLateReturnInterval = 14 * time.Second
+	// nativeTrialQueryBreach is above the upper bound of the test query budget.
+	nativeTrialQueryBreach = 300 * time.Millisecond
 )
 
 // nativeTrialFixture feeds measured boundaries to the real controller and native rotation owner.
@@ -103,10 +109,186 @@ func TestExperimentalTrialDoesNotReturnWithoutWALSpace(t *testing.T) {
 	})
 }
 
+func TestExperimentalTrialReturnsLateUsingLastKeeperSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Arrange: an idle probe uses one slot and expires before the interval ends.
+		f := newNativeTrialFixtureWithPolicy(t, nativeLateReturnPolicy())
+		original := f.manager.proxy.Get()
+		probe := f.expireIdleProbe()
+		f.capacity.WALAvailableBytes = rotationTestBudget().Probe.WALBytes
+
+		// Act: keep the breach observable before and after the minimum interval.
+		f.recordQuery(nativeTrialQueryBreach)
+		f.window(time.Millisecond)
+		require.Equal(t, autosharding.Reason("minimum_interval"), f.report.Reason)
+		require.Positive(t, f.report.Reshard.Remaining)
+		require.Same(t, probe, f.manager.proxy.Get())
+		require.True(t, f.manager.proxy.HasSlot())
+
+		f.advanceToLateReturn()
+
+		// Assert
+		require.Equal(t, autosharding.Reason("query_budget"), f.returnReason)
+		f.requireReturn(original, probe)
+		require.Equal(t, nativeLateReturnInterval, f.report.Reshard.Remaining)
+		require.False(t, f.manager.proxy.HasSlot(), "the return consumed the last free slot")
+	})
+}
+
+func TestExperimentalTrialDoesNotReturnOnPreIntervalQueryBreach(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Arrange: the single breach precedes the minimum interval.
+		f := newNativeTrialFixtureWithPolicy(t, nativeLateReturnPolicy())
+		probe := f.expireIdleProbe()
+		f.recordQuery(nativeTrialQueryBreach)
+		f.window(time.Millisecond)
+		require.Equal(t, autosharding.Reason("minimum_interval"), f.report.Reason)
+
+		// Act: append continues, but there is no new evidence of harmful queries.
+		for range nativeLateReturnInterval / nativeTrialWindow {
+			f.window(time.Millisecond)
+		}
+
+		// Assert
+		require.Zero(t, f.report.Reshard.Remaining)
+		require.Same(t, probe, f.manager.proxy.Get())
+		require.Equal(t, uint64(1), f.report.Reshard.Publications)
+		require.Len(t, f.prepared, 1)
+	})
+}
+
+func TestExperimentalTrialRefusesUnsafeLateReturn(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault func(*nativeTrialFixture) func()
+		err   error
+	}{
+		{
+			name: "WAL space",
+			fault: func(f *nativeTrialFixture) func() {
+				before := f.capacity.WALAvailableBytes
+				f.capacity.WALAvailableBytes = 0
+
+				return func() { f.capacity.WALAvailableBytes = before }
+			},
+			err: services.ErrRotationBudget,
+		},
+		{
+			name:  "keeper full",
+			fault: (*nativeTrialFixture).fillLastKeeperSlot,
+			err:   keeper.ErrorNoSlots,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Arrange
+				f := newNativeTrialFixtureWithPolicy(t, nativeLateReturnPolicy())
+				probe := f.expireIdleProbe()
+				restore := tc.fault(f)
+				retained := f.manager.proxy.Heads()
+
+				// Act
+				f.advanceToLateReturn()
+				require.ErrorIs(t, f.report.Err, tc.err)
+				require.ElementsMatch(t, retained, f.manager.proxy.Heads(), "the return must not evict")
+				restore()
+				require.True(t, f.manager.proxy.HasSlot())
+				f.recordQuery(nativeTrialQueryBreach)
+				f.window(time.Millisecond)
+
+				// Assert
+				require.Equal(t, autosharding.TrialDegraded, f.report.Phase)
+				require.Same(t, probe, f.manager.proxy.Get())
+				require.Equal(t, uint64(1), f.report.Reshard.Publications)
+				require.Len(t, f.prepared, 1, "the rejected return must not start a build")
+			})
+		})
+	}
+}
+
+func TestExperimentalTrialHoldsLateReturnWithStaleBaseline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Arrange: the baseline expires before the trial releases its reservation.
+		policy := nativeLateReturnPolicy()
+		policy.Evaluation.MaxBaselineAge = 4 * time.Second
+		f := newNativeTrialFixtureWithPolicy(t, policy)
+		probe := f.expireIdleProbe()
+
+		// Act
+		f.advanceToLateReturn()
+
+		// Assert: harmful queries do not make stale write evidence safe.
+		require.Equal(t, autosharding.TrialObserve, f.report.Phase)
+		require.Equal(t, autosharding.Reason("trial_baseline_stale"), f.report.Reason)
+		require.Equal(t, uint64(1), f.report.Reshard.Publications)
+		require.Same(t, probe, f.manager.proxy.Get())
+		require.Len(t, f.prepared, 1)
+		require.True(t, f.manager.proxy.HasSlot())
+	})
+}
+
+// nativeLateReturnPolicy keeps the baseline usable past the trial but delays unreserved changes.
+func nativeLateReturnPolicy() *autosharding.TrialPolicy {
+	policy := nativeTrialTestPolicy()
+	policy.Evaluation.Core.MinReshardInterval = nativeLateReturnInterval
+	policy.Evaluation.MaxRetainedHeadsDifference = keeper.MinHeadConvertingQueueSize
+
+	return &policy
+}
+
+// advanceToLateReturn supplies fresh append and query evidence on both sides of the interval boundary.
+func (f *nativeTrialFixture) advanceToLateReturn() {
+	f.t.Helper()
+	for range int(nativeLateReturnInterval / nativeTrialWindow) {
+		if f.report.Reshard.Publications > 1 || f.report.Phase == autosharding.TrialDegraded {
+			return
+		}
+		f.recordQuery(nativeTrialQueryBreach)
+		f.window(time.Millisecond)
+	}
+}
+
+// expireIdleProbe waits for the trial to release its reserved return slot.
+func (f *nativeTrialFixture) expireIdleProbe() *Head {
+	f.t.Helper()
+	probe := f.publishProbe()
+	for range 10 {
+		if f.report.Phase == autosharding.TrialObserve {
+			break
+		}
+		f.window(time.Millisecond)
+	}
+	require.Equal(f.t, autosharding.Reason("trial_deadline"), f.report.Reason)
+	require.True(f.t, f.manager.proxy.HasSlot())
+	f.window(time.Millisecond)
+
+	return probe
+}
+
+// fillLastKeeperSlot adds a persisted head and returns a function that frees its slot.
+func (f *nativeTrialFixture) fillLastKeeperSlot() func() {
+	f.t.Helper()
+	h, err := f.manager.builder.Build(0, rotationTestSeed)
+	require.NoError(f.t, err)
+	_, err = f.catalog.SetStatus(h.ID(), catalog.StatusPersisted)
+	require.NoError(f.t, err)
+	require.NoError(f.t, f.manager.proxy.Add(h, 0))
+
+	return func() { f.manager.proxy.Remove([]*Head{h}) }
+}
+
 // newNativeTrialFixture runs one controller with stable resource samples and no initial queries.
 func newNativeTrialFixture(t *testing.T) *nativeTrialFixture {
+	policy := nativeTrialTestPolicy()
+
+	return newNativeTrialFixtureWithPolicy(t, &policy)
+}
+
+// newNativeTrialFixtureWithPolicy advances past the startup interval before starting the owner and controller.
+func newNativeTrialFixtureWithPolicy(t *testing.T, policy *autosharding.TrialPolicy) *nativeTrialFixture {
 	t.Helper()
 	f := &nativeTrialFixture{rotationFixture: newRotationFixtureInDir(t, t.TempDir())}
+	f.clock.Advance(policy.Evaluation.Core.MinReshardInterval)
 	f.start()
 	f.append = appender.NewObservations(f.clock)
 	f.query = query.NewObservations(f.append)
@@ -114,7 +296,15 @@ func newNativeTrialFixture(t *testing.T) *nativeTrialFixture {
 	requests, next := f.manager.ExperimentalRotation()
 	source := &autosharding.TrialSource{
 		Clock: f.clock, Now: f.append.Now, NextTimer: next, Rotations: requests,
-		Budget: func(_, _ uint16) (services.RotationBudget, error) { return *rotationTestBudget(), nil },
+		Budget: func(from, _ uint16) (services.RotationBudget, error) {
+			budget := rotationTestBudget()
+			if from == rotationTestTarget {
+				// Only the forward estimate for this direction fits the late-return test.
+				budget.Return.WALBytes += budget.Probe.WALBytes
+			}
+
+			return *budget, nil
+		},
 		Report: f.recordReport,
 		Read: func(ctx context.Context) autosharding.TrialSample {
 			point := observations.Snapshot(ctx)
@@ -131,11 +321,10 @@ func newNativeTrialFixture(t *testing.T) *nativeTrialFixture {
 			}}
 		},
 	}
-	policy := nativeTrialTestPolicy()
 	policy.Evaluation.Core.QueryP95 = nativeTrialQueryBudget
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- autosharding.RunTrialController(ctx, &policy, source) }()
+	go func() { done <- autosharding.RunTrialController(ctx, policy, source) }()
 	t.Cleanup(func() {
 		cancel()
 		require.ErrorIs(t, <-done, context.Canceled)

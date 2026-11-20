@@ -197,7 +197,7 @@ func (s *TrialControllerSuite) TestScheduleMustFitEntireProbeAndReturn() {
 	f.next = f.clock.Now().Add(policy.PublishTimeout).Add(policy.TrialTimeout).Add(policy.ReturnTimeout)
 
 	// Act: admission is exclusive of the timer boundary.
-	f.controller.observe(s.T().Context(), &point)
+	f.controller.observe(s.T().Context(), &point, false)
 
 	// Assert
 	s.Equal(TrialObserve, f.report.Phase)
@@ -219,11 +219,53 @@ func (s *TrialControllerSuite) TestWatchdogDetectsLateQueryBreachWithoutAppendEx
 	f.queryWindow(300*time.Millisecond, 2)
 
 	// Assert: keep actual S and report the breach without a reserved return or a new probe.
-	s.Equal(reasonQueryBudget, f.report.Reason)
+	s.Equal(reasonTrialReturnUnsafe, f.report.Reason)
+	s.Equal(reasonQueryBudget, f.report.Evaluation.Reason)
+	s.False(f.report.Evaluation.QueriesObserved)
 	s.Equal(uint16(3), f.report.Actual.Shards)
 	s.Equal([]*services.ReturnReservation{f.rotations.token}, f.rotations.released)
 	s.Empty(f.rotations.returns)
+	s.Empty(f.rotations.lateReturns)
 	s.Len(f.rotations.probes, 1)
+}
+
+func (s *TrialControllerSuite) TestWatchdogFailedLateReturnDoesNotRetry() {
+	for _, tc := range []struct {
+		name           string
+		rejectOnSubmit bool
+	}{
+		{name: "submission rejection", rejectOnSubmit: true},
+		{name: "acknowledgement failure"},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newTrialFixture(s.T())
+			f.expireIdleProbe()
+			f.emitQueries = true
+			f.queryError = context.DeadlineExceeded
+			if tc.rejectOnSubmit {
+				f.rotations.lateReturnErr = services.ErrRotationBudget
+			}
+
+			// Act
+			f.sample(time.Millisecond, 8*time.Millisecond)
+			if !tc.rejectOnSubmit {
+				s.Equal(reasonTrialQueries, f.report.Reason)
+				f.ackReturn(services.ErrRotationBudget)
+			}
+			f.sample(time.Millisecond, 8*time.Millisecond)
+
+			// Assert
+			s.Require().ErrorIs(f.report.Err, services.ErrRotationBudget)
+			s.Equal(TrialDegraded, f.report.Phase)
+			s.Equal(reasonTrialReturn, f.report.Reason)
+			s.Equal(uint16(3), f.report.Actual.Shards)
+			s.Len(f.rotations.probes, 1)
+			s.Len(f.rotations.lateReturns, 1)
+			s.Empty(f.rotations.returns)
+			s.Zero(f.controller.rejected[0].Target)
+		})
+	}
 }
 
 func (s *TrialControllerSuite) TestWatchdogInvalidatesOnControlAndCPUEpochs() {
@@ -253,6 +295,127 @@ func (s *TrialControllerSuite) TestWatchdogInvalidatesOnControlAndCPUEpochs() {
 			s.Empty(f.rotations.returns)
 		})
 	}
+}
+
+func (s *TrialControllerSuite) TestWatchdogRejectsUnsafePreviousShards() {
+	for _, tc := range []struct {
+		name   string
+		change func(*trialFixture)
+		reason Reason
+	}{
+		{
+			name:   "stale baseline",
+			change: func(f *trialFixture) { f.controller.policy.Evaluation.MaxBaselineAge = time.Second },
+			reason: reasonTrialStale,
+		},
+		{
+			name:   "different input shape",
+			change: func(f *trialFixture) { f.inputSamples *= 4 },
+			reason: reasonTrialReturnUnsafe,
+		},
+		{
+			name:   "previous count outside policy",
+			change: func(f *trialFixture) { f.controller.policy.Evaluation.Core.MinShards = f.head.Shards },
+			reason: reasonTrialReturnUnsafe,
+		},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newTrialFixture(s.T())
+			f.expireIdleProbe()
+			f.emitQueries = true
+			tc.change(f)
+
+			// Act
+			f.sample(time.Millisecond, 300*time.Millisecond)
+
+			// Assert
+			s.Equal(TrialObserve, f.report.Phase)
+			s.Equal(tc.reason, f.report.Reason)
+			s.Equal(reasonQueryBudget, f.report.Evaluation.Reason)
+			s.False(f.report.Evaluation.QueriesObserved)
+			s.Empty(f.rotations.lateReturns)
+			s.Len(f.rotations.probes, 1)
+		})
+	}
+}
+
+func (s *TrialControllerSuite) TestWatchdogRejectsPreviousShardsWithGrowingBacklog() {
+	// Arrange: the previous count handled completed calls below the hard ceiling, but left input waiting.
+	f := s.f
+	f.allowIdleProbe()
+	f.controller.sample(s.T().Context())
+	waiting := f.append.Begin()
+	waiting.SetInput(f.inputSamples, 1)
+	waiting.Wait()
+	f.sample(96*time.Millisecond, 0)
+	s.Require().Equal(TrialPending, f.report.Phase)
+	f.ackProbe(nil)
+	waiting.Finish(0, 0, 0, context.Canceled)
+	f.expirePublishedIdleProbe()
+	f.emitQueries = true
+
+	// Act
+	f.sample(time.Millisecond, 300*time.Millisecond)
+
+	// Assert
+	s.Equal(reasonTrialReturnUnsafe, f.report.Reason)
+	s.Equal(reasonQueryBudget, f.report.Evaluation.Reason)
+	s.Empty(f.rotations.lateReturns)
+}
+
+func (s *TrialControllerSuite) TestWatchdogReturnsAfterReconfirmationOutsideInterval() {
+	// Arrange
+	f := s.f
+	f.expireIdleProbe()
+	f.emitQueries = true
+	f.rotations.status.Remaining = time.Second
+	probeIncrement := services.RotationResources{MemoryBytes: coreTestMiB, FDs: 1, WALBytes: coreTestMiB}
+	directionBudget := services.RotationBudget{Probe: probeIncrement, MaxRSSBytes: 1024 * coreTestMiB, MaxBacklog: 4}
+	f.controller.source.Budget = func(from, target uint16) (services.RotationBudget, error) {
+		s.Equal(uint16(3), from)
+		s.Equal(uint16(2), target)
+
+		return directionBudget, nil
+	}
+
+	// Act: no late return can use a breach detected before the interval or on a different head.
+	f.sample(time.Millisecond, 300*time.Millisecond)
+	s.Equal(reasonInterval, f.report.Reason)
+	s.Equal(reasonQueryBudget, f.report.Evaluation.Reason)
+	f.rotations.status.Remaining = 0
+	f.head.Generation++
+	f.sample(time.Millisecond, 300*time.Millisecond)
+	s.Equal(reasonQueryExposure, f.report.Reason)
+	s.Empty(f.rotations.lateReturns)
+	f.next = f.clock.Now().Add(2 * time.Second)
+	f.sample(time.Millisecond, 300*time.Millisecond)
+
+	// Assert: one directed request, no lease, and actual changes only on the receipt.
+	s.Equal(TrialReturning, f.report.Phase)
+	s.Equal(reasonQueryBudget, f.report.Reason)
+	s.Equal(uint16(3), f.report.Actual.Shards)
+	s.Equal([]*services.ReturnReservation{f.rotations.token}, f.rotations.released)
+	s.Empty(f.rotations.returns)
+	s.Require().Len(f.rotations.lateReturns, 1)
+	attempt := &f.rotations.lateReturns[0]
+	s.Equal(f.report.Actual, attempt.request.Source)
+	s.Equal(f.head.Generation, attempt.request.Source.Generation)
+	s.Equal(uint16(2), attempt.request.Target)
+	s.Equal(f.rotations.epoch, attempt.request.PolicyEpoch)
+	s.Equal(f.rotations.status.Publications, attempt.publication)
+	s.True(attempt.request.ProbeBefore.IsZero())
+	s.Equal(f.next, attempt.request.PublishBefore)
+	directionBudget.Probe, directionBudget.Return = services.RotationResources{}, probeIncrement
+	s.Equal(directionBudget, attempt.budget)
+
+	f.ackReturn(nil)
+	s.Equal(TrialObserve, f.report.Phase)
+	s.Equal(uint16(2), f.report.Actual.Shards)
+	s.Equal(reasonBackoff, f.report.Reason)
+	s.Equal(EvaluationRejected, f.report.Evaluation.Outcome)
+	s.Equal(uint16(3), f.controller.rejected[0].Target)
+	s.Equal(uint64(2), f.report.Reshard.Publications)
 }
 
 func (s *TrialControllerSuite) TestWatchdogSurvivesSameShardRotationWithoutReusingQueryWindow() {
@@ -408,6 +571,10 @@ func (f *trialFixture) ackReturn(returnErr error) {
 // acknowledge delivers the owner's receipt after the operation and cleanup.
 func (f *trialFixture) acknowledge(result *services.RotationResult) {
 	f.tb.Helper()
+	if result.Applied {
+		f.rotations.status.Publications++
+	}
+
 	f.rotations.completion <- result
 	close(f.rotations.completion)
 	require.NoError(f.tb, f.controller.handleReceipt(<-f.controller.pending))
@@ -442,12 +609,18 @@ func (f *trialFixture) allowIdleProbe() {
 	f.controller.policy.MaxProbes = 2
 }
 
-// expireIdleProbe leaves the published count active and waits for a query-only baseline.
+// expireIdleProbe publishes an idle probe and lets its evaluation deadline expire.
 func (f *trialFixture) expireIdleProbe() {
 	f.tb.Helper()
 	f.allowIdleProbe()
 	f.propose()
 	f.ackProbe(nil)
+	f.expirePublishedIdleProbe()
+}
+
+// expirePublishedIdleProbe leaves the actual count live and starts the watchdog windows.
+func (f *trialFixture) expirePublishedIdleProbe() {
+	f.tb.Helper()
 	f.healthy()
 	f.clock.Advance(f.controller.trial.evaluateBefore.Sub(f.clock.Now()))
 	f.controller.sample(f.tb.Context())
@@ -465,16 +638,25 @@ func (f *trialFixture) queryWindow(latency time.Duration, calls int) {
 	f.controller.sample(f.tb.Context())
 }
 
+// trialTestLateReturn records the request, exact budget and bound publication without granting a lease.
+type trialTestLateReturn struct {
+	request     services.RotationRequest
+	budget      services.RotationBudget
+	publication uint64
+}
+
 // trialTestRotations records requested operations and controls when publication acknowledgements arrive.
 type trialTestRotations struct {
-	epoch      uint64
-	token      *services.ReturnReservation
-	completion chan *services.RotationResult
-	probes     []services.RotationRequest
-	returns    []*services.ReturnReservation
-	released   []*services.ReturnReservation
-	status     services.ReshardStatus
-	interval   time.Duration
+	epoch         uint64
+	token         *services.ReturnReservation
+	completion    chan *services.RotationResult
+	probes        []services.RotationRequest
+	returns       []*services.ReturnReservation
+	lateReturns   []trialTestLateReturn
+	lateReturnErr error
+	released      []*services.ReturnReservation
+	status        services.ReshardStatus
+	interval      time.Duration
 }
 
 // ConfigureReshardInterval records the interval bound by the controller startup.
@@ -506,6 +688,25 @@ func (r *trialTestRotations) Submit(
 	_ *services.RotationBudget,
 ) (<-chan *services.RotationResult, error) {
 	r.probes = append(r.probes, *request)
+	r.completion = make(chan *services.RotationResult, 1)
+
+	return r.completion, nil
+}
+
+// SubmitLateReturn records a one-shot attempt including attempts refused synchronously.
+func (r *trialTestRotations) SubmitLateReturn(
+	_ context.Context,
+	request *services.RotationRequest,
+	budget *services.RotationBudget,
+	publication uint64,
+) (<-chan *services.RotationResult, error) {
+	r.lateReturns = append(r.lateReturns, trialTestLateReturn{
+		request: *request, budget: *budget, publication: publication,
+	})
+	if r.lateReturnErr != nil {
+		return nil, r.lateReturnErr
+	}
+
 	r.completion = make(chan *services.RotationResult, 1)
 
 	return r.completion, nil

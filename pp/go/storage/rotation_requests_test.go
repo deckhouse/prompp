@@ -256,6 +256,87 @@ func (s *RotationRequestsSuite) TestInvalidDeadlineOrderRejectsProbe() {
 	s.Nil(result)
 }
 
+func (s *RotationRequestsSuite) TestLateReturnAdmissionCannotReplayAfterResourceRefusal() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange: release the original lease and give the new admission no usable WAL capacity.
+		f := newRotationFixture(t)
+		f.start()
+		check := require.New(t)
+		probe := <-f.submit(t.Context(), f.request())
+		check.NoError(probe.Err)
+		check.NotNil(probe.Return)
+		requests := f.manager.rotationRequests
+		requests.ReleaseReturn(probe.Return)
+		f.clock.Advance(rotationTestMinInterval)
+		f.capacity.WALAvailableBytes = 0
+		request := services.RotationRequest{
+			Source: probe.Actual, Target: rotationTestSeed, PolicyEpoch: requests.PolicyEpoch(),
+			PublishBefore: f.clock.Now().Add(time.Second),
+		}
+		publication := requests.ReshardStatus().Publications
+		budget := rotationTestBudget()
+
+		// Act: recovering the disk cannot replay a failed late attempt for the same publication.
+		completion, err := requests.SubmitLateReturn(t.Context(), &request, budget, publication)
+		check.NoError(err)
+		refused := <-completion
+		f.capacity.WALAvailableBytes = budget.Return.WALBytes
+		replay, replayErr := requests.SubmitLateReturn(t.Context(), &request, budget, publication)
+
+		// Assert
+		check.ErrorIs(refused.Err, services.ErrRotationBudget)
+		check.False(refused.Applied)
+		check.Nil(refused.Return)
+		check.Equal(probe.Actual, refused.Actual)
+		check.ErrorIs(replayErr, services.ErrStaleRotation)
+		check.Nil(replay)
+		check.Equal(probe.Actual, f.source())
+		check.Equal(publication, requests.ReshardStatus().Publications)
+		check.Len(f.prepared, 1)
+		check.True(f.manager.proxy.HasSlot())
+	})
+}
+
+func (s *RotationRequestsSuite) TestLateReturnCutoffDuringAppendDiscardsCandidate() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange: an admitted append blocks publication, not candidate preparation.
+		f := newRotationFixture(t)
+		f.start()
+		check := require.New(t)
+		probe := <-f.submit(t.Context(), f.request())
+		check.NoError(probe.Err)
+		check.NotNil(probe.Return)
+		<-f.prepared
+		requests := f.manager.rotationRequests
+		requests.ReleaseReturn(probe.Return)
+		f.clock.Advance(rotationTestMinInterval)
+		release := f.holdAppend()
+		request := services.RotationRequest{
+			Source: probe.Actual, Target: rotationTestSeed, PolicyEpoch: requests.PolicyEpoch(),
+			PublishBefore: f.clock.Now().Add(time.Second),
+		}
+		publication := requests.ReshardStatus().Publications
+
+		// Act
+		completion, err := requests.SubmitLateReturn(t.Context(), &request, rotationTestBudget(), publication)
+		check.NoError(err)
+		synctest.Wait()
+		candidate := <-f.prepared
+		f.clock.Advance(time.Second)
+		release()
+		refused := <-completion
+
+		// Assert
+		check.ErrorIs(refused.Err, services.ErrStaleRotation)
+		check.False(refused.Applied)
+		check.Nil(refused.Return)
+		check.Equal(probe.Actual, f.source())
+		check.Equal(publication, requests.ReshardStatus().Publications)
+		check.NoDirExists(filepath.Join(f.dir, candidate))
+		check.True(f.manager.proxy.HasSlot())
+	})
+}
+
 func (s *RotationRequestsSuite) TestManualPinInvalidatesPublishedProbeReturn() {
 	synctest.Test(s.T(), func(t *testing.T) {
 		// Arrange

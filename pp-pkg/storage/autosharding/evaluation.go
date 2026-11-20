@@ -7,6 +7,7 @@ import (
 
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/resource"
 )
 
 // evaluationPairSize is the number of baseline and candidate values in a comparison pair.
@@ -188,18 +189,20 @@ func (e *Evaluator) comparable(trial *Trial, baseline, candidate *window) Reason
 		return "cpu_changed"
 	}
 
-	if reason := e.headsComparable(before, after); reason != reasonQualified {
+	if reason := e.headsComparable(
+		&before.Before.Resource,
+		&before.After.Resource,
+		&after.Before.Resource,
+		&after.After.Resource,
+	); reason != reasonQualified {
 		return reason
 	}
 
-	oldProfile, newProfile := &baseline.profile, &candidate.profile
-	inputChanged := oldProfile.samplesLower != newProfile.samplesLower ||
-		oldProfile.samplesUpper != newProfile.samplesUpper || oldProfile.seriesLower != newProfile.seriesLower ||
-		oldProfile.seriesUpper != newProfile.seriesUpper
-	if inputChanged {
+	if !appendShapesComparable(&baseline.profile, &candidate.profile) {
 		return reasonTrialShape
 	}
 
+	oldProfile, newProfile := &baseline.profile, &candidate.profile
 	// Query activity may resume after a truly idle baseline only under the explicit absolute-budget policy.
 	allowNewQueries := oldProfile.queryTypes == 0 && e.policy.Core.AllowQueryIdle
 	if !allowNewQueries &&
@@ -207,7 +210,11 @@ func (e *Evaluator) comparable(trial *Trial, baseline, candidate *window) Reason
 		return reasonTrialShape
 	}
 
-	return e.ratesComparable(trial, baseline, candidate)
+	if reason := e.appendRatesComparable(baseline, candidate); reason != reasonQualified {
+		return reason
+	}
+
+	return e.queryRatesComparable(trial, baseline, candidate)
 }
 
 // downscale requires target service and stricter reserve, without requiring a faster append than baseline.
@@ -235,20 +242,18 @@ func (e *Evaluator) downscale(candidate *window) (EvaluationOutcome, Reason) {
 // These bounded proxies do not establish equivalence of the complete queryable layout.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
-func (e *Evaluator) headsComparable(baseline, candidate *EvaluationWindow) Reason {
-	for _, interval := range [...]*EvaluationWindow{baseline, candidate} {
-		for _, point := range [...]*Observation{&interval.Before, &interval.After} {
-			if point.Resource.Age() < e.policy.MinHeadAge || point.Resource.Head().Series < e.policy.MinHeadSeries {
-				return reasonTrialWarmup
-			}
+func (e *Evaluator) headsComparable(oldBefore, oldAfter, newBefore, newAfter *resource.Snapshot) Reason {
+	for _, point := range [...]*resource.Snapshot{oldBefore, oldAfter, newBefore, newAfter} {
+		if point.Age() < e.policy.MinHeadAge || point.Head().Series < e.policy.MinHeadSeries {
+			return reasonTrialWarmup
 		}
 	}
 
-	for _, pair := range [...][evaluationPairSize]*Observation{
-		{&baseline.Before, &candidate.Before}, {&baseline.After, &candidate.After},
+	for _, pair := range [...][evaluationPairSize]*resource.Snapshot{
+		{oldBefore, newBefore}, {oldAfter, newAfter},
 	} {
-		oldHead, newHead := pair[0].Resource.Head(), pair[1].Resource.Head()
-		ageDifference := pair[0].Resource.Age() - pair[1].Resource.Age()
+		oldHead, newHead := pair[0].Head(), pair[1].Head()
+		ageDifference := pair[0].Age() - pair[1].Age()
 		if ageDifference > e.policy.MaxHeadAgeDifference || -ageDifference > e.policy.MaxHeadAgeDifference {
 			return reasonTrialWarmup
 		}
@@ -310,10 +315,9 @@ func (e *Evaluator) queryGuard(baseline, candidate *window) Reason {
 	return reason
 }
 
-// ratesComparable checks offered-input, cache-refill and observed query rates against the drift tolerance.
-func (e *Evaluator) ratesComparable(trial *Trial, baseline, candidate *window) Reason {
-	oldDuration := float64(trial.Baseline.After.Resource.ObservedAt() - trial.Baseline.Before.Resource.ObservedAt())
-	newDuration := float64(trial.Candidate.After.Resource.ObservedAt() - trial.Candidate.Before.Resource.ObservedAt())
+// appendRatesComparable checks offered-input and cache-refill rates against the drift tolerance.
+func (e *Evaluator) appendRatesComparable(baseline, candidate *window) Reason {
+	oldDuration, newDuration := baseline.duration, candidate.duration
 	oldSamples := float64(baseline.current.Completed.Samples - baseline.before.Completed.Samples)
 	newSamples := float64(candidate.current.Completed.Samples - candidate.before.Completed.Samples)
 	for _, rates := range [...][evaluationPairSize]float64{
@@ -335,10 +339,16 @@ func (e *Evaluator) ratesComparable(trial *Trial, baseline, candidate *window) R
 		}
 	}
 
+	return reasonQualified
+}
+
+// queryRatesComparable compares exposure only if the baseline observed queries.
+func (e *Evaluator) queryRatesComparable(trial *Trial, baseline, candidate *window) Reason {
 	if baseline.profile.queryTypes == 0 {
 		return reasonQualified
 	}
 
+	oldDuration, newDuration := baseline.duration, candidate.duration
 	for kind := range query.TypeCount {
 		oldBefore := trial.Baseline.Before.Queries.Profile(kind)
 		oldAfter := trial.Baseline.After.Queries.Profile(kind)
@@ -435,6 +445,12 @@ func (e *Evaluator) upscale(trial *Trial, baseline, candidate *window) (Evaluati
 	}
 
 	return EvaluationInconclusive, reasonTrialUncertain
+}
+
+// appendShapesComparable checks the p95 input samples and series buckets.
+func appendShapesComparable(before, after *windowProfile) bool {
+	return before.samplesLower == after.samplesLower && before.samplesUpper == after.samplesUpper &&
+		before.seriesLower == after.seriesLower && before.seriesUpper == after.seriesUpper
 }
 
 // evaluationForSafety marks only proven safety failures as rejected, without authorizing a compensating rotation.

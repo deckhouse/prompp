@@ -103,6 +103,11 @@ func (p *Proxy) ReplaceWith(ctx context.Context, newHead *Head, publish func(*He
 	return p.activeHeadContainer.ReplaceWith(ctx, newHead, publish)
 }
 
+// ReserveLateReturn claims one keeper slot for the head retired by a late return.
+func (p *Proxy) ReserveLateReturn() (*keeper.SlotReservation, error) {
+	return p.keeper.ReserveLateReturn()
+}
+
 // ReserveRotation claims room for the heads retired by a probe and its return.
 func (p *Proxy) ReserveRotation() (*keeper.SlotReservation, error) {
 	return p.keeper.ReserveRotation()

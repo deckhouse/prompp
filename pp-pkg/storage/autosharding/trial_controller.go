@@ -23,6 +23,8 @@ const (
 	reasonTrialAdmission Reason = "trial_admission"
 	// reasonTrialReturn means a requested safety return could not be completed.
 	reasonTrialReturn Reason = "trial_return_failed"
+	// reasonTrialReturnUnsafe means evidence cannot establish safe appends on the previous shard count.
+	reasonTrialReturnUnsafe Reason = "trial_previous_shards_unsafe"
 	// reasonTrialCompletion means a publication succeeded but cleanup or acknowledgement failed.
 	reasonTrialCompletion Reason = "trial_completion_failed"
 	// reasonTrialAcceptedPending means an operation has been submitted but has no receipt yet.
@@ -82,7 +84,7 @@ func RunTrialController(ctx context.Context, policy *TrialPolicy, source *TrialS
 //
 
 // TrialPolicy gives an experimental run explicit timing, exploration, and evaluation bounds.
-// No value is inferred from production defaults; MaxProbes bounds all submissions in the run.
+// No value is inferred from production defaults; MaxProbes bounds experimental probe submissions.
 type TrialPolicy struct {
 	Evaluation     EvaluationPolicy
 	Warmup         WarmupPolicy
@@ -141,6 +143,15 @@ type TrialRotations interface {
 	// ReshardStatus returns the current publication count and remaining minimum interval.
 	ReshardStatus() services.ReshardStatus
 
+	// SubmitLateReturn enqueues one compensation for the given committed shard-count publication.
+	// It admits only the directed return budget and does not reserve resources for a second operation.
+	SubmitLateReturn(
+		context.Context,
+		*services.RotationRequest,
+		*services.RotationBudget,
+		uint64,
+	) (<-chan *services.RotationResult, error)
+
 	// Submit enqueues an experimental probe with an explicit peak resource budget.
 	// The owner must have a configured minimum interval.
 	// It copies request and budget before returning and retains neither pointer.
@@ -190,7 +201,8 @@ type TrialReport struct {
 
 // TrialSource supplies an experimental workload, budget and real timer schedule to one serial run.
 // Now and Read use the append observer's monotonic nanosecond clock; Clock is the rotation owner's wall clock.
-// Budget must provide measured peak increments for the exact source/candidate pair and stay synchronous.
+// Budget must synchronously measure peak increments for the exact source/candidate pair.
+// Its Probe increment describes that direction even when the transition is a late return.
 // Report runs synchronously; copy its argument to retain it after the call.
 type TrialSource struct {
 	Clock     clockwork.Clock
@@ -364,6 +376,22 @@ func (c *trialController) evaluate(ctx context.Context, sample *TrialSample) {
 	}
 }
 
+// finishLateReturn keeps the owner-reported actual count on failure and never makes another attempt.
+func (c *trialController) finishLateReturn(result *services.RotationResult) {
+	if !result.Applied || result.Err != nil {
+		c.degrade(lateReturnFailureReason(result.Err), result.Err)
+
+		return
+	}
+
+	w := c.watchdog
+	c.watchdog = nil
+	c.recordReturn(Rejection{
+		From: w.previousShards, Target: w.shards, Epoch: w.epoch,
+		Profile: w.baselineProfile, CPU: w.baselineAfter.Process().Budget,
+	})
+}
+
 // finishReturn feeds the unsuccessful target back to the proposal kernel only after compensation applies.
 func (c *trialController) finishReturn(result *services.RotationResult) {
 	if !result.Applied || result.Err != nil {
@@ -379,20 +407,12 @@ func (c *trialController) finishReturn(result *services.RotationResult) {
 		return
 	}
 
-	now := c.source.Now()
 	request := &c.trial.request
 	before := &c.trial.trial.Baseline.After
-	c.rejected[1] = c.rejected[0]
-	c.rejected[0] = Rejection{
-		From:    request.Source.Shards,
-		Target:  request.Target,
-		At:      now,
-		Epoch:   before.Epoch,
-		Profile: before.Profile,
-		CPU:     before.Resource.Process().Budget,
-	}
-
-	c.complete(now, Evaluation{Outcome: EvaluationRejected, Reason: reasonBackoff})
+	c.recordReturn(Rejection{
+		From: request.Source.Shards, Target: request.Target, Epoch: before.Epoch,
+		Profile: before.Profile, CPU: before.Resource.Process().Budget,
+	})
 }
 
 // handleReceipt records actual unequal-S publication before acting on its cleanup status.
@@ -408,11 +428,19 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 
 	c.actual = result.Actual
 	if errors.Is(result.Err, services.ErrRotationStopped) && !result.Applied {
+		if c.phase == TrialReturning && c.watchdog != nil {
+			c.finishLateReturn(result)
+		}
+
 		return result.Err
 	}
 
 	if c.phase == TrialReturning {
-		c.finishReturn(result)
+		if c.watchdog != nil {
+			c.finishLateReturn(result)
+		} else {
+			c.finishReturn(result)
+		}
 
 		return nil
 	}
@@ -446,10 +474,10 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 }
 
 // observe consumes a qualified proposal window and admits a probe only when the whole trial fits the schedule.
-func (c *trialController) observe(ctx context.Context, input *Input) {
+func (c *trialController) observe(ctx context.Context, input *Input, readAfterInterval bool) {
 	c.recordActual(input)
 	if c.watchdog != nil {
-		c.observeLateQueries(input)
+		c.observeLateQueries(ctx, input, readAfterInterval)
 
 		return
 	}
@@ -466,9 +494,9 @@ func (c *trialController) observe(ctx context.Context, input *Input) {
 }
 
 // observeLateQueries owns the Observe tick until the watchdog clears or becomes invalid.
-func (c *trialController) observeLateQueries(input *Input) {
-	w := c.watchdog
-	if reason := c.watchdogContinuity(w, input); reason != reasonQualified {
+func (c *trialController) observeLateQueries(ctx context.Context, input *Input, readAfterInterval bool) {
+	w, status := c.watchdog, c.source.Rotations.ReshardStatus()
+	if reason := c.watchdogContinuity(w, input, status.Publications); reason != reasonQualified {
 		if reason != reasonPending && reason != reasonTelemetry {
 			c.watchdog = nil
 		}
@@ -477,12 +505,121 @@ func (c *trialController) observeLateQueries(input *Input) {
 		return
 	}
 
-	reason := w.observe(&input.Observation, c.actual, input.Now, &c.policy.Evaluation.Core)
-	if reason == reasonQualified {
-		c.watchdog = nil
+	point, policy := &input.Observation, &c.policy.Evaluation.Core
+	if w.intervalBreach != "" && readAfterInterval && status.Remaining <= 0 {
+		if !freshQueryBoundary(point, input.Now, policy) {
+			c.report(reasonQueryTiming, evaluationForSafety(w.intervalBreach), nil)
+
+			return
+		}
+
+		// A fresh confirmation window must not count activity before the interval elapsed.
+		w.observeClasses(&point.Queries)
+		w.setBoundary(point, c.actual)
+		w.appendHead, w.intervalBreach = services.RotationHead{}, ""
+		w.trackAppend(point, c.actual, policy)
+		c.report(reasonQueryExposure, Evaluation{Reason: reasonQueryExposure}, nil)
+
+		return
 	}
 
-	c.report(reason, Evaluation{Reason: reason, QueriesObserved: reason == reasonQualified}, nil)
+	w.trackAppend(point, c.actual, policy)
+	c.consumeLateQueryReason(ctx, input, status, w.observe(point, c.actual, input.Now, policy))
+}
+
+// consumeLateQueryReason either resolves the watchdog or gates a proven breach before submission.
+func (c *trialController) consumeLateQueryReason(
+	ctx context.Context, input *Input, status services.ReshardStatus, reason Reason,
+) {
+	w := c.watchdog
+	switch reason {
+	case reasonQualified:
+		c.watchdog = nil
+		c.report(reason, Evaluation{Reason: reason, QueriesObserved: true}, nil)
+	case reasonQueryBudget, reasonTrialQueries:
+		evaluation := evaluationForSafety(reason)
+		if status.Remaining > 0 || w.intervalBreach != "" {
+			w.intervalBreach = reason
+			c.report(reasonInterval, evaluation, nil)
+
+			return
+		}
+
+		if hold := c.lateReturnSafety(input); hold != reasonQualified {
+			c.report(hold, evaluation, nil)
+
+			return
+		}
+
+		c.submitLateReturn(ctx, input, evaluation)
+	default:
+		if w.intervalBreach != "" {
+			c.report(reasonInterval, evaluationForSafety(w.intervalBreach), nil)
+
+			return
+		}
+
+		c.report(reason, Evaluation{Reason: reason}, nil)
+	}
+}
+
+// lateReturnSafety needs fresh input evidence, not a comparable query baseline or renewed append pressure.
+func (c *trialController) lateReturnSafety(input *Input) Reason {
+	w, point := c.watchdog, &input.Observation
+	policy := &c.policy.Evaluation
+	baselineAt := w.baselineAfter.ObservedAt()
+	if input.Now < baselineAt {
+		return reasonClock
+	}
+
+	if input.Now-baselineAt > int64(policy.MaxBaselineAge) {
+		return reasonTrialStale
+	}
+
+	allowed := w.previousShards >= policy.Core.MinShards && w.previousShards <= policy.Core.MaxShards
+	sameProfile := point.Profile != 0 && point.Profile == w.baselineProfile
+	contemporaneous := w.appendHead == c.actual && w.appendBefore.ObservedAt() >= baselineAt &&
+		queryNearResource(point, &policy.Core)
+	if !allowed || !sameProfile || !contemporaneous {
+		return reasonTrialReturnUnsafe
+	}
+
+	return c.lateReturnAppendSafety(input)
+}
+
+// lateReturnAppendSafety compares the previous count with a bounded append-only window ending now.
+func (c *trialController) lateReturnAppendSafety(input *Input) Reason {
+	w, current := c.watchdog, &input.Observation.Resource
+	policy := &c.policy.Evaluation.Core
+	candidate, reason := newAppendWindow(&w.appendBefore, current, input.Now, policy)
+	if reason != reasonQualified {
+		return reasonTrialReturnUnsafe
+	}
+
+	previous, reason := newAppendWindow(&w.baselineBefore, &w.baselineAfter, w.baselineNow, policy)
+	safe := previous.latency.Upper <= float64(policy.AppendSafetyP95) && evaluationServed(&previous)
+	if reason != reasonQualified || !safe {
+		return reasonTrialReturnUnsafe
+	}
+
+	if reason := c.evaluator.headsComparable(
+		&w.baselineBefore,
+		&w.baselineAfter,
+		&w.appendBefore,
+		current,
+	); reason != reasonQualified {
+		return reasonTrialReturnUnsafe
+	}
+
+	if !appendShapesComparable(&previous.profile, &candidate.profile) {
+		return reasonTrialReturnUnsafe
+	}
+
+	if c.evaluator.appendRatesComparable(&previous, &candidate) != reasonQualified {
+		return reasonTrialReturnUnsafe
+	}
+
+	return reasonQualified
 }
 
 // recordActual incorporates a stable snapshot without inferring publication timing.
@@ -492,6 +629,13 @@ func (c *trialController) recordActual(input *Input) {
 	}
 
 	c.actual = trialHead(&input.Observation)
+}
+
+// recordReturn backs off the failed count only after a successful compensating receipt.
+func (c *trialController) recordReturn(rejection Rejection) {
+	rejection.At = c.source.Now()
+	c.rejected[1], c.rejected[0] = c.rejected[0], rejection
+	c.complete(rejection.At, Evaluation{Outcome: EvaluationRejected, Reason: reasonBackoff})
 }
 
 // qualifyTiming checks the owner's interval before evaluating the controller's cooldown.
@@ -535,9 +679,7 @@ func (c *trialController) run(ctx context.Context) error {
 				return err
 			}
 		case <-ticker.Chan():
-			if c.pending == nil && c.phase != TrialDegraded {
-				c.sample(ctx)
-			}
+			c.sample(ctx)
 		}
 	}
 
@@ -547,13 +689,13 @@ func (c *trialController) run(ctx context.Context) error {
 // retainQueryWatchdog carries an unresolved idle probe into Observe before releasing its lease.
 func (c *trialController) retainQueryWatchdog(now int64) {
 	trial := c.trial
-	if trial.token == nil || !trial.checkReturningQueries || c.phase == TrialReturning {
+	if trial == nil || trial.token == nil || !trial.checkReturningQueries || c.phase == TrialReturning {
 		return
 	}
 
 	baseline := &trial.trial.Baseline
 	w := &queryWatchdog{
-		baselineBefore: baseline.Before.Resource, baselineAfter: baseline.After.Resource,
+		baselineBefore: baseline.Before.Resource, baselineAfter: baseline.After.Resource, baselineNow: baseline.Now,
 		baselineProfile: baseline.After.Profile, epoch: trial.request.PolicyEpoch,
 		publication: trial.publication, previousShards: trial.request.Source.Shards, shards: trial.actual.Shards,
 		before: baseline.After.Queries,
@@ -562,8 +704,11 @@ func (c *trialController) retainQueryWatchdog(now int64) {
 	if trial.haveFirst {
 		w.observeClasses(&trial.first.Queries)
 		policy := &c.policy.Evaluation.Core
-		if validQueryBoundary(&trial.first, now, policy) {
+		if freshQueryBoundary(&trial.first, now, policy) {
 			w.setBoundary(&trial.first, trial.actual)
+		}
+		if c.watchdogResourceFreshAt(&trial.first, now) {
+			w.trackAppend(&trial.first, trial.actual, policy)
 		}
 	}
 	c.watchdog = w
@@ -573,6 +718,13 @@ func (c *trialController) retainQueryWatchdog(now int64) {
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func (c *trialController) sample(ctx context.Context) {
+	if c.pending != nil || c.phase == TrialDegraded {
+		return
+	}
+
+	// Check before sampling so the new query boundary cannot straddle the interval.
+	readAfterInterval := c.watchdog != nil && c.watchdog.intervalBreach != "" &&
+		c.source.Rotations.ReshardStatus().Remaining <= 0
 	started := c.source.Now()
 	readCtx, cancel := context.WithTimeout(ctx, c.policy.Evaluation.Core.Window.MaxStaleness)
 	sample := c.source.Read(readCtx)
@@ -586,7 +738,8 @@ func (c *trialController) sample(ctx context.Context) {
 
 	if c.phase == TrialObserve {
 		if fresh {
-			c.observe(ctx, &sample.Input)
+			readAfterInterval = readAfterInterval && sample.Input.Observation.QueryStartedAt >= started
+			c.observe(ctx, &sample.Input, readAfterInterval)
 		}
 
 		return
@@ -626,6 +779,64 @@ func (c *trialController) shutdown() {
 		}
 	}
 	c.releaseTrial()
+}
+
+// submitLateReturn binds one new owner operation to the current head without any retained lease.
+func (c *trialController) submitLateReturn(ctx context.Context, input *Input, evaluation Evaluation) {
+	w := c.watchdog
+	budget, err := c.source.Budget(c.actual.Shards, w.previousShards)
+	if err != nil {
+		c.degrade(reasonTrialReturn, err)
+
+		return
+	}
+
+	cutoff, reason := c.lateReturnCutoff(input)
+	if reason != reasonQualified {
+		c.report(reason, evaluation, nil)
+
+		return
+	}
+
+	request := services.RotationRequest{
+		Source: c.actual, Target: w.previousShards, PolicyEpoch: w.epoch,
+		Reason: string(evaluation.Reason), PublishBefore: cutoff,
+	}
+	budget.Probe, budget.Return = services.RotationResources{}, budget.Probe
+
+	pending, err := c.source.Rotations.SubmitLateReturn(ctx, &request, &budget, w.publication)
+	if err != nil {
+		c.degrade(lateReturnFailureReason(err), err)
+
+		return
+	}
+
+	c.pending, c.phase = pending, TrialReturning
+	c.report(evaluation.Reason, evaluation, nil)
+}
+
+// lateReturnCutoff rechecks evidence after the budget lookup and caps the request at the armed timer.
+func (c *trialController) lateReturnCutoff(input *Input) (time.Time, Reason) {
+	now := c.source.Now()
+	point, policy := &input.Observation, &c.policy.Evaluation
+	clockFresh := now >= input.Now && now-input.Now <= int64(policy.Core.Window.MaxStaleness)
+	if !clockFresh || !c.watchdogResourceFreshAt(point, now) || !freshQueryBoundary(point, now, &policy.Core) {
+		return time.Time{}, reasonTelemetry
+	}
+
+	if now-c.watchdog.baselineAfter.ObservedAt() > int64(policy.MaxBaselineAge) {
+		return time.Time{}, reasonTrialStale
+	}
+
+	wallNow, next := c.source.Clock.Now(), c.source.NextTimer()
+	if next.IsZero() || !wallNow.Before(next) {
+		return time.Time{}, reasonTrialSchedule
+	}
+	if deadline := wallNow.Add(c.policy.ReturnTimeout); deadline.Before(next) {
+		return deadline, reasonQualified
+	}
+
+	return next, reasonQualified
 }
 
 // submitProbe binds the frozen baseline and keeps a full return window ahead of the real timer.
@@ -731,18 +942,18 @@ func afterDuration(now int64, duration time.Duration) int64 {
 // watchdogContinuity uses publication count to catch changed-S round trips, not same-S rotations.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
-func (c *trialController) watchdogContinuity(w *queryWatchdog, input *Input) Reason {
+func (c *trialController) watchdogContinuity(w *queryWatchdog, input *Input, publication uint64) Reason {
 	point := &input.Observation
 	switch {
 	case input.PinnedShards != 0:
 		return reasonPinned
 	case point.Epoch != w.epoch || c.source.Rotations.PolicyEpoch() != w.epoch:
 		return reasonPolicy
-	case c.source.Rotations.ReshardStatus().Publications != w.publication:
+	case publication != w.publication:
 		return reasonTrialIdentity
 	case input.RotationPending:
 		return reasonPending
-	case point.Resource.Err() != nil || c.actual.ID == "" || !c.watchdogResourceFresh(input):
+	case point.Resource.Err() != nil || c.actual.ID == "" || !c.watchdogResourceFreshAt(point, input.Now):
 		return reasonTelemetry
 	case c.actual.Shards != w.shards:
 		return reasonTrialIdentity
@@ -753,11 +964,20 @@ func (c *trialController) watchdogContinuity(w *queryWatchdog, input *Input) Rea
 	}
 }
 
-// watchdogResourceFresh prevents a cached CPU budget from validating a query window.
-func (c *trialController) watchdogResourceFresh(input *Input) bool {
-	at := input.Observation.Resource.ObservedAt()
+// watchdogResourceFreshAt prevents a cached CPU budget from validating a query window.
+func (c *trialController) watchdogResourceFreshAt(point *Observation, now int64) bool {
+	at := point.Resource.ObservedAt()
 
-	return at >= 0 && at <= input.Now && input.Now-at <= int64(c.policy.Evaluation.Core.Window.MaxStaleness)
+	return at >= 0 && at <= now && now-at <= int64(c.policy.Evaluation.Core.Window.MaxStaleness)
+}
+
+// lateReturnFailureReason distinguishes an authoritative interval rejection from other return failures.
+func lateReturnFailureReason(err error) Reason {
+	if errors.Is(err, services.ErrRotationInterval) {
+		return reasonInterval
+	}
+
+	return reasonTrialReturn
 }
 
 // probeFailureReason reports an owner-side timing rejection as an interval hold.

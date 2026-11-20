@@ -82,7 +82,7 @@ type Head[T any] interface {
 	*T
 }
 
-// SlotReservation is an opaque token issued by [Keeper.ReserveRotation].
+// SlotReservation is an opaque token issued by [Keeper.ReserveRotation] or [Keeper.ReserveLateReturn].
 // Only the original non-nil pointer from the issuing [Keeper] is valid.
 type SlotReservation struct {
 	// Nonzero size ensures distinct allocations have distinct addresses.
@@ -293,20 +293,31 @@ func (k *Keeper[T, THead]) Remove(headsForRemove []THead) {
 	}
 }
 
+// ReserveLateReturn sets aside one free slot without evicting any retained head.
+// Callers must release an unused reservation with [Keeper.ReleaseRotation].
+func (k *Keeper[T, THead]) ReserveLateReturn() (*SlotReservation, error) {
+	return k.reserveRotationSlots(1)
+}
+
 // ReserveRotation sets aside two free slots for a probe and its possible return.
 // Only one reservation may be active at a time. No retained heads are evicted.
 // Callers must release any unused slots with [Keeper.ReleaseRotation].
 func (k *Keeper[T, THead]) ReserveRotation() (*SlotReservation, error) {
+	return k.reserveRotationSlots(rotationReservationSlots)
+}
+
+// reserveRotationSlots admits only one reservation at a time, regardless of size.
+func (k *Keeper[T, THead]) reserveRotationSlots(slots int) (*SlotReservation, error) {
 	k.lock.Lock()
 	defer k.lock.Unlock()
 
-	if k.reservation != nil || k.unreservedSlots() < rotationReservationSlots {
+	if k.reservation != nil || k.unreservedSlots() < slots {
 		return nil, ErrorNoSlots
 	}
 
 	reservation := new(SlotReservation)
 	k.reservation = reservation
-	k.reservedSlots = rotationReservationSlots
+	k.reservedSlots = slots
 
 	return reservation, nil
 }

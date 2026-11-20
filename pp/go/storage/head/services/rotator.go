@@ -45,6 +45,8 @@ type RotationProxy[THead, TSlot any] interface {
 	ReleaseRotation(reservation TSlot)
 	// ReplaceWith runs publish under the append priority lock. The callback may veto the swap.
 	ReplaceWith(ctx context.Context, newHead THead, publish func(current THead, replace func()) error) error
+	// ReserveLateReturn claims one slot without evicting retained heads.
+	ReserveLateReturn() (TSlot, error)
 	// ReserveRotation claims capacity for the probe and its possible return.
 	ReserveRotation() (TSlot, error)
 }
@@ -277,7 +279,8 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 					return err
 				}
 
-				// Keeper admission can wait for its own lock; recheck before registering the candidate.
+				// Keeper admission can wait for its own lock. Recheck the cutoff before
+				// registration, the point after which the swap cannot be vetoed.
 				if pending != nil && s.requests.deadlineExpired(&pending.request) {
 					return ErrStaleRotation
 				}
@@ -298,7 +301,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 
 				evicted = retired
 			} else if err := s.proxyHead.AdmitReserved(
-				pending.trial.slots,
+				pending.reservation().value,
 				current,
 				createdAt,
 				register,
@@ -421,7 +424,7 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) rotate(
 }
 
 // reserveAutomatic checks live resources without holding the config or append locks.
-// Only a probe acquires new keeper slots; a return must use the original reservation.
+// Only a probe and a late return acquire new keeper slots.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) reserveAutomatic(
 	ctx context.Context, pending *pendingRotation[TSlot],
 ) error {
@@ -430,26 +433,36 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) reserveAutom
 		return errors.Join(ErrRotationBudget, err)
 	}
 
-	trial := pending.trial
-	if pending.returning {
-		if err := trial.budget.CheckReturn(&capacity); err != nil {
-			return err
-		}
-
-		return s.guard(ctx, pending.request.Target, pending, func() error { return nil })
-	}
-
-	if err := trial.budget.CheckProbe(&capacity); err != nil {
+	if err := pending.checkBudget(&capacity); err != nil {
 		return err
 	}
 
 	return s.guard(ctx, pending.request.Target, pending, func() error {
-		slots, err := s.proxyHead.ReserveRotation()
+		var (
+			err   error
+			slots TSlot
+		)
+
+		switch pending.operation {
+		case rotationOperationProbe:
+			slots, err = s.proxyHead.ReserveRotation()
+		case rotationOperationTrialReturn:
+			return nil
+		case rotationOperationLateReturn:
+			slots, err = s.proxyHead.ReserveLateReturn()
+		}
+
 		if err != nil {
 			return err
 		}
 
-		trial.slots, trial.owner = slots, s.proxyHead
+		*pending.reservation() = rotationSlots[TSlot]{value: slots, owner: s.proxyHead}
+		if pending.operation == rotationOperationLateReturn {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+
 		if s.requests.deadlineExpired(&pending.request) {
 			return ErrStaleRotation
 		}
@@ -504,11 +517,13 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) runTimer(ctx
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) validateAutomatic(
 	pending *pendingRotation[TSlot],
 ) error {
-	if s.requests.degraded {
+	r := s.requests
+
+	if r.degraded {
 		return ErrRotationDegraded
 	}
 
-	if pending.returning && pending.trial != s.requests.trial {
+	if pending.operation == rotationOperationTrialReturn && pending.trial != r.trial {
 		return ErrStaleRotation
 	}
 
@@ -518,10 +533,15 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) validateAuto
 		return ErrStaleRotation
 	}
 
-	if s.requests.deadlineExpired(request) {
+	if pending.operation == rotationOperationLateReturn &&
+		!r.matchesLateReturn(request, pending.lateReturn.publication) {
 		return ErrStaleRotation
 	}
-	if !pending.returning && s.requests.intervalRemaining() > 0 {
+
+	if r.deadlineExpired(request) {
+		return ErrStaleRotation
+	}
+	if pending.operation != rotationOperationTrialReturn && r.intervalRemaining() > 0 {
 		return ErrRotationInterval
 	}
 

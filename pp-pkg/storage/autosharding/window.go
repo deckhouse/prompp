@@ -40,12 +40,12 @@ type window struct {
 	wait         observations.Bounds
 	queryLatency [query.TypeCount]observations.Bounds
 	profile      windowProfile
+	duration     float64
 }
 
-// newWindow reuses resource eligibility before checking query timing and immutable histogram deltas.
+// newWindow combines append evidence with independently qualified query evidence.
 // Both observations must be non-nil and are read without modification.
 //
-//revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func newWindow(previous, current *Observation, now int64, policy *Policy) (window, Reason) {
 	if reason := current.Resource.Qualify(&previous.Resource, now, policy.Window); reason != string(reasonQualified) {
@@ -60,22 +60,42 @@ func newWindow(previous, current *Observation, now int64, policy *Policy) (windo
 
 	for _, point := range [...]*Observation{previous, current} {
 		at := point.Resource.ObservedAt()
-		profile := point.Resource.Head().Append
-		if profile.ObservedAt() < 0 || profile.ObservedAt() > at ||
-			at-profile.ObservedAt() > int64(policy.Window.MaxStaleness) {
+		if !validAppendBoundary(&point.Resource, policy) {
 			return window{}, reasonAppendTiming
 		}
 
 		if at < 0 || point.QueryStartedAt < 0 || point.QueryStartedAt > point.QueryFinishedAt ||
 			point.QueryFinishedAt > now ||
-			point.QueryStartedAt-at > int64(policy.MaxQuerySkew) ||
-			at-point.QueryFinishedAt > int64(policy.MaxQuerySkew) ||
+			!queryNearResource(point, policy) ||
 			point.QueryFinishedAt-point.QueryStartedAt > int64(policy.MaxQuerySkew) {
 			return window{}, reasonQueryTiming
 		}
 	}
 
-	oldProfile, profile := previous.Resource.Head().Append, current.Resource.Head().Append
+	result, reason := measureAppendWindow(&previous.Resource, &current.Resource)
+	if reason != reasonQualified {
+		return window{}, reason
+	}
+
+	return result, result.qualifyQueries(previous, current, policy)
+}
+
+// newAppendWindow qualifies input without requiring query exposure or timing.
+func newAppendWindow(previous, current *resource.Snapshot, now int64, policy *Policy) (window, Reason) {
+	if reason := current.Qualify(previous, now, policy.Window); reason != string(reasonQualified) {
+		return window{}, Reason(reason)
+	}
+
+	if !validAppendBoundary(previous, policy) || !validAppendBoundary(current, policy) {
+		return window{}, reasonAppendTiming
+	}
+
+	return measureAppendWindow(previous, current)
+}
+
+// measureAppendWindow extracts distributions from resource snapshots already eligible for comparison.
+func measureAppendWindow(previous, current *resource.Snapshot) (window, Reason) {
+	oldProfile, profile := previous.Head().Append, current.Head().Append
 	oldDistributions, distributions := oldProfile.Distributions(), profile.Distributions()
 	latency, latencyOK := distributions.Latency.Delta(&oldDistributions.Latency)
 	wait, waitOK := distributions.AdmissionWait.Delta(&oldDistributions.AdmissionWait)
@@ -85,7 +105,10 @@ func newWindow(previous, current *Observation, now int64, policy *Policy) (windo
 		return window{}, reasonHistogram
 	}
 
-	result := window{before: oldProfile.Load(), current: profile.Load()}
+	result := window{
+		before: oldProfile.Load(), current: profile.Load(),
+		duration: float64(current.ObservedAt() - previous.ObservedAt()),
+	}
 	var latencyKnown, waitKnown, samplesKnown, seriesKnown bool
 	result.latency, latencyKnown = latency.Quantile(latencyPercentile)
 	result.wait, waitKnown = wait.Quantile(latencyPercentile)
@@ -101,7 +124,7 @@ func newWindow(previous, current *Observation, now int64, policy *Policy) (windo
 		seriesLower: inputSeries.Lower, seriesUpper: inputSeries.Upper,
 	}
 
-	return result, result.qualifyQueries(previous, current, policy)
+	return result, reasonQualified
 }
 
 // pressure distinguishes proven overload from the stricter reserve required before a downscale trial.
@@ -232,4 +255,20 @@ func qualifyHeadroom(snapshot *resource.Snapshot, policy *Policy) Reason {
 	}
 
 	return reasonQualified
+}
+
+// queryNearResource establishes that the query and resource snapshots describe the same sampling boundary.
+func queryNearResource(point *Observation, policy *Policy) bool {
+	at, skew := point.Resource.ObservedAt(), int64(policy.MaxQuerySkew)
+
+	return point.QueryStartedAt-at <= skew && at-point.QueryFinishedAt <= skew
+}
+
+// validAppendBoundary rejects cached append data under a fresh resource probe timestamp.
+func validAppendBoundary(point *resource.Snapshot, policy *Policy) bool {
+	at := point.ObservedAt()
+	appendAt := point.Head().Append
+	observed := appendAt.ObservedAt()
+
+	return observed >= 0 && observed <= at && at-observed <= int64(policy.Window.MaxStaleness)
 }
