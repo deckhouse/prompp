@@ -214,13 +214,15 @@ func (s *TrialSource) configured() bool {
 
 // activeTrial retains only copied evidence and the owner's opaque return reservation.
 type activeTrial struct {
-	trial          Trial
-	first          Observation
-	actual         services.RotationHead
-	request        services.RotationRequest
-	token          *services.ReturnReservation
-	evaluateBefore time.Time
-	haveFirst      bool
+	trial                 Trial
+	first                 Observation
+	actual                services.RotationHead
+	request               services.RotationRequest
+	token                 *services.ReturnReservation
+	evaluateBefore        time.Time
+	publication           uint64
+	checkReturningQueries bool
+	haveFirst             bool
 }
 
 //
@@ -234,6 +236,7 @@ type trialController struct {
 	core      *Core
 	evaluator Evaluator
 	trial     *activeTrial
+	watchdog  *queryWatchdog
 	pending   <-chan *services.RotationResult
 	actual    services.RotationHead
 	reported  TrialReport
@@ -241,6 +244,24 @@ type trialController struct {
 	readyAt   int64
 	probes    uint32
 	phase     TrialPhase
+}
+
+// admitProposal checks trial-specific limits before asking the rotation owner to act.
+func (c *trialController) admitProposal(ctx context.Context, input *Input, before *Observation, decision *Decision) {
+	if c.probes >= c.policy.MaxProbes {
+		c.report(reasonTrialExploration, Evaluation{}, nil)
+
+		return
+	}
+
+	point := &input.Observation
+	if !c.baselineReady(before, point) {
+		c.report(reasonTrialWarmup, Evaluation{}, nil)
+
+		return
+	}
+
+	c.submitProbe(ctx, input, before, decision)
 }
 
 // baselineReady avoids starting a trial against a head that could not qualify for comparison.
@@ -253,6 +274,7 @@ func (c *trialController) baselineReady(before, after *Observation) bool {
 
 // complete keeps the actual head and starts fresh observation after cooling down.
 func (c *trialController) complete(now int64, evaluation Evaluation) {
+	c.retainQueryWatchdog(now)
 	c.releaseTrial()
 	c.phase = TrialObserve
 	c.readyAt = afterDuration(now, c.policy.Cooldown)
@@ -296,8 +318,13 @@ func (c *trialController) evaluate(ctx context.Context, sample *TrialSample) {
 	if point.Resource.ObservedAt() <= interval.Before.Resource.ObservedAt() {
 		return
 	}
+
 	interval.After, interval.Now = *point, sample.Input.Now
 	evaluation := c.evaluator.Evaluate(&trial.trial)
+	if evaluation.QueriesObserved {
+		trial.checkReturningQueries = false
+	}
+
 	if evaluation.Outcome == EvaluationRejected && (c.phase == TrialEvaluate || trialSafetyFailure(evaluation.Reason)) {
 		c.submitReturn(ctx, evaluation)
 
@@ -335,6 +362,37 @@ func (c *trialController) evaluate(ctx context.Context, sample *TrialSample) {
 	default:
 		c.complete(sample.Input.Now, evaluation)
 	}
+}
+
+// finishReturn feeds the unsuccessful target back to the proposal kernel only after compensation applies.
+func (c *trialController) finishReturn(result *services.RotationResult) {
+	if !result.Applied || result.Err != nil {
+		if !result.Applied && errors.Is(result.Err, services.ErrStaleRotation) &&
+			c.source.Rotations.PolicyEpoch() != c.trial.request.PolicyEpoch {
+			c.complete(c.source.Now(), Evaluation{Reason: reasonPolicy})
+
+			return
+		}
+
+		c.degrade(reasonTrialReturn, result.Err)
+
+		return
+	}
+
+	now := c.source.Now()
+	request := &c.trial.request
+	before := &c.trial.trial.Baseline.After
+	c.rejected[1] = c.rejected[0]
+	c.rejected[0] = Rejection{
+		From:    request.Source.Shards,
+		Target:  request.Target,
+		At:      now,
+		Epoch:   before.Epoch,
+		Profile: before.Profile,
+		CPU:     before.Resource.Process().Budget,
+	}
+
+	c.complete(now, Evaluation{Outcome: EvaluationRejected, Reason: reasonBackoff})
 }
 
 // handleReceipt records actual unequal-S publication before acting on its cleanup status.
@@ -379,6 +437,7 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 		// Reload/pin may supersede the trial after the swap but before this receipt.
 		c.complete(c.source.Now(), Evaluation{Reason: reasonPolicy})
 	default:
+		c.trial.publication = c.source.Rotations.ReshardStatus().Publications
 		c.phase = TrialWarmup
 		c.report(reasonTrialWarmup, Evaluation{}, nil)
 	}
@@ -386,35 +445,14 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 	return nil
 }
 
-// finishReturn feeds the unsuccessful target back to the proposal kernel only after compensation applies.
-func (c *trialController) finishReturn(result *services.RotationResult) {
-	if !result.Applied || result.Err != nil {
-		if !result.Applied && errors.Is(result.Err, services.ErrStaleRotation) &&
-			c.source.Rotations.PolicyEpoch() != c.trial.request.PolicyEpoch {
-			c.complete(c.source.Now(), Evaluation{Reason: reasonPolicy})
-
-			return
-		}
-
-		c.degrade(reasonTrialReturn, result.Err)
-
-		return
-	}
-
-	now := c.source.Now()
-	request := &c.trial.request
-	before := &c.trial.trial.Baseline.After
-	c.rejected[1] = c.rejected[0]
-	c.rejected[0] = Rejection{
-		From: request.Source.Shards, Target: request.Target, At: now,
-		Epoch: before.Epoch, Profile: before.Profile, CPU: before.Resource.Process().Budget,
-	}
-	c.complete(now, Evaluation{Outcome: EvaluationRejected, Reason: reasonBackoff})
-}
-
 // observe consumes a qualified proposal window and admits a probe only when the whole trial fits the schedule.
 func (c *trialController) observe(ctx context.Context, input *Input) {
 	c.recordActual(input)
+	if c.watchdog != nil {
+		c.observeLateQueries(input)
+
+		return
+	}
 
 	input.PublicationKnown = false
 	input.ReadyAt = max(input.ReadyAt, c.readyAt)
@@ -427,22 +465,24 @@ func (c *trialController) observe(ctx context.Context, input *Input) {
 	}
 }
 
-// admitProposal checks trial-specific limits before asking the rotation owner to act.
-func (c *trialController) admitProposal(ctx context.Context, input *Input, before *Observation, decision *Decision) {
-	if c.probes >= c.policy.MaxProbes {
-		c.report(reasonTrialExploration, Evaluation{}, nil)
+// observeLateQueries owns the Observe tick until the watchdog clears or becomes invalid.
+func (c *trialController) observeLateQueries(input *Input) {
+	w := c.watchdog
+	if reason := c.watchdogContinuity(w, input); reason != reasonQualified {
+		if reason != reasonPending && reason != reasonTelemetry {
+			c.watchdog = nil
+		}
+		c.report(reason, Evaluation{}, nil)
 
 		return
 	}
 
-	point := &input.Observation
-	if !c.baselineReady(before, point) {
-		c.report(reasonTrialWarmup, Evaluation{}, nil)
-
-		return
+	reason := w.observe(&input.Observation, c.actual, input.Now, &c.policy.Evaluation.Core)
+	if reason == reasonQualified {
+		c.watchdog = nil
 	}
 
-	c.submitProbe(ctx, input, before, decision)
+	c.report(reason, Evaluation{Reason: reason, QueriesObserved: reason == reasonQualified}, nil)
 }
 
 // recordActual incorporates a stable snapshot without inferring publication timing.
@@ -502,6 +542,31 @@ func (c *trialController) run(ctx context.Context) error {
 	}
 
 	return ctx.Err()
+}
+
+// retainQueryWatchdog carries an unresolved idle probe into Observe before releasing its lease.
+func (c *trialController) retainQueryWatchdog(now int64) {
+	trial := c.trial
+	if trial.token == nil || !trial.checkReturningQueries || c.phase == TrialReturning {
+		return
+	}
+
+	baseline := &trial.trial.Baseline
+	w := &queryWatchdog{
+		baselineBefore: baseline.Before.Resource, baselineAfter: baseline.After.Resource,
+		baselineProfile: baseline.After.Profile, epoch: trial.request.PolicyEpoch,
+		publication: trial.publication, previousShards: trial.request.Source.Shards, shards: trial.actual.Shards,
+		before: baseline.After.Queries,
+	}
+
+	if trial.haveFirst {
+		w.observeClasses(&trial.first.Queries)
+		policy := &c.policy.Evaluation.Core
+		if validQueryBoundary(&trial.first, now, policy) {
+			w.setBoundary(&trial.first, trial.actual)
+		}
+	}
+	c.watchdog = w
 }
 
 // sample never uses a window crossing publication, pin or a workload/CPU epoch for a return decision.
@@ -602,9 +667,14 @@ func (c *trialController) submitProbe(ctx context.Context, input *Input, before 
 	}
 
 	c.trial = &activeTrial{
-		trial:   Trial{Baseline: EvaluationWindow{Before: *before, After: input.Observation, Now: input.Now}},
-		request: request, evaluateBefore: evaluateBefore,
+		trial: Trial{
+			Baseline: EvaluationWindow{Before: *before, After: input.Observation, Now: input.Now},
+		},
+		request:               request,
+		evaluateBefore:        evaluateBefore,
+		checkReturningQueries: !decision.QueriesObserved,
 	}
+
 	c.probes++
 	c.phase = TrialPending
 	c.report(reasonTrialAcceptedPending, Evaluation{}, nil)
@@ -656,6 +726,38 @@ func (c *trialController) trialContinuity(input *Input) Reason {
 // afterDuration computes an observer deadline without overflowing monotonic nanoseconds.
 func afterDuration(now int64, duration time.Duration) int64 {
 	return min(now, math.MaxInt64-int64(duration)) + int64(duration)
+}
+
+// watchdogContinuity uses publication count to catch changed-S round trips, not same-S rotations.
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (c *trialController) watchdogContinuity(w *queryWatchdog, input *Input) Reason {
+	point := &input.Observation
+	switch {
+	case input.PinnedShards != 0:
+		return reasonPinned
+	case point.Epoch != w.epoch || c.source.Rotations.PolicyEpoch() != w.epoch:
+		return reasonPolicy
+	case c.source.Rotations.ReshardStatus().Publications != w.publication:
+		return reasonTrialIdentity
+	case input.RotationPending:
+		return reasonPending
+	case point.Resource.Err() != nil || c.actual.ID == "" || !c.watchdogResourceFresh(input):
+		return reasonTelemetry
+	case c.actual.Shards != w.shards:
+		return reasonTrialIdentity
+	case point.Resource.Process().Budget != w.baselineAfter.Process().Budget:
+		return reasonProfile
+	default:
+		return reasonQualified
+	}
+}
+
+// watchdogResourceFresh prevents a cached CPU budget from validating a query window.
+func (c *trialController) watchdogResourceFresh(input *Input) bool {
+	at := input.Observation.Resource.ObservedAt()
+
+	return at >= 0 && at <= input.Now && input.Now-at <= int64(c.policy.Evaluation.Core.Window.MaxStaleness)
 }
 
 // probeFailureReason reports an owner-side timing rejection as an interval hold.

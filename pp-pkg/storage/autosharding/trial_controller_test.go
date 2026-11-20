@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 )
 
@@ -63,6 +64,25 @@ func (s *TrialControllerSuite) TestAppliedCleanupFailureStopsFurtherProbes() {
 	s.Equal(TrialDegraded, f.report.Phase)
 	s.Equal(uint16(3), f.report.Actual.Shards)
 	s.Require().ErrorIs(f.report.Err, cleanupErr)
+	s.Empty(f.rotations.returns)
+}
+
+func (s *TrialControllerSuite) TestCPUChangeKeepsActualAndReleasesReturn() {
+	// Arrange
+	f := s.f
+	f.propose()
+	f.ackProbe(nil)
+	f.healthy()
+
+	// Act: the candidate can no longer be compared with the baseline on a different CPU budget.
+	f.process.Budget.QuotaCPUs = 2
+	f.healthy()
+
+	// Assert
+	s.Equal(TrialObserve, f.report.Phase)
+	s.Equal(reasonProfile, f.report.Reason)
+	s.Equal(uint16(3), f.report.Actual.Shards)
+	s.Equal([]*services.ReturnReservation{f.rotations.token}, f.rotations.released)
 	s.Empty(f.rotations.returns)
 }
 
@@ -144,6 +164,30 @@ func (s *TrialControllerSuite) TestOwnerIntervalHoldsQualifiedProbe() {
 	s.Empty(f.rotations.probes)
 }
 
+func (s *TrialControllerSuite) TestPreparingAppendDoesNotTriggerReturnButCancellationDoes() {
+	// Arrange: establish a candidate observation, then leave one append in preparation.
+	f := s.f
+	f.propose()
+	f.ackProbe(nil)
+	f.coverage.Warmed = 0
+	f.healthy()
+	call := f.append.Begin()
+	f.healthy()
+	s.Equal(TrialWarmup, f.report.Phase)
+	s.Empty(f.rotations.returns)
+
+	// Act: the same call enters admission and fails instead of finishing normally.
+	call.SetInput(f.inputSamples, 1)
+	call.Wait()
+	call.Finish(0, 0, 0, context.DeadlineExceeded)
+	f.healthy()
+
+	// Assert
+	s.Equal(TrialReturning, f.report.Phase)
+	s.Equal(reasonTrialInput, f.report.Reason)
+	s.Equal([]*services.ReturnReservation{f.rotations.token}, f.rotations.returns)
+}
+
 func (s *TrialControllerSuite) TestScheduleMustFitEntireProbeAndReturn() {
 	// Arrange
 	f := s.f
@@ -159,6 +203,102 @@ func (s *TrialControllerSuite) TestScheduleMustFitEntireProbeAndReturn() {
 	s.Equal(TrialObserve, f.report.Phase)
 	s.Equal(reasonTrialSchedule, f.report.Reason)
 	s.Empty(f.rotations.probes)
+}
+
+func (s *TrialControllerSuite) TestWatchdogDetectsLateQueryBreachWithoutAppendExposure() {
+	// Arrange
+	f := s.f
+	f.expireIdleProbe()
+	f.queryWindow(8*time.Millisecond, 1)
+	s.Equal(reasonQueryExposure, f.report.Reason, "one returned query is not enough")
+	f.queryWindow(8*time.Millisecond, 0)
+	s.Equal(reasonQueryExposure, f.report.Reason, "an empty tick is not idle again")
+
+	// Act: range queries exceed budget while the instant class still lacks exposure.
+	f.queryKind = query.Range
+	f.queryWindow(300*time.Millisecond, 2)
+
+	// Assert: keep actual S and report the breach without a reserved return or a new probe.
+	s.Equal(reasonQueryBudget, f.report.Reason)
+	s.Equal(uint16(3), f.report.Actual.Shards)
+	s.Equal([]*services.ReturnReservation{f.rotations.token}, f.rotations.released)
+	s.Empty(f.rotations.returns)
+	s.Len(f.rotations.probes, 1)
+}
+
+func (s *TrialControllerSuite) TestWatchdogInvalidatesOnControlAndCPUEpochs() {
+	for _, tc := range []struct {
+		name   string
+		change func(*trialFixture)
+		reason Reason
+	}{
+		{"reload", func(f *trialFixture) { f.rotations.epoch++ }, reasonPolicy},
+		{"pin", func(f *trialFixture) { f.input.PinnedShards = f.head.Shards }, reasonPinned},
+		{"cpu_quota", func(f *trialFixture) { f.process.Budget.QuotaCPUs /= 2 }, reasonProfile},
+		{"reshard_round_trip", func(f *trialFixture) { f.rotations.status.Publications += 2 }, reasonTrialIdentity},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newTrialFixture(s.T())
+			f.expireIdleProbe()
+
+			// Act
+			tc.change(f)
+			f.queryWindow(300*time.Millisecond, 2)
+
+			// Assert
+			s.Equal(tc.reason, f.report.Reason)
+			s.Nil(f.controller.watchdog)
+			s.Len(f.rotations.probes, 1)
+			s.Empty(f.rotations.returns)
+		})
+	}
+}
+
+func (s *TrialControllerSuite) TestWatchdogSurvivesSameShardRotationWithoutReusingQueryWindow() {
+	// Arrange
+	f := s.f
+	f.expireIdleProbe()
+	f.queryWindow(8*time.Millisecond, 1)
+
+	// Act: same-S changes generation only; the new window cannot count the old generation.
+	f.head.Generation++
+	f.queryWindow(8*time.Millisecond, 1)
+	s.Equal(reasonQueryExposure, f.report.Reason)
+	f.queryWindow(8*time.Millisecond, 1)
+	s.Equal(reasonQueryExposure, f.report.Reason)
+	f.queryWindow(8*time.Millisecond, 1)
+
+	// Assert: sufficient fresh exposure clears the watchdog without publishing a head.
+	s.Equal(reasonQualified, f.report.Reason)
+	s.True(f.report.Evaluation.QueriesObserved)
+	s.False(f.report.Evaluation.RelativeQueriesObserved)
+	s.Equal(f.head.Generation, f.report.Actual.Generation)
+	s.Nil(f.controller.watchdog)
+	s.Len(f.rotations.probes, 1)
+	s.Empty(f.rotations.returns)
+}
+
+func (s *TrialControllerSuite) TestWatchdogWaitsAfterAcceptingAnIdleProbe() {
+	// Arrange
+	f := s.f
+	f.allowIdleProbe()
+	f.propose()
+	f.ackProbe(nil)
+
+	// Act: the candidate improves appends while queries remain absent.
+	f.healthy()
+	f.healthy()
+	f.healthy()
+
+	// Assert: append acceptance releases the keeper slot but does not pass the query guard.
+	s.Equal(EvaluationAccepted, f.report.Evaluation.Outcome)
+	s.False(f.report.Evaluation.QueriesObserved)
+	s.Equal([]*services.ReturnReservation{f.rotations.token}, f.rotations.released)
+	f.sample(96*time.Millisecond, 0)
+	f.sample(96*time.Millisecond, 0)
+	s.Equal(reasonQueryIdle, f.report.Reason)
+	s.Len(f.rotations.probes, 1)
 }
 
 func (s *TrialControllerSuite) TestWorkloadChangeDoesNotTriggerReturn() {
@@ -288,8 +428,40 @@ func (f *trialFixture) propose() {
 }
 
 // sample advances the real observer counters before stepping the serial owner.
-func (f *trialFixture) sample(wait, query time.Duration) {
-	f.prepare(wait, 7*time.Millisecond, query)
+func (f *trialFixture) sample(wait, q time.Duration) {
+	f.prepare(wait, 7*time.Millisecond, q)
+	f.controller.sample(f.tb.Context())
+}
+
+// allowIdleProbe enables the policy in both the proposal kernel and the candidate evaluator.
+func (f *trialFixture) allowIdleProbe() {
+	f.emitQueries = false
+	f.controller.core.policy.AllowQueryIdle = true
+	f.controller.policy.Evaluation.Core.AllowQueryIdle = true
+	f.controller.evaluator.policy.Core.AllowQueryIdle = true
+	f.controller.policy.MaxProbes = 2
+}
+
+// expireIdleProbe leaves the published count active and waits for a query-only baseline.
+func (f *trialFixture) expireIdleProbe() {
+	f.tb.Helper()
+	f.allowIdleProbe()
+	f.propose()
+	f.ackProbe(nil)
+	f.healthy()
+	f.clock.Advance(f.controller.trial.evaluateBefore.Sub(f.clock.Now()))
+	f.controller.sample(f.tb.Context())
+	require.Equal(f.tb, reasonTrialDeadline, f.report.Reason)
+	require.Equal(f.tb, []*services.ReturnReservation{f.rotations.token}, f.rotations.released)
+	f.queryWindow(0, 0)
+}
+
+// queryWindow advances the query observer without providing any new append exposure.
+func (f *trialFixture) queryWindow(latency time.Duration, calls int) {
+	f.clock.Advance(f.interval)
+	for range calls {
+		f.recordQuery(latency)
+	}
 	f.controller.sample(f.tb.Context())
 }
 

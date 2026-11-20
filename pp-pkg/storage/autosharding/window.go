@@ -159,22 +159,12 @@ func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) 
 			return reasonQueryExposure
 		}
 
-		oldLatency, latency := before.Latency(), after.Latency()
-		delta, valid := latency.Delta(&oldLatency)
-		bounds, known := delta.Quantile(latencyPercentile)
-		if !valid || !known || bounds.Count != completed {
-			return reasonQueryIncomplete
+		bounds, reason := qualifyQueryLatency(&before, &after, completed, policy)
+		if reason != reasonQualified {
+			return reason
 		}
 
 		w.queryLatency[kind] = bounds
-
-		if bounds.Upper > float64(policy.QueryP95) {
-			if bounds.Lower >= float64(policy.QueryP95) {
-				return reasonQueryBudget
-			}
-
-			return reasonQueryUncertain
-		}
 
 		previousShapes := [...]observations.Histogram{
 			before.EvaluationWindow(), before.ResultSeries(), before.EvaluatedSamples(),
@@ -202,6 +192,30 @@ func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) 
 	}
 
 	return reasonQualified
+}
+
+// qualifyQueryLatency distinguishes a proven ceiling breach from a bucket straddling the ceiling.
+func qualifyQueryLatency(
+	before, after *query.Profile,
+	completed uint64,
+	policy *Policy,
+) (observations.Bounds, Reason) {
+	oldLatency, latency := before.Latency(), after.Latency()
+	delta, valid := latency.Delta(&oldLatency)
+	bounds, known := delta.Quantile(latencyPercentile)
+	if !valid || !known || bounds.Count != completed {
+		return observations.Bounds{}, reasonQueryIncomplete
+	}
+
+	if bounds.Upper <= float64(policy.QueryP95) {
+		return bounds, reasonQualified
+	}
+
+	if bounds.Lower >= float64(policy.QueryP95) {
+		return bounds, reasonQueryBudget
+	}
+
+	return bounds, reasonQueryUncertain
 }
 
 // qualifyHeadroom checks current bounds and resources, not the owner's probe/return reservation.
