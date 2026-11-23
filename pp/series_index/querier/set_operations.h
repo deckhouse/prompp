@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <span>
 #include <vector>
 
 #include "bare_bones/preprocess.h"
@@ -14,16 +15,67 @@ using SeriesIdSpan = std::span<uint32_t>;
 
 class MatchesMerger {
  public:
-  SeriesIdSpan merge(const Selector<SeriesIdSequenceSnapshot>::Matcher::Matches& matches, uint32_t* memory) noexcept {
-    merge_iterators_.clear();
+  using Matches = Selector<SeriesIdSequenceSnapshot>::Matcher::Matches;
+
+  SeriesIdSpan merge(const Matches& matches, uint32_t* memory) noexcept {
+    auto* output = memory;
+    uint32_t previous = PromPP::Primitives::kInvalidLabelSetID;
+    visit(matches, [&](uint32_t id) {
+      if (id != previous) {
+        *output++ = id;
+        previous = id;
+      }
+      return true;
+    });
+    return {memory, output};
+  }
+
+  // Visit IDs in ascending order, including duplicates. A false result ends traversal.
+  template <class Visitor>
+  void visit(const Matches& matches, Visitor&& visitor) noexcept {
+    if (matches.size() == 2) {
+      visit_pair(matches, visitor);
+      return;
+    }
 
     make_heap(matches);
-    const auto end = merge(memory);
-
-    return {memory, static_cast<size_t>(end - memory)};
+    while (!merge_iterators_.empty() && visitor(*merge_iterators_.front())) {
+      if (++merge_iterators_.front() == SeriesIdSequenceSnapshot::end()) {
+        std::ranges::pop_heap(merge_iterators_, greater_);
+        merge_iterators_.pop_back();
+      } else {
+        sift_down_root();
+      }
+    }
   }
 
  private:
+  template <class Visitor>
+  static void visit_pair(const Matches& matches, const Visitor& visitor) noexcept {
+    auto left = matches[0].begin();
+    auto right = matches[1].begin();
+    const auto end = SeriesIdSequenceSnapshot::end();
+
+    while (left != end && right != end) {
+      if (*left <= *right) {
+        if (!visitor(*left)) {
+          return;
+        }
+        ++left;
+      } else {
+        if (!visitor(*right)) {
+          return;
+        }
+        ++right;
+      }
+    }
+    for (auto it = left != end ? left : right; it != end; ++it) {
+      if (!visitor(*it)) {
+        break;
+      }
+    }
+  }
+
   [[no_unique_address]] struct IteratorGreaterByValue {
     PROMPP(inline) bool operator()(const SeriesIdSequenceSnapshot::Iterator& lhs, const SeriesIdSequenceSnapshot::Iterator& rhs) const noexcept {
       return *lhs > *rhs;
@@ -32,7 +84,8 @@ class MatchesMerger {
 
   std::vector<SeriesIdSequenceSnapshot::Iterator> merge_iterators_;
 
-  PROMPP(inline) void make_heap(const Selector<SeriesIdSequenceSnapshot>::Matcher::Matches& matches) {
+  PROMPP(inline) void make_heap(const Matches& matches) {
+    merge_iterators_.clear();
     merge_iterators_.reserve(matches.size());
     for (const auto& label_value_match : matches) {
       if (!label_value_match.empty()) {
@@ -41,25 +94,6 @@ class MatchesMerger {
     }
 
     std::ranges::make_heap(merge_iterators_, greater_);
-  }
-
-  PROMPP(inline) const uint32_t* merge(uint32_t* memory) {
-    uint32_t previous_series_id = PromPP::Primitives::kInvalidLabelSetID;
-    while (!merge_iterators_.empty()) {
-      if (const auto value = *merge_iterators_.front(); value != previous_series_id) {
-        *memory++ = value;
-        previous_series_id = value;
-      }
-
-      if (auto& next = merge_iterators_.front(); ++next == SeriesIdSequenceSnapshot::end()) {
-        std::ranges::pop_heap(merge_iterators_, greater_);
-        merge_iterators_.pop_back();
-      } else {
-        sift_down_root();
-      }
-    }
-
-    return memory;
   }
 
   PROMPP(inline) void sift_down_root() noexcept {
@@ -84,19 +118,87 @@ class MatchesMerger {
   }
 };
 
-class SetIntersecter {
+class SetFilter {
  public:
-  template <class Set2>
-  static PROMPP(inline) SeriesIdSpan intersect(SeriesIdSpan set1, const Set2& set2) {
-    return {set1.begin(), std::ranges::set_intersection(set1, set2, set1.begin()).out};
-  }
-};
+  template <bool kKeepMatches, class Posting>
+  static PROMPP(inline) SeriesIdSpan filter(SeriesIdSpan ids, const Posting& posting) {
+    if (ids.empty()) {
+      return ids;
+    }
 
-class SetSubstractor {
- public:
-  template <class Set2>
-  static PROMPP(inline) SeriesIdSpan substract(SeriesIdSpan set1, const Set2& set2) {
-    return {set1.begin(), std::ranges::set_difference(set1, set2, set1.begin()).out};
+    auto read = ids.begin();
+    auto write = read;
+    const auto end = ids.end();
+    auto right = posting.begin();
+    const auto right_end = posting.end();
+    while (read != end && right != right_end) {
+      const auto left_id = *read;
+      const auto right_id = *right;
+      if (left_id < right_id) {
+        if constexpr (!kKeepMatches) {
+          *write++ = left_id;
+        }
+        ++read;
+      } else if (right_id < left_id) {
+        if constexpr (requires { right.skip_to(left_id); }) {
+          right.skip_to(left_id);
+        } else {
+          ++right;
+        }
+      } else {
+        if constexpr (kKeepMatches) {
+          *write++ = left_id;
+        }
+        ++read;
+        ++right;
+      }
+    }
+    return retained_prefix<kKeepMatches>(ids, read, write);
+  }
+
+  template <bool kKeepMatches>
+  static SeriesIdSpan filter(SeriesIdSpan ids, MatchesMerger& merger, const MatchesMerger::Matches& matches) {
+    return filter_with<kKeepMatches>(ids, [&](const auto& visit) { merger.visit(matches, visit); });
+  }
+
+ private:
+  // The left range contains strictly increasing IDs. The right stream is nondecreasing.
+  // Write only to the consumed part of the left range and return its retained prefix.
+  template <bool kKeepMatches, class Feed>
+  static PROMPP(inline) SeriesIdSpan filter_with(SeriesIdSpan ids, const Feed& feed) {
+    if (ids.empty()) {
+      return ids;
+    }
+
+    auto read = ids.begin();
+    auto write = read;
+    const auto end = ids.end();
+    feed([&](uint32_t right) {
+      while (read != end && *read < right) {
+        if constexpr (!kKeepMatches) {
+          *write++ = *read;
+        }
+        ++read;
+      }
+
+      if (read != end && *read == right) {
+        if constexpr (kKeepMatches) {
+          *write++ = *read;
+        }
+        ++read;
+      }
+      return read != end;
+    });
+
+    return retained_prefix<kKeepMatches>(ids, read, write);
+  }
+
+  template <bool kKeepMatches>
+  static PROMPP(inline) SeriesIdSpan retained_prefix(SeriesIdSpan ids, SeriesIdSpan::iterator read, SeriesIdSpan::iterator write) {
+    if constexpr (!kKeepMatches) {
+      write = write == read ? ids.end() : std::copy(read, ids.end(), write);
+    }
+    return ids.first(static_cast<size_t>(write - ids.begin()));
   }
 };
 

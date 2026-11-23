@@ -33,14 +33,14 @@ class SelectorQuerier {
   template <class LabelMatchers>
   [[nodiscard]] PROMPP(inline) QuerierStatus query(const LabelMatchers& label_matchers, Selector& selector) {
     const auto status = query_impl(label_matchers, selector);
-    excluded_value_ids_ = {};
+    value_ids_ = {};
     return status;
   }
 
  private:
   const TrieIndex& index_;
   const MatchResolver& match_resolver_;
-  BareBones::Vector<uint32_t> excluded_value_ids_;
+  BareBones::Vector<uint32_t> value_ids_;
 
   template <class LabelMatchers>
   [[nodiscard]] QuerierStatus query_impl(const LabelMatchers& label_matchers, Selector& selector) {
@@ -244,17 +244,19 @@ class SelectorQuerier {
     }
   }
 
-  PROMPP(inline) PromPP::Prometheus::MatchStatus regexp_search(const regexp::RegexpPtr& regexp,
-                                                                        uint32_t label_name_id,
-                                                                        Selector::Matcher& matcher) noexcept {
+  PromPP::Prometheus::MatchStatus regexp_search(const regexp::RegexpPtr& regexp, uint32_t label_name_id, Selector::Matcher& matcher) noexcept {
+    const auto status = collect_regexp_value_ids(regexp, *index_.values_trie(label_name_id));
     const auto value_resolver = match_resolver_.value_resolver(label_name_id);
-    typename TrieIndex::Trie::MatchesList matches_list(matcher.matches, value_resolver);
-    return regexp::RegexpSearcher<typename TrieIndex::Trie, decltype(matches_list)>(matches_list).search(*index_.values_trie(label_name_id), regexp);
+    matcher.matches.reserve(value_ids_.size());
+    for (const auto value_id : value_ids_) {
+      matcher.matches.emplace_back(value_resolver(value_id));
+    }
+    return status;
   }
 
-  PromPP::Prometheus::MatchStatus regexp_search_with_excludes(const regexp::RegexpPtr& regexp, uint32_t label_name_id, Selector::Matcher& matcher) noexcept {
+  PromPP::Prometheus::MatchStatus regexp_search_with_excludes(const regexp::RegexpPtr& regexp, uint32_t label_name_id, Selector::Matcher& matcher) {
     const auto& values_trie = *index_.values_trie(label_name_id);
-    const auto status = regexp_search_excludes(regexp, values_trie);
+    const auto status = collect_regexp_value_ids(regexp, values_trie, true);
     if (status == MatchStatus::kEmptyMatch) {
       return status;
     }
@@ -263,21 +265,28 @@ class SelectorQuerier {
     return status;
   }
 
-  PROMPP(inline) PromPP::Prometheus::MatchStatus regexp_search_excludes(const regexp::RegexpPtr& regexp, const auto& values_trie) noexcept {
-    excluded_value_ids_.clear();
+  PromPP::Prometheus::MatchStatus collect_regexp_value_ids(const regexp::RegexpPtr& regexp, const auto& values_trie, bool ordered = false) noexcept {
+    value_ids_.clear();
+    const ValueMatchIdResolver id_resolver;
+    typename TrieIndex::Trie::MatchesList matches_list(value_ids_, id_resolver);
+    regexp::RegexpSearcher<typename TrieIndex::Trie, decltype(matches_list)> searcher(matches_list);
+    const auto status = searcher.search(values_trie, regexp);
 
-    ValueMatchIdResolver value_id_resolver;
-    typename TrieIndex::Trie::MatchesList matches_list(excluded_value_ids_, value_id_resolver);
-    return regexp::RegexpSearcher<typename TrieIndex::Trie, decltype(matches_list)>(matches_list).search(values_trie, regexp);
+    // Several regex alternatives can find the same value. Capture its posting once.
+    if (ordered || searcher.visited_alternatives()) {
+      std::ranges::sort(value_ids_);
+      const auto duplicates = std::ranges::unique(value_ids_);
+      value_ids_.resize(duplicates.begin() - value_ids_.begin());
+    }
+    return status;
   }
 
   void fill_matcher_without_excludes(uint32_t values_trie_count, const auto& value_resolver, Selector::Matcher::Matches& matches) {
-    std::ranges::sort(excluded_value_ids_);
-
-    matches.reserve(values_trie_count);
+    assert(value_ids_.size() <= values_trie_count);
+    matches.reserve(values_trie_count - value_ids_.size());
 
     uint32_t value_id = 0;
-    for (const auto excluded_value_id : excluded_value_ids_) {
+    for (const auto excluded_value_id : value_ids_) {
       for (; value_id < excluded_value_id; ++value_id) {
         matches.emplace_back(value_resolver(value_id));
       }
@@ -287,10 +296,6 @@ class SelectorQuerier {
 
     for (; value_id < values_trie_count; ++value_id) {
       matches.emplace_back(value_resolver(value_id));
-    }
-
-    if (matches.empty()) [[unlikely]] {
-      matches.shrink_to_fit();
     }
   }
 };

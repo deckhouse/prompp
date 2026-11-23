@@ -13,14 +13,14 @@ using series_index::SeriesIdSequenceSnapshot;
 using series_index::querier::MatchesMerger;
 using series_index::querier::Selector;
 using series_index::querier::SeriesIdSpan;
-using series_index::querier::SetSubstractor;
+using series_index::querier::SetFilter;
 
 struct MatchesMergerCase {
   std::vector<std::vector<uint32_t>> matches;
   std::vector<uint32_t> expected;
 };
 
-class MatchesMergerFixture : public testing::TestWithParam<MatchesMergerCase> {
+class PostingSequencesFixture : public testing::Test {
  protected:
   Selector<SeriesIdSequenceSnapshot>::Matcher::Matches make_matches(const std::vector<std::vector<uint32_t>>& raw_matches) {
     Selector<SeriesIdSequenceSnapshot>::Matcher::Matches matches;
@@ -40,6 +40,8 @@ class MatchesMergerFixture : public testing::TestWithParam<MatchesMergerCase> {
  private:
   std::vector<SeriesIdSequence> sequences_;
 };
+
+class MatchesMergerFixture : public PostingSequencesFixture, public testing::WithParamInterface<MatchesMergerCase> {};
 
 TEST_P(MatchesMergerFixture, Test) {
   // Arrange
@@ -78,32 +80,64 @@ INSTANTIATE_TEST_SUITE_P(
                     MatchesMergerCase{.matches = {{9}, {3}, {6}, {1}, {8}, {2}, {5}, {0}, {7}, {4}}, .expected = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}},
                     MatchesMergerCase{.matches = {{0, 4, 8, 12}, {2, 4, 6, 8}, {1, 4, 7, 12}, {3, 4, 5, 12}}, .expected = {0, 1, 2, 3, 4, 5, 6, 7, 8, 12}}));
 
-struct SetSubstracterCase {
+struct SetDifferenceCase {
   std::vector<uint32_t> set1;
   std::vector<uint32_t> set2;
   std::vector<uint32_t> expected;
 };
 
-class SetSubstractorFixture : public testing::TestWithParam<SetSubstracterCase> {};
+class SetDifferenceFixture : public testing::TestWithParam<SetDifferenceCase> {};
 
-TEST_P(SetSubstractorFixture, Test) {
+TEST_P(SetDifferenceFixture, Test) {
   // Arrange
   auto set1 = GetParam().set1;
 
   // Act
-  auto result = SetSubstractor::substract(SeriesIdSpan(set1.data(), set1.size()), GetParam().set2);
+  auto result = SetFilter::filter<false>(SeriesIdSpan(set1.data(), set1.size()), GetParam().set2);
 
   // Assert
   EXPECT_TRUE(std::ranges::equal(GetParam().expected, result));
 }
 
 INSTANTIATE_TEST_SUITE_P(TestCases,
-                         SetSubstractorFixture,
-                         testing::Values(SetSubstracterCase{.set1 = {}, .set2 = {0, 1, 2}, .expected = {}},
-                                         SetSubstracterCase{.set1 = {0, 1, 2, 3}, .set2 = {}, .expected = {0, 1, 2, 3}},
-                                         SetSubstracterCase{.set1 = {0, 1, 2, 3}, .set2 = {4}, .expected = {0, 1, 2, 3}},
-                                         SetSubstracterCase{.set1 = {0, 1, 2, 3}, .set2 = {0, 1, 2, 3}, .expected = {}},
-                                         SetSubstracterCase{.set1 = {0, 1, 2, 3}, .set2 = {0, 1, 2, 3}, .expected = {}},
-                                         SetSubstracterCase{.set1 = {5, 6, 7}, .set2 = {0, 1, 2, 3, 4, 5}, .expected = {6, 7}}));
+                         SetDifferenceFixture,
+                         testing::Values(SetDifferenceCase{.set1 = {}, .set2 = {0, 1, 2}, .expected = {}},
+                                         SetDifferenceCase{.set1 = {0, 1, 2, 3}, .set2 = {}, .expected = {0, 1, 2, 3}},
+                                         SetDifferenceCase{.set1 = {0, 1, 2, 3}, .set2 = {4}, .expected = {0, 1, 2, 3}},
+                                         SetDifferenceCase{.set1 = {0, 1, 2, 3}, .set2 = {0, 1, 2, 3}, .expected = {}},
+                                         SetDifferenceCase{.set1 = {0, 1, 2, 3}, .set2 = {0, 1, 2, 3}, .expected = {}},
+                                         SetDifferenceCase{.set1 = {5, 6, 7}, .set2 = {0, 1, 2, 3, 4, 5}, .expected = {6, 7}}));
+
+TEST(SetFilterTest, IntersectCompactsIntoInput) {
+  // Arrange
+  std::vector<uint32_t> candidates{0, 2, 4, 6, 8, 10};
+  const std::vector<uint32_t> posting{1, 2, 8, 11};
+  const std::vector<uint32_t> expected{2, 8};
+
+  // Act
+  const auto result = SetFilter::filter<true>(SeriesIdSpan(candidates), posting);
+
+  // Assert
+  EXPECT_EQ(candidates.data(), result.data());
+  EXPECT_TRUE(std::ranges::equal(expected, result));
+}
+
+TEST_F(PostingSequencesFixture, FilterByUnion) {
+  // Arrange
+  const auto matches = make_matches({{2, 4, 7}, {4, 6, 8}});
+  std::vector<uint32_t> retained{0, 2, 4, 6, 8, 10};
+  auto removed = retained;
+  const std::vector<uint32_t> expected_retained{2, 4, 6, 8};
+  const std::vector<uint32_t> expected_removed{0, 10};
+  MatchesMerger merger;
+
+  // Act
+  const auto intersection = SetFilter::filter<true>(SeriesIdSpan(retained), merger, matches);
+  const auto difference = SetFilter::filter<false>(SeriesIdSpan(removed), merger, matches);
+
+  // Assert
+  EXPECT_TRUE(std::ranges::equal(expected_retained, intersection));
+  EXPECT_TRUE(std::ranges::equal(expected_removed, difference));
+}
 
 }  // namespace

@@ -1,8 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
+#include <limits>
 
-#include "bare_bones/algorithm.h"
 #include "bare_bones/preprocess.h"
 #include "selector.h"
 #include "selector_querier.h"
@@ -85,122 +86,96 @@ class Querier {
   }
 
   [[nodiscard]] QuerierResult query(Selector& selector) {
-    QuerierResult result;
-    MemoryPool memory_pool(fill_matchers_cardinality(selector));
-    sort_matchers(selector);
+    for (auto& matcher : selector.matchers) {
+      if (matcher.is_positive()) {
+        matcher.cardinality = get_cardinality(matcher);
+      }
+    }
+    std::ranges::sort(selector.matchers, MatchersComparatorByTypeAndCardinality{});
 
-    auto result_set = resolve_positive_matcher(selector.matchers[0], memory_pool.merge1);
-    for (auto it = std::next(selector.matchers.begin()); it != selector.matchers.end(); ++it) {
-      process_matcher(*it, memory_pool, result_set);
+    QuerierResult result;
+    const auto& first = selector.matchers[0];
+    if (first.cardinality == 0) {
+      return result;
     }
 
-    result.set_series_id_list(memory_pool.release_container_for_merge(result_set.size()));
+    SeriesIdContainer buffer(first.cardinality);
+    auto ids = materialize(first, buffer.data());
+    assert(ids.size() == first.cardinality);
+    for (auto it = std::next(selector.matchers.begin()); it != selector.matchers.end(); ++it) {
+      if (it->is_positive()) {
+        ids = filter<true>(ids, *it);
+      } else if (it->is_negative()) {
+        ids = filter<false>(ids, *it);
+      }
+
+      if (ids.empty()) {
+        return result;
+      }
+    }
+
+    if (ids.size() < buffer.size()) {
+      buffer.resize(ids.size());
+      buffer.shrink_to_fit();
+    }
+    result.set_series_id_list(std::move(buffer));
     return result;
   }
 
  private:
-  class MemoryPool {
-    SeriesIdContainer merge_container1_;
-
-   public:
-    uint32_t* merge1{};
-    uint32_t* merge2{};
-
-    explicit MemoryPool(uint32_t cardinality)
-        : merge_container1_(static_cast<size_t>(cardinality) * 2), merge1(merge_container1_.data()), merge2(merge_container1_.data() + cardinality) {}
-
-    PROMPP(inline) SeriesIdContainer&& release_container_for_merge(uint32_t size) {
-      merge_container1_.resize(size);
-      merge_container1_.shrink_to_fit();
-      return std::move(merge_container1_);
-    }
-  };
-
   MatchesMerger matches_merger_;
 
-  static PROMPP(inline) void sort_matchers(Selector& selector) noexcept {
-    std::ranges::sort(selector.matchers, MatchersComparatorByTypeAndCardinality{});
-  }
-
-  [[nodiscard]] PROMPP(inline) Cardinality fill_matchers_cardinality(Selector& selector) const noexcept {
-    Cardinality max_cardinality{};
-    for (auto& matcher : selector.matchers) {
-      if (matcher.is_positive()) {
-        matcher.cardinality = get_cardinality(matcher);
-        max_cardinality = std::max(max_cardinality, matcher.cardinality);
-      }
-    }
-
-    return max_cardinality;
-  }
-
-  [[nodiscard]] PROMPP(inline) Cardinality get_cardinality(const Selector::Matcher& matcher) const noexcept {
+  [[nodiscard]] static PROMPP(inline) Cardinality get_cardinality(const Selector::Matcher& matcher) noexcept {
     if (matcher.status == PromPP::Prometheus::MatchStatus::kAllMatch) {
       return matcher.label_name_match.count();
     }
 
-    return BareBones::accumulate(matcher.matches, 0U, [](uint32_t cardinality, const SeriesIdSequenceSnapshot& value_match) PROMPP(lambda_inline) {
-      return cardinality + value_match.count();
-    });
-  }
-
-  PROMPP(inline) void process_matcher(const Selector::Matcher& matcher, MemoryPool& memory_pool, SeriesIdSpan& result_set) {
-    if (matcher.is_positive()) {
-      process_positive_matcher(matcher, memory_pool, result_set);
-    } else if (matcher.is_negative()) {
-      process_negative_matcher(matcher, result_set);
+    // Each posting belongs to a distinct value of the same label. A series has one value for that label.
+    uint64_t count = 0;
+    for (const auto& posting : matcher.matches) {
+      count += posting.count();
     }
+    assert(count <= std::numeric_limits<Cardinality>::max());
+    return static_cast<Cardinality>(count);
   }
 
-  PROMPP(inline) void process_positive_matcher(const Selector::Matcher& matcher, MemoryPool& memory_pool, SeriesIdSpan& result_set) {
-    if (matcher.status == PromPP::Prometheus::MatchStatus::kAllMatch) {
-      result_set = SetIntersecter::intersect(result_set, matcher.label_name_match);
-    } else {
-      result_set = SetIntersecter::intersect(result_set, resolve_positive_matcher(matcher, memory_pool.merge2));
-    }
-  }
-
-  static PROMPP(inline) void process_negative_matcher(const Selector::Matcher& matcher, SeriesIdSpan& result_set) {
-    if (matcher.status == PromPP::Prometheus::MatchStatus::kAllMatch) {
-      result_set = SetSubstractor::substract(result_set, matcher.label_name_match);
-    } else if (matcher.status == PromPP::Prometheus::MatchStatus::kPartialMatch) {
-      result_set = substract_sequences(result_set, matcher);
-    }
-  }
-
-  SeriesIdSpan resolve_positive_matcher(const Selector::Matcher& matcher, uint32_t*& memory) {
+  template <bool kKeepMatches>
+  PROMPP(inline) SeriesIdSpan filter(SeriesIdSpan ids, const Selector::Matcher& matcher) {
     using enum PromPP::Prometheus::MatchStatus;
-
     if (matcher.status == kAllMatch) {
-      return resolve_all_match_matcher(matcher, memory);
+      return SetFilter::filter<kKeepMatches>(ids, matcher.label_name_match);
     }
-
-    return resolve_partial_match_matcher(matcher, memory);
-  }
-
-  static PROMPP(inline) SeriesIdSpan resolve_all_match_matcher(const Selector::Matcher& matcher, uint32_t* memory) {
-    return decode_sequence(matcher.label_name_match, memory);
-  }
-
-  PROMPP(inline) SeriesIdSpan resolve_partial_match_matcher(const Selector::Matcher& matcher, uint32_t* memory) noexcept {
+    if (matcher.status != kPartialMatch) {
+      return ids;
+    }
     if (matcher.matches.size() == 1) {
-      return decode_sequence(matcher.matches[0], memory);
+      return SetFilter::filter<kKeepMatches>(ids, matcher.matches[0]);
     }
-
-    return matches_merger_.merge(matcher.matches, memory);
+    if constexpr (kKeepMatches) {
+      return SetFilter::filter<true>(ids, matches_merger_, matcher.matches);
+    } else {
+      for (const auto& posting : matcher.matches) {
+        ids = SetFilter::filter<false>(ids, posting);
+        if (ids.empty()) {
+          break;
+        }
+      }
+      return ids;
+    }
   }
 
-  static PROMPP(inline) SeriesIdSpan decode_sequence(const SeriesIdSequenceSnapshot& sequence, uint32_t* memory) {
-    std::ranges::copy(sequence, memory);
-    return {memory, sequence.count()};
+  SeriesIdSpan materialize(const Selector::Matcher& matcher, uint32_t* output) {
+    if (matcher.status == PromPP::Prometheus::MatchStatus::kAllMatch) {
+      return decode_sequence(matcher.label_name_match, output);
+    }
+    if (matcher.matches.size() == 1) {
+      return decode_sequence(matcher.matches[0], output);
+    }
+    return matches_merger_.merge(matcher.matches, output);
   }
 
-  [[nodiscard]] static PROMPP(inline) SeriesIdSpan substract_sequences(SeriesIdSpan result_set, const Selector::Matcher& matcher) {
-    for (const auto& value_match : matcher.matches) {
-      result_set = SetSubstractor::substract(result_set, value_match);
-    }
-
-    return result_set;
+  static PROMPP(inline) SeriesIdSpan decode_sequence(const SeriesIdSequenceSnapshot& sequence, uint32_t* output) {
+    return {output, std::ranges::copy(sequence, output).out};
   }
 };
 
