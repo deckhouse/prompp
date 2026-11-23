@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <iterator>
 #include <limits>
 #include <type_traits>
@@ -86,6 +87,14 @@ class RLEBackend {
     value_type count_ = 0;
     value_type last_;
     bool decoding_from_encoder_buffer_ = false;
+
+   protected:
+    [[nodiscard]] PROMPP(inline) value_type repetitions_left() const noexcept { return count_; }
+
+    PROMPP(inline) void skip_repetitions(value_type n) noexcept {
+      assert(n <= count_);
+      count_ -= n;
+    }
 
    public:
     template <std::input_iterator IteratorType, class IteratorSentinelType>
@@ -235,6 +244,47 @@ class DeltaTransform {
     PROMPP(inline) void next(IteratorType& begin, const IteratorSentinelType& end, const Encoder& encoder) noexcept {
       last_ += Base::decode(begin, end, encoder);
       Base::next(begin, end, encoder);
+    }
+
+    // Advance to the first value at least target or consume the caller's remaining count.
+    template <uint32_t kGroups, class Iterator, class Sentinel>
+      requires requires(Decoder& decoder, value_type n) {
+        decoder.repetitions_left();
+        decoder.skip_repetitions(n);
+      }
+    PROMPP(inline) value_type skip_to(Iterator& begin, const Sentinel& end, const Encoder& encoder, value_type target, value_type remaining) noexcept {
+      value_type advanced = 0;
+      while (advanced < remaining) {
+        const auto delta = Base::decode(begin, end, encoder);
+        const auto current = last_ + delta;
+        if (current >= target) {
+          break;
+        }
+
+        const auto distance = target - current;
+        const auto repetitions = std::min(Base::repetitions_left(), static_cast<value_type>(remaining - advanced));
+        if (repetitions != 0 && distance > delta) {
+          const auto steps = delta == 0 ? repetitions : std::min(repetitions, static_cast<value_type>(1 + (distance - 1) / delta));
+          last_ += steps * delta;
+          Base::skip_repetitions(steps);
+          advanced += steps;
+          if (advanced == remaining || last_ + delta >= target) {
+            break;
+          }
+        }
+
+        if constexpr (requires { begin.template skip_byte_zero_pairs<kGroups>(target, remaining); }) {
+          if (Base::repetitions_left() == 0) {
+            const auto limit = target - (last_ + delta);
+            const auto [skipped, sum] = begin.template skip_byte_zero_pairs<kGroups>(limit, remaining - advanced - 1);
+            last_ += sum;
+            advanced += skipped;
+          }
+        }
+        next(begin, end, encoder);
+        ++advanced;
+      }
+      return advanced;
     }
   };
 };
@@ -472,6 +522,13 @@ class EncodedSequence {
       Iterator retval = *this;
       ++(*this);
       return retval;
+    }
+
+    template <uint32_t kGroups>
+    PROMPP(inline) value_type skip_to(value_type target, value_type remaining) noexcept
+      requires requires(Iterator& it) { it.decoder_.template skip_to<kGroups>(it.begin_, it.end_, *it.encoder_, target, remaining); }
+    {
+      return decoder_.template skip_to<kGroups>(begin_, end_, *encoder_, target, remaining);
     }
 
     PROMPP(inline) bool operator==(const IteratorSentinel&) const noexcept { return decoder_.is_finished(begin_, end_, *encoder_); }

@@ -892,6 +892,42 @@ class CompactSequence {
     PROMPP(inline) bool operator==(const DecodeIteratorSentinel&) const noexcept { return offset_ == size_; }
 
     PROMPP(inline) value_type operator*() const noexcept { return Codec::decode(length_and_mask_, data_iterator_); }
+
+    template <uint32_t kGroups>
+    PROMPP(inline) std::pair<uint32_t, uint32_t> skip_byte_zero_pairs(uint32_t limit, uint32_t pairs) noexcept
+      requires(kPreAllocationElementsCount == 8 && std::same_as<Codec, Codec0124>)
+    {
+      if (limit <= 4 || offset_ % 8 != 0) {
+        return {};
+      }
+
+      const auto groups = std::min({kGroups, pairs / 4, (size_ - offset_) / 8});
+      std::array<uint32_t, kGroups> sums;
+      uint32_t read = 0;
+      for (; read < groups; ++read) {
+        const auto* group = key_iterator_ + 6 * read;
+        if (group[0] != 0x11 || group[1] != 0x11) {
+          break;
+        }
+        uint32_t data;
+        std::memcpy(&data, group + 2, sizeof(data));
+        const auto lanes = (data & 0x00FF00FFU) + ((data >> 8) & 0x00FF00FFU);
+        sums[read] = (lanes & 0xFFFFU) + (lanes >> 16);
+      }
+
+      uint32_t sum = 0;
+      uint32_t skipped = 0;
+      for (; skipped < read && sums[skipped] < limit - sum; ++skipped) {
+        sum += sums[skipped];
+      }
+      if (skipped != 0) {
+        offset_ += 8 * skipped;
+        key_iterator_ += 6 * skipped;
+        data_iterator_ = key_iterator_ + kMaxKeySize;
+        length_and_mask_ = Codec::get_length_and_mask(offset_ == size_ ? 0 : (*key_iterator_ & 0x03));
+      }
+      return {4 * skipped, sum};
+    }
   };
 
   using iterator = DecodeIterator;

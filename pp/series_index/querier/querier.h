@@ -152,6 +152,9 @@ class Querier {
       return SetFilter::filter<kKeepMatches>(ids, matcher.matches[0]);
     }
     if constexpr (kKeepMatches) {
+      if (matcher.matches.size() > 2 && matcher.cardinality / kMinPostingToCandidateRatioForSeek >= ids.size()) {
+        return matches_merger_.intersect(ids, matcher.matches);
+      }
       return SetFilter::filter<true>(ids, matches_merger_, matcher.matches);
     } else {
       for (const auto& posting : matcher.matches) {

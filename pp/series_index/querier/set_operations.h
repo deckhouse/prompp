@@ -13,6 +13,8 @@ namespace series_index::querier {
 
 using SeriesIdSpan = std::span<uint32_t>;
 
+inline constexpr uint32_t kMinPostingToCandidateRatioForSeek = 8;
+
 class MatchesMerger {
  public:
   using Matches = Selector<SeriesIdSequenceSnapshot>::Matcher::Matches;
@@ -47,6 +49,43 @@ class MatchesMerger {
         sift_down_root();
       }
     }
+  }
+
+  SeriesIdSpan intersect(SeriesIdSpan ids, const Matches& matches) {
+    if (ids.empty()) {
+      return ids;
+    }
+    make_heap(matches);
+    auto read = ids.begin();
+    auto write = read;
+    const auto end = ids.end();
+    const auto last = ids.back();
+    while (read != end && !merge_iterators_.empty()) {
+      auto& cursor = merge_iterators_.front();
+      const auto id = *cursor;
+      if (id > last) {
+        break;
+      }
+
+      if (*read < id) {
+        ++read;
+        continue;
+      }
+      if (id == *read) {
+        *write++ = *read++;
+        ++cursor;
+      } else {
+        cursor.skip_to(*read);
+      }
+
+      if (cursor == SeriesIdSequenceSnapshot::end()) {
+        std::ranges::pop_heap(merge_iterators_, greater_);
+        merge_iterators_.pop_back();
+      } else {
+        sift_down_root();
+      }
+    }
+    return ids.first(static_cast<size_t>(write - ids.begin()));
   }
 
  private:
@@ -126,6 +165,25 @@ class SetFilter {
       return ids;
     }
 
+    if constexpr (requires {
+                    posting.count();
+                    posting.begin().skip_to(uint32_t{});
+                  }) {
+      if (posting.count() / kMinPostingToCandidateRatioForSeek >= ids.size()) {
+        return filter_posting<kKeepMatches, true>(ids, posting);
+      }
+    }
+    return filter_posting<kKeepMatches, false>(ids, posting);
+  }
+
+  template <bool kKeepMatches>
+  static SeriesIdSpan filter(SeriesIdSpan ids, MatchesMerger& merger, const MatchesMerger::Matches& matches) {
+    return filter_with<kKeepMatches>(ids, [&](const auto& visit) { merger.visit(matches, visit); });
+  }
+
+ private:
+  template <bool kKeepMatches, bool kSeek, class Posting>
+  static PROMPP(inline) SeriesIdSpan filter_posting(SeriesIdSpan ids, const Posting& posting) {
     auto read = ids.begin();
     auto write = read;
     const auto end = ids.end();
@@ -140,7 +198,7 @@ class SetFilter {
         }
         ++read;
       } else if (right_id < left_id) {
-        if constexpr (requires { right.skip_to(left_id); }) {
+        if constexpr (kSeek) {
           right.skip_to(left_id);
         } else {
           ++right;
@@ -156,12 +214,6 @@ class SetFilter {
     return retained_prefix<kKeepMatches>(ids, read, write);
   }
 
-  template <bool kKeepMatches>
-  static SeriesIdSpan filter(SeriesIdSpan ids, MatchesMerger& merger, const MatchesMerger::Matches& matches) {
-    return filter_with<kKeepMatches>(ids, [&](const auto& visit) { merger.visit(matches, visit); });
-  }
-
- private:
   // The left range contains strictly increasing IDs. The right stream is nondecreasing.
   // Write only to the consumed part of the left range and return its retained prefix.
   template <bool kKeepMatches, class Feed>
