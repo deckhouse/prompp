@@ -28,7 +28,9 @@ class SelectorQuerier {
 
   static constexpr auto kInvalidLabelNameId = std::numeric_limits<uint32_t>::max();
 
-  explicit SelectorQuerier(const TrieIndex& index, const MatchResolver& match_resolver) : index_(index), match_resolver_(match_resolver) {}
+  // Enable label reads when row and posting symbols share the same IDs.
+  explicit SelectorQuerier(const TrieIndex& index, const MatchResolver& match_resolver, bool read_label_values = false)
+      : index_(index), match_resolver_(match_resolver), read_label_values_(read_label_values) {}
 
   template <class LabelMatchers>
   [[nodiscard]] PROMPP(inline) QuerierStatus query(const LabelMatchers& label_matchers, Selector& selector) {
@@ -40,6 +42,7 @@ class SelectorQuerier {
  private:
   const TrieIndex& index_;
   const MatchResolver& match_resolver_;
+  bool read_label_values_;
   BareBones::Vector<uint32_t> value_ids_;
 
   template <class LabelMatchers>
@@ -51,7 +54,7 @@ class SelectorQuerier {
       matcher.type = label_matcher.type;
 
       if (matcher.is_positive()) {
-        if (auto status = query(label_matcher, matcher, selector.matchers); status != QuerierStatus::kMatch) {
+        if (auto status = query(label_matcher, matcher, selector); status != QuerierStatus::kMatch) {
           return status;
         }
       }
@@ -63,7 +66,7 @@ class SelectorQuerier {
       auto& matcher = selector.matchers[i];
 
       if (matcher.is_negative() && matcher.status == MatchStatus::kUnknown) {
-        if (auto status = query(label_matcher, matcher, selector.matchers); status != QuerierStatus::kMatch && status != QuerierStatus::kNoMatch) {
+        if (auto status = query(label_matcher, matcher, selector); status != QuerierStatus::kMatch && status != QuerierStatus::kNoMatch) {
           return status;
         }
 
@@ -81,8 +84,8 @@ class SelectorQuerier {
   }
 
   template <class LabelMatcher>
-  PROMPP(inline) QuerierStatus query(const LabelMatcher& label_matcher, Selector::Matcher& matcher, Selector::MatcherList& matchers) {
-    return query_values(label_matcher, get_values_trie(label_matcher, matcher), matcher, matchers);
+  PROMPP(inline) QuerierStatus query(const LabelMatcher& label_matcher, Selector::Matcher& matcher, Selector& selector) {
+    return query_values(label_matcher, get_values_trie(label_matcher, matcher), matcher, selector);
   }
 
   template <class LabelMatcher>
@@ -97,7 +100,7 @@ class SelectorQuerier {
   }
 
   template <class LabelMatcher>
-  QuerierStatus query_values(const LabelMatcher& label_matcher, uint32_t label_name_id, Selector::Matcher& matcher, Selector::MatcherList& matchers) {
+  QuerierStatus query_values(const LabelMatcher& label_matcher, uint32_t label_name_id, Selector::Matcher& matcher, Selector& selector) {
     if (label_matcher.value.empty()) {
       process_empty_matcher(matcher, label_name_id);
       return QuerierStatus::kMatch;
@@ -111,7 +114,7 @@ class SelectorQuerier {
 
       case MatcherType::kRegexpMatch:
       case MatcherType::kRegexpNotMatch: {
-        return query_values_by_regexp(label_matcher, label_name_id, matcher, matchers);
+        return query_values_by_regexp(label_matcher, label_name_id, matcher, selector);
       }
 
       default: {
@@ -160,7 +163,7 @@ class SelectorQuerier {
   }
 
   template <class LabelMatcher>
-  QuerierStatus query_values_by_regexp(const LabelMatcher& label_matcher, uint32_t label_name_id, Selector::Matcher& matcher, Selector::MatcherList& matchers) {
+  QuerierStatus query_values_by_regexp(const LabelMatcher& label_matcher, uint32_t label_name_id, Selector::Matcher& matcher, Selector& selector) {
     const auto regexp = regexp::RegexpParser::parse(static_cast<std::string_view>(label_matcher.value));
     switch (regexp::RegexpMatchAnalyzer::analyze(regexp.get())) {
       using enum regexp::RegexpMatchAnalyzer::Status;
@@ -188,24 +191,20 @@ class SelectorQuerier {
         }
 
         if (matcher.is_positive()) {
-          matcher.status =
-              regexp_search_with_excludes(regexp, label_name_id, matcher) == MatchStatus::kEmptyMatch ? MatchStatus::kAllMatch : MatchStatus::kPartialMatch;
-        } else {
-          matcher.status = regexp_search(regexp, label_name_id, matcher) == MatchStatus::kEmptyMatch ? MatchStatus::kAllMatch : MatchStatus::kPartialMatch;
+          query_accepting_missing_label(regexp, label_name_id, matcher, selector);
+          return QuerierStatus::kMatch;
         }
 
-        if (matcher.status == MatchStatus::kPartialMatch) {
-          if (matcher.is_positive()) {
-            matcher.invert();
-          } else {
-            matchers.emplace_back(typename Selector::Matcher{
-                .label_name_match = matcher.label_name_match,
-                .status = MatchStatus::kAllMatch,
-                .type = MatcherType::kRegexpMatch,
-            });
-          }
-        } else {
+        if (regexp_search(regexp, label_name_id, matcher) == MatchStatus::kEmptyMatch) {
+          matcher.status = MatchStatus::kAllMatch;
           matcher.invert();
+        } else {
+          matcher.status = MatchStatus::kPartialMatch;
+          selector.matchers.emplace_back(typename Selector::Matcher{
+              .label_name_match = matcher.label_name_match,
+              .status = MatchStatus::kAllMatch,
+              .type = MatcherType::kRegexpMatch,
+          });
         }
 
         return QuerierStatus::kMatch;
@@ -254,15 +253,25 @@ class SelectorQuerier {
     return status;
   }
 
-  PromPP::Prometheus::MatchStatus regexp_search_with_excludes(const regexp::RegexpPtr& regexp, uint32_t label_name_id, Selector::Matcher& matcher) {
-    const auto& values_trie = *index_.values_trie(label_name_id);
-    const auto status = collect_regexp_value_ids(regexp, values_trie, true);
-    if (status == MatchStatus::kEmptyMatch) {
-      return status;
+  void query_accepting_missing_label(const regexp::RegexpPtr& regexp, uint32_t name_id, Selector::Matcher& matcher, Selector& selector) {
+    const auto& values_trie = *index_.values_trie(name_id);
+    if (collect_regexp_value_ids(regexp, values_trie, true) == MatchStatus::kEmptyMatch) {
+      matcher.status = MatchStatus::kAllMatch;
+      matcher.invert();
+      return;
     }
 
-    fill_matcher_without_excludes(values_trie.count(), match_resolver_.value_resolver(label_name_id), matcher.matches);
-    return status;
+    if (read_label_values_) {
+      if (value_ids_.size() != values_trie.count()) {
+        selector.label_value_filters.push_back({.name_id = name_id, .value_ids = std::move(value_ids_)});
+      }
+      matcher = {};
+      return;
+    }
+
+    fill_matcher_without_excludes(values_trie.count(), match_resolver_.value_resolver(name_id), matcher.matches);
+    matcher.status = MatchStatus::kPartialMatch;
+    matcher.invert();
   }
 
   PromPP::Prometheus::MatchStatus collect_regexp_value_ids(const regexp::RegexpPtr& regexp, const auto& values_trie, bool ordered = false) noexcept {

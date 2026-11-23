@@ -76,16 +76,19 @@ class Querier {
   template <class Index, class LabelMatchers>
   [[nodiscard]] static QuerierResult query(const Index& index, const LabelMatchers& label_matchers) {
     Selector selector;
-    if (const auto status = SelectorQuerier<typename Index::TrieIndex, Selector, MatchResolver>{index.trie_index(), MatchResolver(index.reverse_index())}.query(
-            label_matchers, selector);
+    if (const auto status = SelectorQuerier<typename Index::TrieIndex, Selector, MatchResolver>{index.trie_index(), MatchResolver(index.reverse_index()),
+                                                                                                index.shrink_state().is_normal()}
+                                .query(label_matchers, selector);
         status != QuerierStatus::kMatch) {
       return {.status = status};
     }
 
-    return Querier().query(selector);
+    return Querier().query(selector,
+                           [&index](SeriesIdSpan ids, const MissingOrAllowedValues& filter) { return SetFilter::filter_label_values(ids, filter, index); });
   }
 
-  [[nodiscard]] QuerierResult query(Selector& selector) {
+  template <class FilterLabelValues>
+  [[nodiscard]] QuerierResult query(Selector& selector, const FilterLabelValues& filter_label_values) {
     for (auto& matcher : selector.matchers) {
       if (matcher.is_positive()) {
         matcher.cardinality = get_cardinality(matcher);
@@ -109,6 +112,13 @@ class Querier {
         ids = filter<false>(ids, *it);
       }
 
+      if (ids.empty()) {
+        return result;
+      }
+    }
+
+    for (const auto& filter : selector.label_value_filters) {
+      ids = filter_label_values(ids, filter);
       if (ids.empty()) {
         return result;
       }

@@ -130,7 +130,8 @@ extern "C" void prompp_primitives_lss_query_selector(void* args, void* res) {
   const auto& lss = std::get<QueryableEncodingBimap>(*in->lss);
 
   const auto out = new (res) Result();
-  if (out->status = static_cast<uint32_t>(SelectorQuerier{lss.trie_index(), MatchResolver(lss.reverse_index())}.query(in->label_matchers, *out->selector));
+  if (out->status = static_cast<uint32_t>(
+          SelectorQuerier{lss.trie_index(), MatchResolver(lss.reverse_index()), lss.shrink_state().is_normal()}.query(in->label_matchers, *out->selector));
       out->status != static_cast<uint32_t>(QuerierStatus::kMatch)) {
     out->selector.reset();
   }
@@ -150,7 +151,10 @@ extern "C" void prompp_primitives_snapshot_query(void* args, void* res) {
 
   const auto in = static_cast<Arguments*>(args);
   auto& snapshot_variant = *in->snapshot;
-  auto query_result = Querier{}.query(*in->selector);
+  auto query_result = Querier{}.query(*in->selector, [&snapshot_variant](auto ids, const series_index::querier::MissingOrAllowedValues& filter) {
+    return std::visit([ids, &filter](const auto& snapshot) { return series_index::querier::SetFilter::filter_label_values(ids, filter, snapshot); },
+                      snapshot_variant);
+  });
   in->selector.reset();
   if (in->sort_series) {
     std::visit([&query_result](const auto& snapshot) { snapshot.sorting_index().sort(query_result.series_ids); }, snapshot_variant);

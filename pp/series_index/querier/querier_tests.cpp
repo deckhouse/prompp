@@ -217,6 +217,13 @@ INSTANTIATE_TEST_SUITE_P(RegexpMatchWithEmptyAlternative,
                                                                             {.name = "job", .value = "|cron", .type = MatcherType::kRegexpMatch}},
                                                          .expected = {.series_id_list = {2}, .status = QuerierStatus::kMatch}}));
 
+INSTANTIATE_TEST_SUITE_P(MultipleRegexpsWithEmptyAlternative,
+                         QuerierFixture,
+                         testing::Values(QuerierTestCase{.label_matchers = {{.name = "job", .value = "cron", .type = MatcherType::kExactMatch},
+                                                                            {.name = "task", .value = "|php|python", .type = MatcherType::kRegexpMatch},
+                                                                            {.name = "task", .value = "|nodejs|php|p.p", .type = MatcherType::kRegexpMatch}},
+                                                         .expected = {.series_id_list = {1}, .status = QuerierStatus::kMatch}}));
+
 INSTANTIATE_TEST_SUITE_P(RegexpNotMatchWithEmptyAlternative,
                          QuerierFixture,
                          testing::Values(QuerierTestCase{.label_matchers = {{.name = "task", .value = "|php", .type = MatcherType::kRegexpNotMatch}},
