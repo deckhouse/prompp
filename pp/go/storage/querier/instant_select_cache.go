@@ -149,7 +149,7 @@ func (c *InstantSelectCache) matcherKey(matchers []*labels.Matcher, headID strin
 	return key, ok
 }
 
-// reserveEntryLocked reserves a new entry and its key bytes. The caller must hold c.mu.
+// reserveEntryLocked reserves a new entry and its key bytes. The caller must hold [sync.Mutex].
 func (c *InstantSelectCache) reserveEntryLocked(key instantSelectKey) *instantSelectEntry {
 	keyBytes := key.bytes()
 	if len(c.entries) >= c.maxEntries || keyBytes > c.maxBytes-c.bytesUsed {

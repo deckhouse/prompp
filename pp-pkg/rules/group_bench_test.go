@@ -2,6 +2,7 @@ package rules
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -102,23 +103,27 @@ func BenchmarkRuleGroupAPIContention(b *testing.B) {
 				engine := newRuleBenchEngine(b, tracker)
 				opts := ruleBenchOptions(engine, adapter, loader.LocalStorage(), variant)
 				opts.Metrics = NewGroupMetrics(nil)
-				var queue []float64
+				var api textQueryLoad
 				var duration time.Duration
 				var ticks, missed float64
 
 				for b.Loop() {
 					wave := runRuleQueryLoad(b, opts, parallel)
-					queue = append(queue, wave.queue...)
+					api.add(wave.api)
 					duration += wave.duration
 					ticks += wave.ticks
 					missed += wave.missed
 				}
 
-				require.NotEmpty(b, queue)
+				require.NotEmpty(b, api.queue)
+				require.Equal(b, api.started, len(api.queue)+api.canceled)
 				require.Positive(b, ticks)
-				slices.Sort(queue)
-				b.ReportMetric(queue[(len(queue)-1)*95/100], "api-p95-ns")
-				b.ReportMetric(queue[(len(queue)-1)*99/100], "api-p99-ns")
+				slices.Sort(api.queue)
+				b.ReportMetric(api.queue[(len(api.queue)-1)*95/100], "api-p95-ns")
+				b.ReportMetric(api.queue[(len(api.queue)-1)*99/100], "api-p99-ns")
+				b.ReportMetric(float64(api.started)/float64(b.N), "api-started/wave")
+				b.ReportMetric(float64(len(api.queue))/float64(b.N), "api-completed/wave")
+				b.ReportMetric(float64(api.canceled)/float64(b.N), "api-canceled/wave")
 				b.ReportMetric(float64(duration)/ticks, "ns/tick")
 				b.ReportMetric(ticks/float64(b.N), "ticks/wave")
 				b.ReportMetric(missed/float64(b.N), "missed/wave")
@@ -127,11 +132,25 @@ func BenchmarkRuleGroupAPIContention(b *testing.B) {
 	}
 }
 
-// ruleQueryLoad records completed text requests and independent rule scheduling metrics.
+// ruleQueryLoad records API outcomes and rule scheduling metrics for one wave.
 type ruleQueryLoad struct {
-	queue         []float64
+	api           textQueryLoad
 	duration      time.Duration
 	ticks, missed float64
+}
+
+// textQueryLoad records requests started before preparation and canceled before success.
+// Queue samples include only successful requests, one sample per completion.
+type textQueryLoad struct {
+	queue    []float64
+	started  int
+	canceled int
+}
+
+func (l *textQueryLoad) add(other textQueryLoad) {
+	l.queue = append(l.queue, other.queue...)
+	l.started += other.started
+	l.canceled += other.canceled
 }
 
 func enableRuleBenchQueryStages(tb testing.TB) {
@@ -139,6 +158,25 @@ func enableRuleBenchQueryStages(tb testing.TB) {
 	old := querier.QueryStageMetricsEnabled
 	querier.QueryStageMetricsEnabled = true
 	tb.Cleanup(func() { querier.QueryStageMetricsEnabled = old })
+}
+
+// isRuleQueryWaveCancellation recognizes both tracker and evaluator errors at the wave deadline.
+func isRuleQueryWaveCancellation(ctx context.Context, err error) bool {
+	waveErr := ctx.Err()
+	if waveErr == nil {
+		return false
+	}
+	if errors.Is(err, waveErr) {
+		return true
+	}
+	if errors.Is(waveErr, context.DeadlineExceeded) {
+		_, timedOut := errors.AsType[promql.ErrQueryTimeout](err)
+		return timedOut
+	}
+
+	_, canceled := errors.AsType[promql.ErrQueryCanceled](err)
+
+	return canceled
 }
 
 func loadRuleBenchHead(
@@ -285,10 +323,10 @@ func runRuleQueryLoad(b *testing.B, opts *ManagerOptions, parallel bool) ruleQue
 	}
 
 	const apiWorkers = 6
-	var queues [apiWorkers][]float64
+	var clients [apiWorkers]textQueryLoad
 	var wg sync.WaitGroup
-	for i := range queues {
-		wg.Go(func() { queues[i] = runTextQueryLoad(ctx, b, opts) })
+	for i := range clients {
+		wg.Go(func() { clients[i] = runTextQueryLoad(ctx, b, opts) })
 	}
 	wg.Wait()
 
@@ -305,35 +343,36 @@ func runRuleQueryLoad(b *testing.B, opts *ManagerOptions, parallel bool) ruleQue
 		metrics.IterationsScheduled.DeleteLabelValues(key)
 	}
 	load.duration = time.Duration(total.Load())
-	for _, q := range queues {
-		load.queue = append(load.queue, q...)
+	for _, client := range clients {
+		load.api.add(client)
 	}
 
 	return load
 }
 
-func runTextQueryLoad(ctx context.Context, b *testing.B, opts *ManagerOptions) []float64 {
+func runTextQueryLoad(ctx context.Context, b *testing.B, opts *ManagerOptions) textQueryLoad {
 	const expr = "sum(" + benchInput + ")"
-	var queue []float64
+	var load textQueryLoad
 	for ctx.Err() == nil {
+		load.started++
 		q, err := opts.Engine.NewInstantQuery(ctx, opts.FanoutQueryable, nil, expr, time.Now())
-		if err != nil {
-			if ctx.Err() == nil {
-				b.Error(err)
+		if err == nil {
+			timer := q.Stats().Timers.GetTimer(stats.ExecQueueTime)
+			err = q.Exec(ctx).Err
+			q.Close()
+			if err == nil {
+				load.queue = append(load.queue, timer.Duration()*float64(time.Second))
+				continue
 			}
-			break
 		}
-		timer := q.Stats().Timers.GetTimer(stats.ExecQueueTime)
-		res := q.Exec(ctx)
-		q.Close()
-		if res.Err != nil {
-			if ctx.Err() == nil {
-				b.Error(res.Err)
-			}
-			break
+
+		if isRuleQueryWaveCancellation(ctx, err) {
+			load.canceled++
+		} else {
+			b.Error(err)
 		}
-		queue = append(queue, timer.Duration()*float64(time.Second))
+		break
 	}
 
-	return queue
+	return load
 }
