@@ -1,12 +1,14 @@
 package querier
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 )
 
 // NewInstantSelectCacheForTest exposes small phase budgets to tests that exercise real storage reads.
@@ -37,6 +39,45 @@ func TestInstantSelectCacheCountsInflightEntries(t *testing.T) {
 	require.NotNil(t, admitted)
 }
 
+func TestInstantSelectCacheCancelsWhileScanningMissingRows(t *testing.T) {
+	// Arrange
+	const missingTimestamp = 0
+	shard := &InstantSeriesSet{
+		instantSeries:               make([]InstantSeries, 3*(instantSelectCancelMask+1)),
+		valueNotFoundTimestampValue: missingTimestamp,
+	}
+
+	t.Run("measure rows", func(t *testing.T) {
+		// Arrange
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		scanCtx := &cancelOnSecondPoll{Context: ctx, cancel: cancel}
+		var load instantSelectLoad
+
+		// Act
+		_, _, ok := load.measureRows(scanCtx, []storage.SeriesSet{shard}, 0)
+
+		// Assert
+		require.False(t, ok)
+		require.False(t, load.rejected, "cancellation must not be treated as a budget rejection")
+	})
+
+	t.Run("append rows", func(t *testing.T) {
+		// Arrange
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		scanCtx := &cancelOnSecondPoll{Context: ctx, cancel: cancel}
+		var load instantSelectLoad
+
+		// Act
+		_, ok := load.appendShardRows(scanCtx, shard, nil)
+
+		// Assert
+		require.False(t, ok)
+		require.False(t, load.rejected, "cancellation must not be treated as a budget rejection")
+	})
+}
+
 func TestInstantSelectMatcherKey(t *testing.T) {
 	// Arrange
 	name := "cache_matcher"
@@ -62,4 +103,21 @@ func TestInstantSelectMatcherKey(t *testing.T) {
 	require.Equal(t, forward, reverse)
 	require.NotEqual(t, left, right)
 	require.NotEqual(t, equal, notEqual)
+}
+
+// cancelOnSecondPoll simulates cancellation during a synchronous scan without scheduler timing.
+type cancelOnSecondPoll struct {
+	context.Context
+	cancel context.CancelFunc
+	polls  int
+}
+
+// Err reports cancellation after the scan has started polling.
+func (c *cancelOnSecondPoll) Err() error {
+	c.polls++
+	if c.polls == 2 {
+		c.cancel()
+	}
+
+	return c.Context.Err()
 }

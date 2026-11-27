@@ -21,6 +21,8 @@ const (
 	instantSelectCacheEntries = 128
 	// instantSelectCacheBytes limits the accounted matcher keys, rows and owned labels in a phase.
 	instantSelectCacheBytes = 1 << 20
+	// instantSelectCancelMask polls cancellation every 256 scanned rows, including rows without a sample.
+	instantSelectCancelMask = (1 << 8) - 1
 	// instantSelectRowBytes accounts for each row in the cache's compact result slice.
 	instantSelectRowBytes = int(unsafe.Sizeof(cachedInstantSeries{}))
 	// uvarintPayloadBits is the number of value bits carried by each varint byte.
@@ -179,13 +181,13 @@ func (l *instantSelectLoad) appendShardRows(
 	rows []cachedInstantSeries,
 ) ([]cachedInstantSeries, bool) {
 	for i := range set.instantSeries {
+		if i&instantSelectCancelMask == 0 && ctx.Err() != nil {
+			return nil, false
+		}
+
 		series := &set.instantSeries[i]
 		if series.Timestamp == set.valueNotFoundTimestampValue {
 			continue
-		}
-
-		if ctx.Err() != nil {
-			return nil, false
 		}
 
 		// Keep the prepared labels on the original row so that a budget rejection does not decode them again.
@@ -277,6 +279,10 @@ func (l *instantSelectLoad) measureRows(
 
 		before := count
 		for i := range shardSet.instantSeries {
+			if (i+1)&instantSelectCancelMask == 0 && ctx.Err() != nil {
+				return 0, 0, false
+			}
+
 			if shardSet.instantSeries[i].Timestamp == shardSet.valueNotFoundTimestampValue {
 				continue
 			}
