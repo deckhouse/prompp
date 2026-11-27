@@ -443,7 +443,10 @@ func (*cachedInstantSeriesSet) Warnings() annotations.Annotations {
 
 // cacheableInstantSelect excludes hints not supported by a simple instant vector selection.
 func cacheableInstantSelect(h *storage.SelectHints) bool {
-	// Only packed labels own their serialized bytes and are safe to return without copying.
+	// This size check identifies the packed stringlabels representation, selected by
+	// !slicelabels && !dedupelabels. In that build, [labels.NewLabelsWithLSS] serializes
+	// into a Go-owned buffer. The cache can retain it after the LSS snapshot is released
+	// without another copy, and its byte budget assumes that packed encoding.
 	if labels.LabelsStructSize != uint8(unsafe.Sizeof("")) {
 		return false
 	}
