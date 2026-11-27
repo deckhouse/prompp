@@ -183,6 +183,8 @@ type query struct {
 	queryable storage.Queryable
 	// The original query string.
 	q string
+	// fromExpr uses q for tracing instead of printing the prepared statement.
+	fromExpr bool
 	// Statement of the parsed query.
 	stmt parser.Statement
 	// Timer stats for the query execution.
@@ -239,8 +241,12 @@ func (q *query) Close() {
 
 // Exec implements the Query interface.
 func (q *query) Exec(ctx context.Context) *Result {
-	if span := trace.SpanFromContext(ctx); span != nil {
-		span.SetAttributes(attribute.String(queryTag, q.stmt.String()))
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		if q.fromExpr {
+			span.SetAttributes(attribute.String(queryTag, "EVAL "+q.q))
+		} else {
+			span.SetAttributes(attribute.String(queryTag, q.stmt.String()))
+		}
 	}
 
 	// Exec query.
@@ -511,7 +517,7 @@ func (ng *Engine) SetQueryLogger(l QueryLogger) {
 
 // NewInstantQuery returns an evaluation query for the given expression at the given time.
 func (ng *Engine) NewInstantQuery(ctx context.Context, q storage.Queryable, opts QueryOpts, qs string, ts time.Time) (Query, error) {
-	pExpr, qry := ng.newQuery(q, qs, opts, ts, ts, 0)
+	stmt, qry := ng.newQuery(q, qs, opts, ts, ts, 0)
 	finishQueue, err := ng.queueActive(ctx, qry)
 	if err != nil {
 		return nil, err
@@ -521,22 +527,34 @@ func (ng *Engine) NewInstantQuery(ctx context.Context, q storage.Queryable, opts
 	if err != nil {
 		return nil, err
 	}
-	if err = ng.validateOpts(expr); err != nil {
-		return nil, err
-	}
-	*pExpr = PreprocessExpr(expr, ts, ts)
-	*pExpr, qry.resultModifier, err = ExtractOptTop(*pExpr, ts.UnixMilli(), ts.UnixMilli(), 0)
+
+	return ng.prepareInstantQuery(stmt, qry, expr)
+}
+
+// NewInstantQueryFromExpr prepares an independent copy of a parsed, unprepared expression.
+// It uses qs as diagnostic text without parsing it. Only execution takes a tracker slot.
+func (ng *Engine) NewInstantQueryFromExpr(
+	q storage.Queryable,
+	opts QueryOpts,
+	expr parser.Expr,
+	qs string,
+	ts time.Time,
+) (Query, error) {
+	cloned, err := cloneExpr(expr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to extract op function: %w", err)
+		return nil, fmt.Errorf("failed to clone instant query expression: %w", err)
 	}
 
-	return qry, nil
+	stmt, qry := ng.newQuery(q, qs, opts, ts, ts, 0)
+	qry.fromExpr = true
+
+	return ng.prepareInstantQuery(stmt, qry, cloned)
 }
 
 // NewRangeQuery returns an evaluation query for the given time range and with
 // the resolution set by the interval.
 func (ng *Engine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts QueryOpts, qs string, start, end time.Time, interval time.Duration) (Query, error) {
-	pExpr, qry := ng.newQuery(q, qs, opts, start, end, interval)
+	stmt, qry := ng.newQuery(q, qs, opts, start, end, interval)
 	finishQueue, err := ng.queueActive(ctx, qry)
 	if err != nil {
 		return nil, err
@@ -552,15 +570,26 @@ func (ng *Engine) NewRangeQuery(ctx context.Context, q storage.Queryable, opts Q
 	if expr.Type() != parser.ValueTypeVector && expr.Type() != parser.ValueTypeScalar {
 		return nil, fmt.Errorf("invalid expression type %q for range query, must be Scalar or instant Vector", parser.DocumentedType(expr.Type()))
 	}
-	*pExpr = PreprocessExpr(expr, start, end)
-	*pExpr, qry.resultModifier, err = ExtractOptTop(*pExpr, start.UnixMilli(), end.UnixMilli(), interval.Milliseconds())
+	stmt.Expr = PreprocessExpr(expr, start, end)
+	stmt.Expr, qry.resultModifier, err = ExtractOptTop(
+		stmt.Expr,
+		start.UnixMilli(),
+		end.UnixMilli(),
+		interval.Milliseconds(),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract op function: %w", err)
 	}
 	return qry, nil
 }
 
-func (ng *Engine) newQuery(q storage.Queryable, qs string, opts QueryOpts, start, end time.Time, interval time.Duration) (*parser.Expr, *query) {
+func (ng *Engine) newQuery(
+	q storage.Queryable,
+	qs string,
+	opts QueryOpts,
+	start, end time.Time,
+	interval time.Duration,
+) (*parser.EvalStmt, *query) {
 	if opts == nil {
 		opts = NewPrometheusQueryOpts(false, 0)
 	}
@@ -584,7 +613,27 @@ func (ng *Engine) newQuery(q storage.Queryable, qs string, opts QueryOpts, start
 		sampleStats: stats.NewQuerySamples(ng.enablePerStepStats && opts.EnablePerStepStats()),
 		queryable:   q,
 	}
-	return &es.Expr, qry
+
+	return es, qry
+}
+
+// prepareInstantQuery validates and preprocesses the expression owned by this query.
+func (ng *Engine) prepareInstantQuery(stmt *parser.EvalStmt, qry *query, expr parser.Expr) (Query, error) {
+	if err := ng.validateOpts(expr); err != nil {
+		return nil, err
+	}
+
+	at := stmt.Start
+	ts := at.UnixMilli()
+	prepared, modifyResult, err := ExtractOptTop(PreprocessExpr(expr, at, at), ts, ts, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to extract op function: %w", err)
+	}
+
+	stmt.Expr = prepared
+	qry.resultModifier = modifyResult
+
+	return qry, nil
 }
 
 var (

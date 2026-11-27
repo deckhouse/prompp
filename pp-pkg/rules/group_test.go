@@ -14,10 +14,18 @@
 package rules
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/stretchr/testify/require"
+
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/promql"
+	"github.com/prometheus/prometheus/promql/parser"
+	"github.com/prometheus/prometheus/promql/promqltest"
+	"github.com/prometheus/prometheus/storage"
 )
 
 func TestGroup_Equals(t *testing.T) {
@@ -91,6 +99,164 @@ func TestGroup_Equals(t *testing.T) {
 			require.Equal(t, testData.expected, testData.second.Equals(testData.first))
 		})
 	}
+}
+
+func TestGroupInstantSelectCachePreservesBatchAndTemplateReads(t *testing.T) {
+	// Arrange
+	const metric = "rule_cache_input"
+	ts := time.Unix(1, 0)
+	loader, err := promqltest.NewLazyLoader(
+		"load 1m\nrule_cache_seed 1",
+		promqltest.LazyLoaderOpts{EnableAtModifier: true},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, loader.Close()) })
+	loader.WithSamplesTill(ts, func(err error) { require.NoError(t, err) })
+	ctx := loader.Context()
+	adapter := loader.Adapter()
+	fanout := storage.NewFanout(log.NewNopLogger(), adapter, loader.LocalStorage())
+
+	selector := metric + " @ 1"
+	prime := NewRecordingRule("rule_cache_prime", mustExpr(t, "absent("+selector+")"), labels.EmptyLabels())
+	producer := NewRecordingRule(metric, mustExpr(t, "7"), labels.EmptyLabels())
+	dependent := NewRecordingRule("rule_cache_output", mustExpr(t, selector), labels.EmptyLabels())
+	alert := NewAlertingRule(
+		"RuleCacheTemplate", mustExpr(t, selector), 0, 0, labels.EmptyLabels(),
+		labels.FromStrings("observed", `{{ with query "count(`+selector+`)" }}{{ . | first | value }}{{ end }}`),
+		labels.EmptyLabels(), "", true, log.NewNopLogger(),
+	)
+	appendLateSample := func(ctx context.Context, ts time.Time) error {
+		app := adapter.Appender(ctx)
+		late := labels.FromStrings(labels.MetricName, metric, "source", "active")
+		if _, err := app.Append(0, late, ts.UnixMilli(), 9); err != nil {
+			return err
+		}
+
+		return app.Commit()
+	}
+	group, err := NewGroup(GroupOptions{
+		Name:     "active head reuse",
+		Interval: time.Minute,
+		Rules:    []Rule{prime, producer, dependent, alert},
+		Opts: &ManagerOptions{
+			Engine:                 loader.QueryEngine(),
+			FanoutQueryable:        fanout,
+			Batcher:                adapter,
+			RuleInstantSelectCache: true,
+			Logger:                 log.NewNopLogger(),
+			NotifyFunc:             func(context.Context, string, ...*Alert) {},
+			EngineQueryCtor: func(engine RuleQueryEngine, q storage.Queryable) RuleQueries {
+				queries := engineRuleQueries(engine, q)
+				eval := queries.Expr
+				queries.Expr = func(
+					ctx context.Context, expr parser.Expr, text string, t time.Time,
+				) (promql.Vector, error) {
+					if t.Equal(ts) && FromOriginContext(ctx).Name == metric {
+						// Arrives after the active-head miss for metric was cached.
+						if err := appendLateSample(ctx, t); err != nil {
+							return nil, err
+						}
+					}
+
+					return eval(ctx, expr, text, t)
+				}
+
+				return queries
+			},
+		},
+	})
+	require.NoError(t, err)
+	readOutput := EngineQueryFunc(loader.QueryEngine(), fanout)
+
+	// Act
+	group.Eval(ctx, ts)
+	for _, rule := range group.Rules() {
+		require.NoError(t, rule.LastError())
+	}
+	firstOutput, err := readOutput(ctx, dependent.Name(), ts)
+	require.NoError(t, err)
+	firstAlerts := alert.ActiveAlerts()
+	next := ts.Add(time.Second)
+	group.Eval(ctx, next)
+	nextOutput, err := readOutput(ctx, dependent.Name(), next)
+	require.NoError(t, err)
+
+	// Assert
+	require.Len(t, firstOutput, 1)
+	require.Equal(t, float64(7), firstOutput[0].F, "the dependent rule reads the batch but not the late head row")
+	require.Len(t, firstAlerts, 1)
+	require.Equal(t, "2", firstAlerts[0].Annotations.Get("observed"), "the template reads both sources")
+	require.Len(t, nextOutput, 2, "the next tick sees the late head row")
+}
+
+func TestGroupInstantSelectCacheSeparatesPhases(t *testing.T) {
+	// Arrange
+	const input = "rule_phase_input"
+	ts := time.Unix(1, 0)
+	loader, err := promqltest.NewLazyLoader("load 1m\n"+input+" 1", promqltest.LazyLoaderOpts{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, loader.Close()) })
+	loader.WithSamplesTill(ts, func(err error) { require.NoError(t, err) })
+	ctx := loader.Context()
+	adapter := loader.Adapter()
+	fanout := storage.NewFanout(log.NewNopLogger(), adapter, loader.LocalStorage())
+	executor := NewConcurrentRuleEvalExecuter(1)
+	executor.Run()
+	t.Cleanup(executor.Stop)
+
+	const output = "rule_phase_first"
+	first := NewRecordingRule(output, mustExpr(t, "count("+input+")"), labels.EmptyLabels())
+	first.SetNoDependencyRules(true)
+	last := NewRecordingRule(
+		"rule_phase_last", mustExpr(t, "count("+input+") + scalar("+output+")"), labels.EmptyLabels(),
+	)
+	group, err := NewGroup(GroupOptions{
+		Name:     "phase boundary",
+		Interval: time.Minute,
+		Rules:    []Rule{first, last},
+		Opts: &ManagerOptions{
+			Engine:                 loader.QueryEngine(),
+			FanoutQueryable:        fanout,
+			Batcher:                adapter,
+			ConcurrencyExecuter:    executor,
+			RuleInstantSelectCache: true,
+			Logger:                 log.NewNopLogger(),
+			EngineQueryCtor: func(engine RuleQueryEngine, q storage.Queryable) RuleQueries {
+				queries := engineRuleQueries(engine, q)
+				eval := queries.Expr
+				queries.Expr = func(
+					ctx context.Context, expr parser.Expr, text string, t time.Time,
+				) (promql.Vector, error) {
+					if FromOriginContext(ctx).Name == last.Name() {
+						app := adapter.Appender(ctx)
+						late := labels.FromStrings(labels.MetricName, input, "source", "late")
+						if _, err := app.Append(0, late, t.UnixMilli(), 1); err != nil {
+							return nil, err
+						}
+						if err := app.Commit(); err != nil {
+							return nil, err
+						}
+					}
+
+					return eval(ctx, expr, text, t)
+				}
+
+				return queries
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	// Act
+	group.Eval(ctx, ts)
+	result, err := EngineQueryFunc(loader.QueryEngine(), fanout)(ctx, last.Name(), ts)
+
+	// Assert
+	require.NoError(t, first.LastError())
+	require.NoError(t, last.LastError())
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.Equal(t, float64(3), result[0].F, "the sequential phase sees the new head row and the first rule's output")
 }
 
 func pointerOf[T any](value T) *T {

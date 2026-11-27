@@ -109,7 +109,8 @@ type AlertingRule struct {
 	// The name of the alert.
 	name string
 	// The vector expression from which to generate alerts.
-	vector parser.Expr
+	vector     parser.Expr
+	vectorText string
 	// The duration for which a labelset needs to persist in the expression
 	// output vector before an alert transitions from Pending to Firing state.
 	holdDuration time.Duration
@@ -158,6 +159,7 @@ func NewAlertingRule(
 	return &AlertingRule{
 		name:                name,
 		vector:              vec,
+		vectorText:          ruleExprText(vec),
 		holdDuration:        hold,
 		keepFiringFor:       keepFiringFor,
 		labels:              labels,
@@ -338,9 +340,16 @@ const resolvedRetention = 15 * time.Minute
 
 // Eval evaluates the rule expression and then creates pending alerts and fires
 // or removes previously pending alerts accordingly.
-func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts time.Time, query QueryFunc, externalURL *url.URL, limit int) (promql.Vector, error) {
+func (r *AlertingRule) Eval(
+	ctx context.Context,
+	queryOffset time.Duration,
+	ts time.Time,
+	queries RuleQueries,
+	externalURL *url.URL,
+	limit int,
+) (promql.Vector, error) {
 	ctx = NewOriginContext(ctx, NewRuleDetail(r))
-	res, err := query(ctx, r.vector.String(), ts.Add(-queryOffset))
+	res, err := queries.Expr(ctx, r.vector, r.vectorText, ts.Add(-queryOffset))
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +383,7 @@ func (r *AlertingRule) Eval(ctx context.Context, queryOffset time.Duration, ts t
 				"__alert_"+r.Name(),
 				tmplData,
 				model.Time(timestamp.FromTime(ts)),
-				template.QueryFunc(query),
+				template.QueryFunc(queries.Text),
 				externalURL,
 				nil,
 			)
@@ -574,13 +583,13 @@ func (r *AlertingRule) sendAlerts(ctx context.Context, ts time.Time, resendDelay
 			alerts = append(alerts, &anew)
 		}
 	})
-	notifyFunc(ctx, r.vector.String(), alerts...)
+	notifyFunc(ctx, r.vectorText, alerts...)
 }
 
 func (r *AlertingRule) String() string {
 	ar := rulefmt.Rule{
 		Alert:         r.name,
-		Expr:          r.vector.String(),
+		Expr:          r.vectorText,
 		For:           model.Duration(r.holdDuration),
 		KeepFiringFor: model.Duration(r.keepFiringFor),
 		Labels:        r.labels.Map(),

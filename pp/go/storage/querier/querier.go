@@ -168,6 +168,8 @@ type Querier[
 	deduplicatorCtor deduplicatorCtor
 	metrics          *Metrics
 	queryOptimize    queryOptimizeType
+	// instantSelectCacheEligible is set only for the active head picked by the storage adapter.
+	instantSelectCacheEligible bool
 }
 
 // NewQuerier init new [Querier].
@@ -254,6 +256,12 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) Close() error {
 	return nil
 }
 
+// EnableInstantSelectCache marks this querier as the adapter's active head, whose ID must identify
+// that head instance. Call it before using the querier. Select still requires an explicit cache context.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) EnableInstantSelectCache() {
+	q.instantSelectCacheEligible = true
+}
+
 // LabelNames returns label values present in the head for the specific label name.
 //
 //revive:disable-next-line:confusing-naming // other type of querier.
@@ -316,32 +324,21 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	return q.selectRange(ctx, sortSeries, hints, matchers...)
 }
 
-// selectorTimeRange narrows the querier range to the range of one selector.
-// The PromQL engine opens one querier over the union of all selectors of a query
-// and passes the range of each selector in hints.Start and hints.End. A selector
-// with an offset or an @ modifier must be answered at its own End, otherwise the
-// engine gets a sample outside the selector's lookback window and drops it.
-// Hints without a range (nil or zero Start and End) keep the querier range.
-func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectorTimeRange(
-	hints *storage.SelectHints,
-) (mint, maxt int64) {
-	if hints == nil || (hints.Start == 0 && hints.End == 0) {
-		return q.mint, q.maxt
-	}
-
-	return max(q.mint, hints.Start), min(q.maxt, hints.End)
-}
-
-// selectInstant returns a instant set of series that matches the given label matchers.
+// readInstant loads one selection and optionally materializes it for an in-flight cache entry.
 //
 //revive:disable-next-line:function-length long but readable.
-func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 	ctx context.Context,
-	sortSeries bool,
-	hints *storage.SelectHints,
-	matchers ...*labels.Matcher,
+	window instantSelectWindow,
+	matchers []*labels.Matcher,
+	load *instantSelectLoad,
 ) storage.SeriesSet {
-	mint, maxt := q.selectorTimeRange(hints)
+	if load != nil {
+		defer load.finish(ctx)
+	}
+
+	mint, maxt, sortSeries := window.mint, window.maxt, window.sortSeries
 	resources, err := beginSelectQuery(ctx, q.head, q.metrics, operationSelectInstant)
 	if err != nil {
 		if errors.Is(err, locker.ErrSemaphoreClosed) {
@@ -426,13 +423,97 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 		stats.lap.Mark(stageDataLoadWait)
 	}
 
+	if load != nil {
+		materialized := load.materialize(ctx, resources.seriesSets)
+		if err := ctx.Err(); err != nil {
+			return storage.ErrSeriesSet(err)
+		}
+
+		if materialized {
+			stats.lap.Mark(stageBuildResult)
+
+			return newCachedInstantSeriesSet(load.rows)
+		}
+	}
+
 	result := newShardSeriesSet(resources.seriesSets, sortSeries)
 	stats.lap.Mark(stageBuildResult)
 
 	return result
 }
 
+// selectInstant reuses eligible reads before starting the normal head query.
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
+	ctx context.Context,
+	sortSeries bool,
+	hints *storage.SelectHints,
+	matchers ...*labels.Matcher,
+) storage.SeriesSet {
+	mint, maxt := q.selectorTimeRange(hints)
+	window := instantSelectWindow{mint: mint, maxt: maxt, sortSeries: sortSeries}
+	if !q.instantSelectCacheEligible || mint > maxt || !cacheableInstantSelect(hints) {
+		return q.readInstant(ctx, window, matchers, nil)
+	}
+
+	cache, _ := ctx.Value(instantSelectContextKey{}).(*InstantSelectCache)
+	if cache == nil {
+		return q.readInstant(ctx, window, matchers, nil)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+
+	headID := q.head.ID()
+	encoded, ok := instantSelectMatcherKey(matchers, cache.maxBytes-len(headID))
+	if !ok {
+		return q.readInstant(ctx, window, matchers, nil)
+	}
+
+	key := instantSelectKey{headID: headID, matchers: encoded, instantSelectWindow: window}
+	entry, producer, err := cache.acquire(ctx, key)
+	if err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+
+	if entry == nil {
+		return q.readInstant(ctx, window, matchers, nil)
+	}
+
+	if producer {
+		load := instantSelectLoad{cache: cache, entry: entry, key: key}
+
+		return q.readInstant(ctx, window, matchers, &load)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+
+	return newCachedInstantSeriesSet(entry.rows)
+}
+
+// selectorTimeRange narrows the querier range to the range of one selector.
+// The PromQL engine opens one querier over the union of all selectors of a query
+// and passes the range of each selector in hints.Start and hints.End. A selector
+// with an offset or an @ modifier must be answered at its own End, otherwise the
+// engine gets a sample outside the selector's lookback window and drops it.
+// Hints without a range (nil or zero Start and End) keep the querier range.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectorTimeRange(
+	hints *storage.SelectHints,
+) (mint, maxt int64) {
+	if hints == nil || (hints.Start == 0 && hints.End == 0) {
+		return q.mint, q.maxt
+	}
+
+	return max(q.mint, hints.Start), min(q.maxt, hints.End)
+}
+
 // selectRange returns a range set of series that matches the given label matchers.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 	ctx context.Context,
 	sortSeries bool,
@@ -563,6 +644,8 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeSeriesSet(
 }
 
 // makeCrossSeriesSet queries the cross series set.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	lssQueryResults []*cppbridge.LSSQueryResult,
 	snapshots []*cppbridge.LabelSetSnapshot,
@@ -913,6 +996,8 @@ func queryDataStorage[
 }
 
 // queryLabelNames returns label names present in the head for the given matchers.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func queryLabelNames[
 	TTask Task,
 	TDataStorage DataStorage,
@@ -994,6 +1079,8 @@ func queryLabelNames[
 }
 
 // queryLabelValues returns label values present in the head for the specific label name.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func queryLabelValues[
 	TTask Task,
 	TDataStorage DataStorage,

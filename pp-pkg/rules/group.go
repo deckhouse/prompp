@@ -37,6 +37,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
+	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -58,10 +59,11 @@ type Group struct {
 
 	shouldRestore bool
 
-	markStale   bool
-	done        chan struct{}
-	terminated  chan struct{}
-	managerDone chan struct{}
+	markStale              bool
+	cacheInstantSelections bool
+	done                   chan struct{}
+	terminated             chan struct{}
+	managerDone            chan struct{}
 
 	logger log.Logger
 
@@ -150,6 +152,9 @@ func NewGroup(o GroupOptions) (*Group, error) {
 		state:               state,
 		evalIterationFunc:   evalIterationFunc,
 		concurrencyExecuter: o.Opts.ConcurrencyExecuter,
+
+		cacheInstantSelections: o.Opts.RuleInstantSelectCache &&
+			(o.Opts.EngineQueryCtor != nil || hasRepeatedRuleSelectors(o.Rules)),
 	}, nil
 }
 
@@ -928,7 +933,7 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 		wg             sync.WaitGroup
 		mtx            sync.Mutex
 		concurrencyApp = bs.Appender(ctx)
-		queryFunc      = g.opts.EngineQueryCtor(g.opts.Engine, g.opts.FanoutQueryable)
+		queries        = g.ruleQueries(g.opts.FanoutQueryable)
 	)
 
 	ruleQueryOffset := g.QueryOffset()
@@ -956,7 +961,7 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 
 		g.metrics.EvalTotal.WithLabelValues(GroupKey(g.File(), g.Name())).Inc()
 
-		vector, err := rule.Eval(spanCtx, ruleQueryOffset, ts, queryFunc, g.opts.ExternalURL, g.Limit())
+		vector, err := rule.Eval(spanCtx, ruleQueryOffset, ts, queries, g.opts.ExternalURL, g.Limit())
 		if err != nil {
 			rule.SetHealth(HealthBad)
 			rule.SetLastError(err)
@@ -1046,6 +1051,25 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 	return samplesTotal.Add(g.sequentiallyEval(ctx, ts, sequentiallyRules, bs))
 }
 
+// ruleQueries builds a fresh scope for one evaluation phase, not for template queries.
+func (g *Group) ruleQueries(q storage.Queryable) RuleQueries {
+	ctor := g.opts.EngineQueryCtor
+	if ctor == nil {
+		ctor = engineRuleQueries
+	}
+
+	queries := ctor(g.opts.Engine, q)
+	if g.cacheInstantSelections {
+		cache := querier.NewInstantSelectCache()
+		eval := queries.Expr
+		queries.Expr = func(ctx context.Context, expr parser.Expr, text string, t time.Time) (promql.Vector, error) {
+			return eval(cache.Context(ctx), expr, text, t)
+		}
+	}
+
+	return queries
+}
+
 // sequentiallyEval evaluates the rules sequentially.
 func (g *Group) sequentiallyEval(
 	ctx context.Context,
@@ -1059,10 +1083,7 @@ func (g *Group) sequentiallyEval(
 
 	var (
 		samplesTotal float64
-		queryFunc    = g.opts.EngineQueryCtor(
-			g.opts.Engine,
-			storage.NewFanoutQueryable(bs, g.opts.FanoutQueryable),
-		)
+		queries      = g.ruleQueries(storage.NewFanoutQueryable(bs, g.opts.FanoutQueryable))
 	)
 
 	ruleQueryOffset := g.QueryOffset()
@@ -1090,7 +1111,7 @@ func (g *Group) sequentiallyEval(
 
 		g.metrics.EvalTotal.WithLabelValues(GroupKey(g.File(), g.Name())).Inc()
 
-		vector, err := rule.Eval(spanCtx, ruleQueryOffset, ts, queryFunc, g.opts.ExternalURL, g.Limit())
+		vector, err := rule.Eval(spanCtx, ruleQueryOffset, ts, queries, g.opts.ExternalURL, g.Limit())
 		if err != nil {
 			rule.SetHealth(HealthBad)
 			rule.SetLastError(err)
@@ -1164,4 +1185,39 @@ func (g *Group) sequentiallyEval(
 	}
 
 	return samplesTotal
+}
+
+// hasRepeatedRuleSelectors is a conservative admission check performed when a group is built.
+// An info call can generate selectors at evaluation time, so its group always remains eligible.
+func hasRepeatedRuleSelectors(rules []Rule) bool {
+	seen := make(map[string]struct{})
+	for _, rule := range rules {
+		expr := rule.Query()
+		if expr == nil {
+			continue
+		}
+
+		var mayRepeat bool
+		parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+			switch n := node.(type) {
+			case *parser.Call:
+				mayRepeat = mayRepeat || n.Func.Name == "info"
+			case *parser.VectorSelector:
+				// Only matchers matter here: different offsets or @ times can resolve to the same read window.
+				selector := parser.VectorSelector{LabelMatchers: n.LabelMatchers}
+				key := selector.String()
+				if _, ok := seen[key]; ok {
+					mayRepeat = true
+				}
+				seen[key] = struct{}{}
+			}
+
+			return nil
+		})
+		if mayRepeat {
+			return true
+		}
+	}
+
+	return false
 }
