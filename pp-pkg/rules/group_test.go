@@ -197,7 +197,13 @@ func TestGroupInstantSelectCacheReservesBudgetForRepeatedSelectors(t *testing.T)
 	loader, adapter := loadRuleBenchHead(t, registry, 1, 1)
 	engine := newRuleBenchEngine(t, nil)
 	opts := ruleBenchOptions(engine, adapter, loader.LocalStorage(), ruleQueryVariant{cache: true})
-	group := newRuleBenchGroup(t, opts, "mixed", time.Second, 1, benchEmptySelectors)
+	const groupName = "mixed"
+	rules := newRuleBenchRules(t, groupName, 1, benchEmptySelectors)
+	// A one-off info() input must not turn off the static admission filter.
+	info := &parser.Call{Func: parser.Functions["info"], Args: parser.Expressions{rules[0].Query()}}
+	rules[0] = NewRecordingRule(rules[0].Name(), info, labels.EmptyLabels())
+	group, err := NewGroup(GroupOptions{Name: groupName, Interval: time.Second, Rules: rules, Opts: opts})
+	require.NoError(t, err)
 
 	// Act
 	group.Eval(loader.Context(), time.Now())

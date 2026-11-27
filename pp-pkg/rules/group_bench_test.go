@@ -181,6 +181,15 @@ func newRuleBenchGroup(
 	b testing.TB, opts *ManagerOptions, name string, interval time.Duration, jobs, emptySelectors int,
 ) *Group {
 	b.Helper()
+	rules := newRuleBenchRules(b, name, jobs, emptySelectors)
+	group, err := NewGroup(GroupOptions{Name: name, Interval: interval, Rules: rules, Opts: opts})
+	require.NoError(b, err)
+
+	return group
+}
+
+func newRuleBenchRules(b testing.TB, name string, jobs, emptySelectors int) []Rule {
+	b.Helper()
 	rules := make([]Rule, emptySelectors+benchRuleCount)
 	for i := range rules {
 		job := jobs + i
@@ -194,10 +203,8 @@ func newRuleBenchGroup(
 		rule.SetNoDependencyRules(true)
 		rules[i] = rule
 	}
-	group, err := NewGroup(GroupOptions{Name: name, Interval: interval, Rules: rules, Opts: opts})
-	require.NoError(b, err)
 
-	return group
+	return rules
 }
 
 func ruleBenchStageCounts(b testing.TB, registry *prometheus.Registry) map[string]float64 {

@@ -1206,7 +1206,7 @@ func isInstantRuleSelector(path []parser.Node) bool {
 }
 
 // planRuleInstantCache admits repeated static matcher sets in the given evaluation phase.
-// A custom query constructor or info call can generate additional selectors at runtime.
+// A custom query constructor can generate selectors not present in the rule AST.
 func planRuleInstantCache(o *GroupOptions, parallel bool) func() *querier.InstantSelectCache {
 	hasParallelPhase := o.Opts.ConcurrencyExecuter != nil
 	if !o.Opts.RuleInstantSelectCache || (parallel && !hasParallelPhase) {
@@ -1227,23 +1227,13 @@ func planRuleInstantCache(o *GroupOptions, parallel bool) func() *querier.Instan
 			continue
 		}
 
-		var hasDynamicSelectors bool
 		parser.Inspect(expr, func(node parser.Node, path []parser.Node) error {
-			switch n := node.(type) {
-			case *parser.Call:
-				hasDynamicSelectors = hasDynamicSelectors || n.Func.Name == "info"
-			case *parser.VectorSelector:
-				if isInstantRuleSelector(path) {
-					selectors = append(selectors, n.LabelMatchers)
-				}
+			if selector, ok := node.(*parser.VectorSelector); ok && isInstantRuleSelector(path) {
+				selectors = append(selectors, selector.LabelMatchers)
 			}
 
 			return nil
 		})
-
-		if hasDynamicSelectors {
-			return querier.NewInstantSelectCache
-		}
 	}
 
 	return querier.NewRepeatedInstantSelectCacheFactory(selectors)
