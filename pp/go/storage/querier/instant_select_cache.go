@@ -44,11 +44,47 @@ type InstantSelectCache struct {
 	bytesUsed  int
 	maxEntries int
 	maxBytes   int
+
+	// repeatedMatchers is immutable and shared across ticks; nil admits dynamically generated selectors.
+	repeatedMatchers map[string]struct{}
 }
 
 // NewInstantSelectCache creates an empty cache for one phase of rule evaluation.
 func NewInstantSelectCache() *InstantSelectCache {
 	return newInstantSelectCacheWithLimits(instantSelectCacheEntries, instantSelectCacheBytes)
+}
+
+// NewRepeatedInstantSelectCacheFactory plans admission for static selectors in one rule phase.
+// It returns nil if no matcher set occurs more than once.
+func NewRepeatedInstantSelectCacheFactory(selectors [][]*labels.Matcher) func() *InstantSelectCache {
+	if len(selectors) < 2 {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(selectors))
+	repeated := make(map[string]struct{})
+	for _, matchers := range selectors {
+		key, ok := instantSelectMatcherKey(matchers, instantSelectCacheBytes)
+		if !ok {
+			continue
+		}
+		if _, found := seen[key]; found {
+			repeated[key] = struct{}{}
+		} else {
+			seen[key] = struct{}{}
+		}
+	}
+
+	if len(repeated) == 0 {
+		return nil
+	}
+
+	return func() *InstantSelectCache {
+		cache := NewInstantSelectCache()
+		cache.repeatedMatchers = repeated
+
+		return cache
+	}
 }
 
 // newInstantSelectCacheWithLimits lets tests exercise small limits without building large storage fixtures.
@@ -101,6 +137,16 @@ func (c *InstantSelectCache) acquire(
 			}
 		}
 	}
+}
+
+// matcherKey returns a cache key only if this matcher set is eligible for admission.
+func (c *InstantSelectCache) matcherKey(matchers []*labels.Matcher, headID string) (string, bool) {
+	key, ok := instantSelectMatcherKey(matchers, c.maxBytes-len(headID))
+	if ok && c.repeatedMatchers != nil {
+		_, ok = c.repeatedMatchers[key]
+	}
+
+	return key, ok
 }
 
 // reserveEntryLocked reserves a new entry and its key bytes. The caller must hold c.mu.

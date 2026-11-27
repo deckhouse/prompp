@@ -28,8 +28,14 @@ import (
 const (
 	// benchRuleCount is the number of recording rules evaluated per tick.
 	benchRuleCount = 8
+	// benchEmptySelectors fills the phase entry budget if one-off empty reads are admitted.
+	benchEmptySelectors = 128
 	// benchInput is the metric selected by both the rules and the text query load.
 	benchInput = "rule_bench_up"
+	// benchStageLSS counts matching operations in the active head.
+	benchStageLSS = "lss_query"
+	// benchStageDataStorage counts instant reads in the active head.
+	benchStageDataStorage = "data_storage_query"
 )
 
 // ruleQueryVariant selects a preparation path and whether it reuses instant selections.
@@ -48,25 +54,24 @@ var ruleQueryVariants = [...]ruleQueryVariant{
 
 func BenchmarkRuleGroupQuery(b *testing.B) {
 	for _, shape := range []struct {
-		name       string
-		jobs, rows int
+		name                       string
+		jobs, rows, emptySelectors int
 	}{
 		{name: "repeated", jobs: 1, rows: 64},
 		{name: "unique", jobs: benchRuleCount, rows: 64},
 		{name: "wide", jobs: 1, rows: 2048},
+		{name: "mixed", jobs: 1, rows: 64, emptySelectors: benchEmptySelectors},
 	} {
 		for _, variant := range ruleQueryVariants {
 			b.Run(shape.name+"/mode="+variant.name, func(b *testing.B) {
-				old := querier.QueryStageMetricsEnabled
-				querier.QueryStageMetricsEnabled = true
-				b.Cleanup(func() { querier.QueryStageMetricsEnabled = old })
+				enableRuleBenchQueryStages(b)
 				registry := prometheus.NewRegistry()
 				loader, adapter := loadRuleBenchHead(b, registry, shape.jobs, shape.rows)
 				tracker, err := promql.NewActiveQueryTracker(b.TempDir(), 4, log.NewNopLogger())
 				require.NoError(b, err)
 				engine := newRuleBenchEngine(b, tracker)
 				opts := ruleBenchOptions(engine, adapter, loader.LocalStorage(), variant)
-				group := newRuleBenchGroup(b, opts, "tick", time.Second, shape.jobs)
+				group := newRuleBenchGroup(b, opts, "tick", time.Second, shape.jobs, shape.emptySelectors)
 				ts := time.Now().Truncate(time.Millisecond)
 				b.ReportAllocs()
 
@@ -79,7 +84,9 @@ func BenchmarkRuleGroupQuery(b *testing.B) {
 					require.NoError(b, rule.LastError())
 				}
 				require.EqualValues(b, benchRuleCount, testutil.ToFloat64(group.metrics.GroupSamples))
-				reportRuleBenchReads(b, registry)
+				for stage, count := range ruleBenchStageCounts(b, registry) {
+					b.ReportMetric(count/float64(b.N), stage+"/tick")
+				}
 			})
 		}
 	}
@@ -127,8 +134,15 @@ type ruleQueryLoad struct {
 	ticks, missed float64
 }
 
+func enableRuleBenchQueryStages(tb testing.TB) {
+	tb.Helper()
+	old := querier.QueryStageMetricsEnabled
+	querier.QueryStageMetricsEnabled = true
+	tb.Cleanup(func() { querier.QueryStageMetricsEnabled = old })
+}
+
 func loadRuleBenchHead(
-	b *testing.B, registry *prometheus.Registry, jobs, rows int,
+	b testing.TB, registry *prometheus.Registry, jobs, rows int,
 ) (*promqltest.LazyLoader, *ppstorage.Adapter) {
 	b.Helper()
 	loader, err := promqltest.NewLazyLoader("load 1m\nrule_bench_seed 1", promqltest.LazyLoaderOpts{})
@@ -151,7 +165,7 @@ func loadRuleBenchHead(
 	return loader, adapter
 }
 
-func newRuleBenchEngine(b *testing.B, tracker promql.QueryTracker) *promql.Engine {
+func newRuleBenchEngine(b testing.TB, tracker promql.QueryTracker) *promql.Engine {
 	b.Helper()
 	engine := promql.NewEngine(promql.EngineOpts{
 		MaxSamples:         10_000,
@@ -163,11 +177,18 @@ func newRuleBenchEngine(b *testing.B, tracker promql.QueryTracker) *promql.Engin
 	return engine
 }
 
-func newRuleBenchGroup(b *testing.B, opts *ManagerOptions, name string, interval time.Duration, jobs int) *Group {
+func newRuleBenchGroup(
+	b testing.TB, opts *ManagerOptions, name string, interval time.Duration, jobs, emptySelectors int,
+) *Group {
 	b.Helper()
-	rules := make([]Rule, benchRuleCount)
+	rules := make([]Rule, emptySelectors+benchRuleCount)
 	for i := range rules {
-		expr, err := parser.ParseExpr(fmt.Sprintf(`sum(%s{job=%q}) + %d`, benchInput, fmt.Sprint(i%jobs), i))
+		job := jobs + i
+		if i >= emptySelectors {
+			job = (i - emptySelectors) % jobs
+		}
+
+		expr, err := parser.ParseExpr(fmt.Sprintf(`sum(%s{job=%q}) + %d`, benchInput, fmt.Sprint(job), i))
 		require.NoError(b, err)
 		rule := NewRecordingRule(fmt.Sprintf("rule_bench_%s_%d", name, i), expr, labels.EmptyLabels())
 		rule.SetNoDependencyRules(true)
@@ -179,10 +200,11 @@ func newRuleBenchGroup(b *testing.B, opts *ManagerOptions, name string, interval
 	return group
 }
 
-func reportRuleBenchReads(b *testing.B, registry *prometheus.Registry) {
+func ruleBenchStageCounts(b testing.TB, registry *prometheus.Registry) map[string]float64 {
 	b.Helper()
 	families, err := registry.Gather()
 	require.NoError(b, err)
+	counts := make(map[string]float64)
 	for _, family := range families {
 		if family.GetName() != "prompp_querier_query_stage_executions_total" {
 			continue
@@ -196,11 +218,13 @@ func reportRuleBenchReads(b *testing.B, registry *prometheus.Registry) {
 				continue
 			}
 			stage := labelValues["stage"]
-			if stage == "lss_query" || stage == "data_storage_query" {
-				b.ReportMetric(metric.GetCounter().GetValue()/float64(b.N), stage+"/tick")
+			if stage == benchStageLSS || stage == benchStageDataStorage {
+				counts[stage] = metric.GetCounter().GetValue()
 			}
 		}
 	}
+
+	return counts
 }
 
 func ruleBenchOptions(
@@ -244,7 +268,7 @@ func runRuleQueryLoad(b *testing.B, opts *ManagerOptions, parallel bool) ruleQue
 	var total atomic.Int64
 	groups := make([]*Group, 3)
 	for i := range groups {
-		groups[i] = newRuleBenchGroup(b, &waveOpts, fmt.Sprintf("load%d", i), interval, 1)
+		groups[i] = newRuleBenchGroup(b, &waveOpts, fmt.Sprintf("load%d", i), interval, 1, 0)
 		groups[i].evalIterationFunc = func(ctx context.Context, g *Group, ts time.Time) {
 			start := time.Now()
 			DefaultEvalIterationFunc(ctx, g, ts)

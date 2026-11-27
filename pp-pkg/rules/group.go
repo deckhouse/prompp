@@ -59,11 +59,13 @@ type Group struct {
 
 	shouldRestore bool
 
-	markStale              bool
-	cacheInstantSelections bool
-	done                   chan struct{}
-	terminated             chan struct{}
-	managerDone            chan struct{}
+	markStale   bool
+	done        chan struct{}
+	terminated  chan struct{}
+	managerDone chan struct{}
+
+	newParallelInstantCache   func() *querier.InstantSelectCache
+	newSequentialInstantCache func() *querier.InstantSelectCache
 
 	logger log.Logger
 
@@ -153,8 +155,8 @@ func NewGroup(o GroupOptions) (*Group, error) {
 		evalIterationFunc:   evalIterationFunc,
 		concurrencyExecuter: o.Opts.ConcurrencyExecuter,
 
-		cacheInstantSelections: o.Opts.RuleInstantSelectCache &&
-			(o.Opts.EngineQueryCtor != nil || hasRepeatedRuleSelectors(o.Rules)),
+		newParallelInstantCache:   planRuleInstantCache(&o, true),
+		newSequentialInstantCache: planRuleInstantCache(&o, false),
 	}, nil
 }
 
@@ -933,7 +935,7 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 		wg             sync.WaitGroup
 		mtx            sync.Mutex
 		concurrencyApp = bs.Appender(ctx)
-		queries        = g.ruleQueries(g.opts.FanoutQueryable)
+		queries        = g.ruleQueries(g.opts.FanoutQueryable, g.newParallelInstantCache)
 	)
 
 	ruleQueryOffset := g.QueryOffset()
@@ -1052,15 +1054,15 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 }
 
 // ruleQueries builds a fresh scope for one evaluation phase, not for template queries.
-func (g *Group) ruleQueries(q storage.Queryable) RuleQueries {
+func (g *Group) ruleQueries(q storage.Queryable, newCache func() *querier.InstantSelectCache) RuleQueries {
 	ctor := g.opts.EngineQueryCtor
 	if ctor == nil {
 		ctor = engineRuleQueries
 	}
 
 	queries := ctor(g.opts.Engine, q)
-	if g.cacheInstantSelections {
-		cache := querier.NewInstantSelectCache()
+	if newCache != nil {
+		cache := newCache()
 		eval := queries.Expr
 		queries.Expr = func(ctx context.Context, expr parser.Expr, text string, t time.Time) (promql.Vector, error) {
 			return eval(cache.Context(ctx), expr, text, t)
@@ -1083,7 +1085,7 @@ func (g *Group) sequentiallyEval(
 
 	var (
 		samplesTotal float64
-		queries      = g.ruleQueries(storage.NewFanoutQueryable(bs, g.opts.FanoutQueryable))
+		queries      = g.ruleQueries(storage.NewFanoutQueryable(bs, g.opts.FanoutQueryable), g.newSequentialInstantCache)
 	)
 
 	ruleQueryOffset := g.QueryOffset()
@@ -1187,37 +1189,62 @@ func (g *Group) sequentiallyEval(
 	return samplesTotal
 }
 
-// hasRepeatedRuleSelectors is a conservative admission check performed when a group is built.
-// An info call can generate selectors at evaluation time, so its group always remains eligible.
-func hasRepeatedRuleSelectors(rules []Rule) bool {
-	seen := make(map[string]struct{})
-	for _, rule := range rules {
+// isInstantRuleSelector excludes selectors whose own range or enclosing subquery prevents caching.
+func isInstantRuleSelector(path []parser.Node) bool {
+	for _, ancestor := range path {
+		switch node := ancestor.(type) {
+		case *parser.SubqueryExpr:
+			return false
+		case *parser.MatrixSelector:
+			if node.Range.Milliseconds() != 0 {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// planRuleInstantCache admits repeated static matcher sets in the given evaluation phase.
+// A custom query constructor or info call can generate additional selectors at runtime.
+func planRuleInstantCache(o *GroupOptions, parallel bool) func() *querier.InstantSelectCache {
+	hasParallelPhase := o.Opts.ConcurrencyExecuter != nil
+	if !o.Opts.RuleInstantSelectCache || (parallel && !hasParallelPhase) {
+		return nil
+	}
+	if o.Opts.EngineQueryCtor != nil {
+		return querier.NewInstantSelectCache
+	}
+
+	var selectors [][]*labels.Matcher
+	for _, rule := range o.Rules {
+		if (hasParallelPhase && rule.NoDependencyRules()) != parallel {
+			continue
+		}
+
 		expr := rule.Query()
 		if expr == nil {
 			continue
 		}
 
-		var mayRepeat bool
-		parser.Inspect(expr, func(node parser.Node, _ []parser.Node) error {
+		var hasDynamicSelectors bool
+		parser.Inspect(expr, func(node parser.Node, path []parser.Node) error {
 			switch n := node.(type) {
 			case *parser.Call:
-				mayRepeat = mayRepeat || n.Func.Name == "info"
+				hasDynamicSelectors = hasDynamicSelectors || n.Func.Name == "info"
 			case *parser.VectorSelector:
-				// Only matchers matter here: different offsets or @ times can resolve to the same read window.
-				selector := parser.VectorSelector{LabelMatchers: n.LabelMatchers}
-				key := selector.String()
-				if _, ok := seen[key]; ok {
-					mayRepeat = true
+				if isInstantRuleSelector(path) {
+					selectors = append(selectors, n.LabelMatchers)
 				}
-				seen[key] = struct{}{}
 			}
 
 			return nil
 		})
-		if mayRepeat {
-			return true
+
+		if hasDynamicSelectors {
+			return querier.NewInstantSelectCache
 		}
 	}
 
-	return false
+	return querier.NewRepeatedInstantSelectCacheFactory(selectors)
 }

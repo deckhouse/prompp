@@ -467,7 +467,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 	}
 
 	headID := q.head.ID()
-	encoded, ok := instantSelectMatcherKey(matchers, cache.maxBytes-len(headID))
+	encoded, ok := cache.matcherKey(matchers, headID)
 	if !ok {
 		return q.readInstant(ctx, window, matchers, nil)
 	}

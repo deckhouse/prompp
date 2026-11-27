@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -187,6 +188,29 @@ func TestGroupInstantSelectCachePreservesBatchAndTemplateReads(t *testing.T) {
 	require.Len(t, firstAlerts, 1)
 	require.Equal(t, "2", firstAlerts[0].Annotations.Get("observed"), "the template reads both sources")
 	require.Len(t, nextOutput, 2, "the next tick sees the late head row")
+}
+
+func TestGroupInstantSelectCacheReservesBudgetForRepeatedSelectors(t *testing.T) {
+	// Arrange
+	enableRuleBenchQueryStages(t)
+	registry := prometheus.NewRegistry()
+	loader, adapter := loadRuleBenchHead(t, registry, 1, 1)
+	engine := newRuleBenchEngine(t, nil)
+	opts := ruleBenchOptions(engine, adapter, loader.LocalStorage(), ruleQueryVariant{cache: true})
+	group := newRuleBenchGroup(t, opts, "mixed", time.Second, 1, benchEmptySelectors)
+
+	// Act
+	group.Eval(loader.Context(), time.Now())
+
+	// Assert
+	for _, rule := range group.Rules() {
+		require.NoError(t, rule.LastError(), rule.Name())
+	}
+	want := float64(benchEmptySelectors + 1)
+	require.Equal(t, map[string]float64{
+		benchStageLSS:         want,
+		benchStageDataStorage: want,
+	}, ruleBenchStageCounts(t, registry))
 }
 
 func TestGroupInstantSelectCacheSeparatesPhases(t *testing.T) {
