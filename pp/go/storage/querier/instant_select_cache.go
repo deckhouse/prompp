@@ -45,8 +45,9 @@ type InstantSelectCache struct {
 	maxEntries int
 	maxBytes   int
 
-	// repeatedMatchers is immutable and shared across ticks; nil admits dynamically generated selectors.
-	repeatedMatchers map[string]struct{}
+	// candidates is immutable and shared across ticks; nil admits dynamically generated selectors.
+	candidates     map[instantSelectCandidateKey]bool
+	evaluationTime int64
 }
 
 // NewInstantSelectCache creates an empty cache for one phase of rule evaluation.
@@ -55,33 +56,18 @@ func NewInstantSelectCache() *InstantSelectCache {
 }
 
 // NewRepeatedInstantSelectCacheFactory plans admission for static selectors in one rule phase.
-// It returns nil if no matcher set occurs more than once.
-func NewRepeatedInstantSelectCacheFactory(selectors [][]*labels.Matcher) func() *InstantSelectCache {
-	if len(selectors) < 2 {
+// The factory takes the rule evaluation timestamp in milliseconds, after applying the group offset.
+// It returns nil when no pair of selectors can share a window on any tick.
+func NewRepeatedInstantSelectCacheFactory(selectors []InstantSelectCandidate) func(int64) *InstantSelectCache {
+	candidates := planInstantSelectCandidates(selectors)
+	if len(candidates) == 0 {
 		return nil
 	}
 
-	seen := make(map[string]struct{}, len(selectors))
-	repeated := make(map[string]struct{})
-	for _, matchers := range selectors {
-		key, ok := instantSelectMatcherKey(matchers, instantSelectCacheBytes)
-		if !ok {
-			continue
-		}
-		if _, found := seen[key]; found {
-			repeated[key] = struct{}{}
-		} else {
-			seen[key] = struct{}{}
-		}
-	}
-
-	if len(repeated) == 0 {
-		return nil
-	}
-
-	return func() *InstantSelectCache {
+	return func(evaluationTime int64) *InstantSelectCache {
 		cache := NewInstantSelectCache()
-		cache.repeatedMatchers = repeated
+		cache.candidates = candidates
+		cache.evaluationTime = evaluationTime
 
 		return cache
 	}
@@ -139,11 +125,14 @@ func (c *InstantSelectCache) acquire(
 	}
 }
 
-// matcherKey returns a cache key only if this matcher set is eligible for admission.
-func (c *InstantSelectCache) matcherKey(matchers []*labels.Matcher, headID string) (string, bool) {
+// matcherKey returns a cache key only if the matcher set and window end are eligible for admission.
+func (c *InstantSelectCache) matcherKey(matchers []*labels.Matcher, headID string, end int64) (string, bool) {
 	key, ok := instantSelectMatcherKey(matchers, c.maxBytes-len(headID))
-	if ok && c.repeatedMatchers != nil {
-		_, ok = c.repeatedMatchers[key]
+	if ok && c.candidates != nil {
+		relativeKey := instantSelectCandidateKey{matchers: key, end: end - c.evaluationTime}
+		relative, hasRelative := c.candidates[relativeKey]
+		absolute, hasAbsolute := c.candidates[instantSelectCandidateKey{matchers: key, end: end, absolute: true}]
+		ok = relative || absolute || (hasRelative && hasAbsolute)
 	}
 
 	return key, ok
@@ -191,6 +180,30 @@ func (k instantSelectKey) bytes() int {
 type instantSelectWindow struct {
 	mint, maxt int64
 	sortSeries bool
+}
+
+//
+// InstantSelectCandidate
+//
+
+// InstantSelectCandidate identifies a static instant selector for admission planning.
+// EndMillis is relative to the rule evaluation timestamp unless Absolute is set.
+// All candidates in a phase use the same lookback and series order.
+type InstantSelectCandidate struct {
+	Matchers  []*labels.Matcher
+	EndMillis int64
+	Absolute  bool
+}
+
+//
+// instantSelectCandidateKey
+//
+
+// instantSelectCandidateKey identifies a potential window before the rule evaluation timestamp is known.
+type instantSelectCandidateKey struct {
+	matchers string
+	end      int64
+	absolute bool
 }
 
 //
@@ -512,4 +525,44 @@ func newCachedInstantSeriesSet(rows []cachedInstantSeries) storage.SeriesSet {
 	}
 
 	return &cachedInstantSeriesSet{rows: rows}
+}
+
+// planInstantSelectCandidates keeps repeated windows and singleton windows that can coincide
+// with a window using the other time anchor. True values mark windows repeated with the same anchor.
+func planInstantSelectCandidates(selectors []InstantSelectCandidate) map[instantSelectCandidateKey]bool {
+	if len(selectors) < 2 {
+		return nil
+	}
+
+	candidates := make(map[instantSelectCandidateKey]bool, len(selectors))
+	anchors := make(map[string]struct{ relative, absolute bool })
+	for _, selector := range selectors {
+		matchers, ok := instantSelectMatcherKey(selector.Matchers, instantSelectCacheBytes)
+		if !ok {
+			continue
+		}
+
+		key := instantSelectCandidateKey{matchers: matchers, end: selector.EndMillis, absolute: selector.Absolute}
+		_, seen := candidates[key]
+		candidates[key] = seen
+
+		anchor := anchors[matchers]
+		if selector.Absolute {
+			anchor.absolute = true
+		} else {
+			anchor.relative = true
+		}
+
+		anchors[matchers] = anchor
+	}
+
+	admitted := make(map[instantSelectCandidateKey]bool)
+	for key, repeated := range candidates {
+		anchor := anchors[key.matchers]
+		if repeated || (anchor.relative && anchor.absolute) {
+			admitted[key] = repeated
+		}
+	}
+
+	return admitted
 }

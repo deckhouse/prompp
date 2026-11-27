@@ -15,6 +15,7 @@ package rules
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -213,6 +214,59 @@ func TestGroupInstantSelectCacheReservesBudgetForRepeatedSelectors(t *testing.T)
 		require.NoError(t, rule.LastError(), rule.Name())
 	}
 	want := float64(benchEmptySelectors + 1)
+	require.Equal(t, map[string]float64{
+		benchStageLSS:         want,
+		benchStageDataStorage: want,
+	}, ruleBenchStageCounts(t, registry))
+}
+
+func TestGroupInstantSelectCacheReservesBudgetForRepeatedWindows(t *testing.T) {
+	// Arrange
+	enableRuleBenchQueryStages(t)
+	registry := prometheus.NewRegistry()
+	loader, adapter := loadRuleBenchHead(t, registry, 1, 1)
+	engine := promql.NewEngine(promql.EngineOpts{
+		MaxSamples:           10_000,
+		Timeout:              time.Second,
+		EnableAtModifier:     true,
+		EnableNegativeOffset: true,
+	})
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	opts := ruleBenchOptions(engine, adapter, loader.LocalStorage(), ruleQueryVariant{cache: true})
+	queryOffset := time.Second
+	evalTime := time.Now().Truncate(time.Second).Add(time.Second)
+	repeated := []string{
+		benchInput + " offset 1ms",
+		benchInput + " @ start() offset 1ms",
+		benchInput + " @ end()",
+		fmt.Sprintf("%s @ %d offset 1s", benchInput, evalTime.Add(time.Second).Unix()),
+	}
+	rules := make([]Rule, 0, benchEmptySelectors+len(repeated))
+	addRule := func(selector string) {
+		expr := mustExpr(t, "sum("+selector+")")
+		name := fmt.Sprintf("rule_shifted_window_%d", len(rules))
+		rules = append(rules, NewRecordingRule(name, expr, labels.EmptyLabels()))
+	}
+
+	for i := range benchEmptySelectors {
+		addRule(fmt.Sprintf("%s offset -%dms", benchInput, i+1))
+	}
+	for _, selector := range repeated {
+		addRule(selector)
+	}
+	group, err := NewGroup(GroupOptions{
+		Name: "shifted windows", Interval: time.Second, Rules: rules, Opts: opts, QueryOffset: &queryOffset,
+	})
+	require.NoError(t, err)
+
+	// Act
+	group.Eval(loader.Context(), evalTime.Add(queryOffset))
+
+	// Assert
+	for _, rule := range group.Rules() {
+		require.NoError(t, rule.LastError(), rule.Name())
+	}
+	want := float64(benchEmptySelectors + 2)
 	require.Equal(t, map[string]float64{
 		benchStageLSS:         want,
 		benchStageDataStorage: want,
