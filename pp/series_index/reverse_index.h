@@ -70,11 +70,11 @@ class SeriesIdSequenceSnapshot {
 
     Iterator(const SharedMemory<uint8_t>::SharedPtr& memory, const DeltaRLE::Encoder& encoder)
         : iterator_(DeltaRLE::DataSequence::decode_iterator(memory.get(), memory.items_count()), DeltaRLE::DataSequence::end(), &encoder),
-          count_(encoder.count()) {}
+          remaining_series_(encoder.count()) {}
 
     PROMPP(inline) Iterator& operator++() noexcept {
       ++iterator_;
-      --count_;
+      --remaining_series_;
       return *this;
     }
 
@@ -86,15 +86,15 @@ class SeriesIdSequenceSnapshot {
 
     // Keep the logical snapshot boundary when the shared buffer grows.
     PROMPP(inline) void skip_to(value_type target) noexcept {
-      count_ -= iterator_.skip_to<4>(target, count_);
+      remaining_series_ -= iterator_.skip_to<4>(target, remaining_series_);
     }
 
-    PROMPP(inline) bool operator==(const SeriesIdSequence::IteratorSentinel&) const noexcept { return count_ == 0; }
+    PROMPP(inline) bool operator==(const SeriesIdSequence::IteratorSentinel&) const noexcept { return remaining_series_ == 0; }
     PROMPP(inline) value_type operator*() const noexcept { return *iterator_; }
 
    private:
     SeriesIdSequence::Iterator iterator_;
-    uint32_t count_{};
+    uint32_t remaining_series_{};
   };
 
   [[nodiscard]] PROMPP(inline) Iterator begin() const noexcept { return {memory_, encoder_}; }

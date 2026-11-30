@@ -894,14 +894,14 @@ class CompactSequence {
     PROMPP(inline) value_type operator*() const noexcept { return Codec::decode(length_and_mask_, data_iterator_); }
 
     template <uint32_t kGroups>
-    PROMPP(inline) std::pair<uint32_t, uint32_t> skip_byte_zero_pairs(uint32_t limit, uint32_t pairs) noexcept
+    PROMPP(inline) std::pair<uint32_t, uint32_t> skip_byte_zero_pairs(uint32_t max_delta_sum_exclusive, uint32_t max_pairs) noexcept
       requires(kPreAllocationElementsCount == 8 && std::same_as<Codec, Codec0124>)
     {
-      if (limit <= 4 || offset_ % 8 != 0) {
+      if (max_delta_sum_exclusive <= 4 || offset_ % 8 != 0) {
         return {};
       }
 
-      const auto groups = std::min({kGroups, pairs / 4, (size_ - offset_) / 8});
+      const auto groups = std::min({kGroups, max_pairs / 4, (size_ - offset_) / 8});
       std::array<uint32_t, kGroups> sums;
       uint32_t read = 0;
       for (; read < groups; ++read) {
@@ -917,7 +917,8 @@ class CompactSequence {
 
       uint32_t sum = 0;
       uint32_t skipped = 0;
-      for (; skipped < read && sums[skipped] < limit - sum; ++skipped) {
+      // Leave a group that reaches the target for scalar decoding.
+      for (; skipped < read && sums[skipped] < max_delta_sum_exclusive - sum; ++skipped) {
         sum += sums[skipped];
       }
       if (skipped != 0) {

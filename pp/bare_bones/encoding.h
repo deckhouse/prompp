@@ -275,8 +275,8 @@ class DeltaTransform {
 
         if constexpr (requires { begin.template skip_byte_zero_pairs<kGroups>(target, remaining); }) {
           if (Base::repetitions_left() == 0) {
-            const auto limit = target - (last_ + delta);
-            const auto [skipped, sum] = begin.template skip_byte_zero_pairs<kGroups>(limit, remaining - advanced - 1);
+            const auto max_delta_sum_exclusive = target - (last_ + delta);
+            const auto [skipped, sum] = begin.template skip_byte_zero_pairs<kGroups>(max_delta_sum_exclusive, remaining - advanced - 1);
             last_ += sum;
             advanced += skipped;
           }

@@ -159,23 +159,6 @@ class MatchesMerger {
 
 class SetFilter {
  public:
-  template <class LabelIndex>
-  static SeriesIdSpan filter_label_values(SeriesIdSpan ids, const MissingOrAllowedValues& filter, const LabelIndex& labels) {
-    auto write = ids.begin();
-    for (const auto id : ids) {
-      const auto series = labels[id];
-      auto label = series.begin();
-      const auto end = series.end();
-      while (label != end && label.name_id() != filter.name_id) {
-        ++label;
-      }
-      if (label == end || std::ranges::binary_search(filter.value_ids, label.value_id())) {
-        *write++ = id;
-      }
-    }
-    return ids.first(static_cast<size_t>(write - ids.begin()));
-  }
-
   template <bool kKeepMatches, class Posting>
   static PROMPP(inline) SeriesIdSpan filter(SeriesIdSpan ids, const Posting& posting) {
     if (ids.empty()) {

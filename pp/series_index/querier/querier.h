@@ -74,21 +74,25 @@ class Querier {
   };
 
   template <class Index, class LabelMatchers>
+  [[nodiscard]] static QuerierStatus prepare_selector(const Index& index, const LabelMatchers& label_matchers, Selector& selector) {
+    const MatchResolver resolver(index.reverse_index());
+    SelectorQuerier<typename Index::TrieIndex, Selector, MatchResolver> planner(index.trie_index(), resolver, index.shrink_state().is_normal());
+    return planner.query(label_matchers, selector);
+  }
+
+  template <class Index, class LabelMatchers>
   [[nodiscard]] static QuerierResult query(const Index& index, const LabelMatchers& label_matchers) {
     Selector selector;
-    if (const auto status = SelectorQuerier<typename Index::TrieIndex, Selector, MatchResolver>{index.trie_index(), MatchResolver(index.reverse_index()),
-                                                                                                index.shrink_state().is_normal()}
-                                .query(label_matchers, selector);
-        status != QuerierStatus::kMatch) {
+    if (const auto status = prepare_selector(index, label_matchers, selector); status != QuerierStatus::kMatch) {
       return {.status = status};
     }
 
-    return Querier().query(selector,
-                           [&index](SeriesIdSpan ids, const MissingOrAllowedValues& filter) { return SetFilter::filter_label_values(ids, filter, index); });
+    return Querier().query(selector, index);
   }
 
-  template <class FilterLabelValues>
-  [[nodiscard]] QuerierResult query(Selector& selector, const FilterLabelValues& filter_label_values) {
+  // Use the label rows from the LSS that prepared the selector.
+  template <class LabelRows>
+  [[nodiscard]] QuerierResult query(Selector& selector, const LabelRows& label_rows) {
     for (auto& matcher : selector.matchers) {
       if (matcher.is_positive()) {
         matcher.cardinality = get_cardinality(matcher);
@@ -118,7 +122,7 @@ class Querier {
     }
 
     for (const auto& filter : selector.label_value_filters) {
-      ids = filter_label_values(ids, filter);
+      ids = retain_missing_or_allowed_values(ids, filter, label_rows);
       if (ids.empty()) {
         return result;
       }
@@ -147,6 +151,23 @@ class Querier {
     }
     assert(count <= std::numeric_limits<Cardinality>::max());
     return static_cast<Cardinality>(count);
+  }
+
+  template <class LabelRows>
+  static SeriesIdSpan retain_missing_or_allowed_values(SeriesIdSpan ids, const MissingOrAllowedValues& filter, const LabelRows& labels) {
+    auto write = ids.begin();
+    for (const auto id : ids) {
+      const auto series = labels[id];
+      auto label = series.begin();
+      const auto end = series.end();
+      while (label != end && label.name_id() != filter.name_id) {
+        ++label;
+      }
+      if (label == end || std::ranges::binary_search(filter.value_ids, label.value_id())) {
+        *write++ = id;
+      }
+    }
+    return ids.first(static_cast<size_t>(write - ids.begin()));
   }
 
   template <bool kKeepMatches>
