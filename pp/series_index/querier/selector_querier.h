@@ -269,7 +269,7 @@ class SelectorQuerier {
       return;
     }
 
-    fill_matcher_without_excludes(values_trie.count(), match_resolver_.value_resolver(name_id), matcher.matches);
+    append_complement_postings(values_trie.count(), value_ids_, match_resolver_.value_resolver(name_id), matcher.matches);
     matcher.status = MatchStatus::kPartialMatch;
     matcher.invert();
   }
@@ -290,17 +290,20 @@ class SelectorQuerier {
     return status;
   }
 
-  void fill_matcher_without_excludes(uint32_t values_trie_count, const auto& value_resolver, Selector::Matcher::Matches& matches) {
-    assert(value_ids_.size() <= values_trie_count);
-    matches.reserve(values_trie_count - value_ids_.size());
+  static void append_complement_postings(uint32_t values_trie_count,
+                                         const BareBones::Vector<uint32_t>& sorted_allowed_value_ids,
+                                         const auto& value_resolver,
+                                         Selector::Matcher::Matches& matches) {
+    assert(sorted_allowed_value_ids.size() <= values_trie_count);
+    matches.reserve(values_trie_count - sorted_allowed_value_ids.size());
 
     uint32_t value_id = 0;
-    for (const auto excluded_value_id : value_ids_) {
-      for (; value_id < excluded_value_id; ++value_id) {
+    for (const auto allowed_id : sorted_allowed_value_ids) {
+      for (; value_id < allowed_id; ++value_id) {
         matches.emplace_back(value_resolver(value_id));
       }
 
-      value_id = excluded_value_id + 1;
+      value_id = allowed_id + 1;
     }
 
     for (; value_id < values_trie_count; ++value_id) {

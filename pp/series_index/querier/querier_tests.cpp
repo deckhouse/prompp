@@ -192,6 +192,12 @@ INSTANTIATE_TEST_SUITE_P(NegativeMatcher,
                                                              },
                                                          .expected = {.series_id_list = {}, .status = QuerierStatus::kNoMatch}}));
 
+INSTANTIATE_TEST_SUITE_P(ExcludeMultiplePostings,
+                         QuerierFixture,
+                         testing::Values(QuerierTestCase{.label_matchers = {{.name = "job", .value = "cron", .type = MatcherType::kExactMatch},
+                                                                            {.name = "task", .value = "php|python", .type = MatcherType::kRegexpNotMatch}},
+                                                         .expected = {.series_id_list = {0}, .status = QuerierStatus::kMatch}}));
+
 INSTANTIATE_TEST_SUITE_P(AnythingMatcher,
                          QuerierFixture,
                          testing::Values(QuerierTestCase{.label_matchers = {{.name = "job", .value = "cron", .type = MatcherType::kExactMatch},

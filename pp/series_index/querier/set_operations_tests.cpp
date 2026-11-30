@@ -122,22 +122,18 @@ TEST(SetFilterTest, IntersectCompactsIntoInput) {
   EXPECT_TRUE(std::ranges::equal(expected, result));
 }
 
-TEST_F(PostingSequencesFixture, FilterByUnion) {
+TEST_F(PostingSequencesFixture, IntersectUnionKeepsEachCandidateOnce) {
   // Arrange
   const auto matches = make_matches({{2, 4, 7}, {4, 6, 8}});
   std::vector<uint32_t> retained{0, 2, 4, 6, 8, 10};
-  auto removed = retained;
   const std::vector<uint32_t> expected_retained{2, 4, 6, 8};
-  const std::vector<uint32_t> expected_removed{0, 10};
   MatchesMerger merger;
 
   // Act
-  const auto intersection = SetFilter::filter<true>(SeriesIdSpan(retained), merger, matches);
-  const auto difference = SetFilter::filter<false>(SeriesIdSpan(removed), merger, matches);
+  const auto intersection = SetFilter::intersect_union(SeriesIdSpan(retained), merger, matches);
 
   // Assert
   EXPECT_TRUE(std::ranges::equal(expected_retained, intersection));
-  EXPECT_TRUE(std::ranges::equal(expected_removed, difference));
 }
 
 TEST_F(PostingSequencesFixture, IntersectWideUnionSkipsGapsAndKeepsEachCandidateOnce) {

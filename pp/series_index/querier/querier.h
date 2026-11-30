@@ -186,7 +186,7 @@ class Querier {
       if (matcher.matches.size() > 2 && matcher.cardinality / kMinPostingToCandidateRatioForSeek >= ids.size()) {
         return matches_merger_.intersect(ids, matcher.matches);
       }
-      return SetFilter::filter<true>(ids, matches_merger_, matcher.matches);
+      return SetFilter::intersect_union(ids, matches_merger_, matcher.matches);
     } else {
       for (const auto& posting : matcher.matches) {
         ids = SetFilter::filter<false>(ids, posting);
