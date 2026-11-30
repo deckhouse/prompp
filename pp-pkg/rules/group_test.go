@@ -130,8 +130,8 @@ func TestGroupInstantSelectCachePreservesBatchAndTemplateReads(t *testing.T) {
 	appendLateSample := func(ctx context.Context, ts time.Time) error {
 		app := adapter.Appender(ctx)
 		late := labels.FromStrings(labels.MetricName, metric, "source", "active")
-		if _, err := app.Append(0, late, ts.UnixMilli(), 9); err != nil {
-			return err
+		if _, errAppend := app.Append(0, late, ts.UnixMilli(), 9); errAppend != nil {
+			return errAppend
 		}
 
 		return app.Commit()
@@ -155,8 +155,8 @@ func TestGroupInstantSelectCachePreservesBatchAndTemplateReads(t *testing.T) {
 				) (promql.Vector, error) {
 					if t.Equal(ts) && FromOriginContext(ctx).Name == metric {
 						// Arrives after the active-head miss for metric was cached.
-						if err := appendLateSample(ctx, t); err != nil {
-							return nil, err
+						if errAppend := appendLateSample(ctx, t); errAppend != nil {
+							return nil, errAppend
 						}
 					}
 
@@ -314,11 +314,11 @@ func TestGroupInstantSelectCacheSeparatesPhases(t *testing.T) {
 					if FromOriginContext(ctx).Name == last.Name() {
 						app := adapter.Appender(ctx)
 						late := labels.FromStrings(labels.MetricName, input, "source", "late")
-						if _, err := app.Append(0, late, t.UnixMilli(), 1); err != nil {
-							return nil, err
+						if _, errAppend := app.Append(0, late, t.UnixMilli(), 1); errAppend != nil {
+							return nil, errAppend
 						}
-						if err := app.Commit(); err != nil {
-							return nil, err
+						if errCommit := app.Commit(); errCommit != nil {
+							return nil, errCommit
 						}
 					}
 

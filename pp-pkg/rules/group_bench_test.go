@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -192,8 +193,13 @@ func loadRuleBenchHead(
 	app := adapter.Appender(loader.Context())
 	ts := time.Now().UnixMilli()
 	for job := range jobs {
+		jobLabel := strconv.Itoa(job)
 		for row := range rows {
-			lset := labels.FromStrings(labels.MetricName, benchInput, "job", fmt.Sprint(job), "instance", fmt.Sprint(row))
+			lset := labels.FromStrings(
+				labels.MetricName, benchInput,
+				"job", jobLabel,
+				"instance", strconv.Itoa(row),
+			)
 			_, err := app.Append(0, lset, ts, 1)
 			require.NoError(b, err)
 		}
@@ -235,7 +241,7 @@ func newRuleBenchRules(b testing.TB, name string, jobs, emptySelectors int) []Ru
 			job = (i - emptySelectors) % jobs
 		}
 
-		expr, err := parser.ParseExpr(fmt.Sprintf(`sum(%s{job=%q}) + %d`, benchInput, fmt.Sprint(job), i))
+		expr, err := parser.ParseExpr(fmt.Sprintf(`sum(%s{job=%q}) + %d`, benchInput, strconv.Itoa(job), i))
 		require.NoError(b, err)
 		rule := NewRecordingRule(fmt.Sprintf("rule_bench_%s_%d", name, i), expr, labels.EmptyLabels())
 		rule.SetNoDependencyRules(true)

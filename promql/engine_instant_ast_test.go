@@ -212,8 +212,8 @@ func (s *instantASTSuite) TestValidation() {
 
 			// Assert
 			if tc.wantErr != nil {
-				s.ErrorIs(wantErr, tc.wantErr)
-				s.ErrorIs(gotErr, tc.wantErr)
+				s.Require().ErrorIs(wantErr, tc.wantErr)
+				s.Require().ErrorIs(gotErr, tc.wantErr)
 				return
 			}
 
