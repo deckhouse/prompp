@@ -247,7 +247,7 @@ class DeltaTransform {
     }
 
     // Advance to the first value at least target or consume the caller's remaining count.
-    template <uint32_t kGroups, class Iterator, class Sentinel>
+    template <class Iterator, class Sentinel>
       requires requires(Decoder& decoder, value_type n) {
         decoder.repetitions_left();
         decoder.skip_repetitions(n);
@@ -273,14 +273,6 @@ class DeltaTransform {
           }
         }
 
-        if constexpr (requires { begin.template skip_byte_zero_pairs<kGroups>(target, remaining); }) {
-          if (Base::repetitions_left() == 0) {
-            const auto max_delta_sum_exclusive = target - (last_ + delta);
-            const auto [skipped, sum] = begin.template skip_byte_zero_pairs<kGroups>(max_delta_sum_exclusive, remaining - advanced - 1);
-            last_ += sum;
-            advanced += skipped;
-          }
-        }
         next(begin, end, encoder);
         ++advanced;
       }
@@ -524,11 +516,10 @@ class EncodedSequence {
       return retval;
     }
 
-    template <uint32_t kGroups>
     PROMPP(inline) value_type skip_to(value_type target, value_type remaining) noexcept
-      requires requires(Iterator& it) { it.decoder_.template skip_to<kGroups>(it.begin_, it.end_, *it.encoder_, target, remaining); }
+      requires requires(Iterator& it) { it.decoder_.skip_to(it.begin_, it.end_, *it.encoder_, target, remaining); }
     {
-      return decoder_.template skip_to<kGroups>(begin_, end_, *encoder_, target, remaining);
+      return decoder_.skip_to(begin_, end_, *encoder_, target, remaining);
     }
 
     PROMPP(inline) bool operator==(const IteratorSentinel&) const noexcept { return decoder_.is_finished(begin_, end_, *encoder_); }

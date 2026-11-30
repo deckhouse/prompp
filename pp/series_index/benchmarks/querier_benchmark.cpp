@@ -163,6 +163,49 @@ const LabelMatchers kExcludingMonitoringPods{
     {.name = "pod", .value = "prometheus-main-0|prometheus-main-1|prometheus-longterm-0", .type = kRegexpNotMatch},
 };
 
+// The 56 pod names come from the saved Zerg query. Some pods are absent from this LSS.
+constexpr char kZergPods[] =
+    "monitoring-ping-pftxm|trickster-5dd7b47d78-tcr7g|control-plane-proxy-9dj7z|trickster-5dd7b47d78-pbdm9|"
+    "node-exporter-86tpk|monitoring-ping-qwjvh|monitoring-ping-jppdq|aggregating-proxy-6b854958f4-r7z4k|"
+    "grafana-dex-authenticator-7499fbc579-d4r9q|prometheus-main-0|prometheus-metrics-adapter-5b795d444d-5r2pt|"
+    "node-exporter-t8wtr|oom-kills-exporter-vzk4s|monitoring-ping-hpgm9|oom-kills-exporter-cq7gg|kube-state-metrics-68f9b5866d-5w59n|"
+    "aggregating-proxy-6b854958f4-ggvhn|monitoring-ping-rvq54|oom-kills-exporter-zkk9h|grafana-v10-546d94b556-dxnkc|"
+    "control-plane-proxy-cbqrx|node-exporter-pnfhr|grafana-dex-authenticator-7499fbc579-42b5s|monitoring-ping-4z698|"
+    "prometheus-pp-terrans-0|prometheus-main-1|oom-kills-exporter-cc8dm|extended-monitoring-exporter-57795945b5-bbnwn|"
+    "node-exporter-cmcgn|node-exporter-k6wh9|memcached-1|fkm-1|node-exporter-vx7vs|oom-kills-exporter-gshws|"
+    "control-plane-proxy-6h5gf|fkm-0|monitoring-ping-9h2kv|prometheus-pp-zerg-0|fkm-2|alerts-receiver-7bb79db749-555pj|"
+    "node-exporter-xvjqp|prometheus-metrics-adapter-5b795d444d-8nxkn|prometheus-metrics-adapter-5b795d444d-c76qq|"
+    "prometheus-pp-protoss-0|kube-state-metrics-68f9b5866d-jdd9v|oom-kills-exporter-7qw7x|prometheus-longterm-0|"
+    "grafana-v10-546d94b556-clhdt|oom-kills-exporter-45ffz|monitoring-ping-7vjb6|memcached-0|node-exporter-lmj27|"
+    "image-availability-exporter-6cf86c8b6-rwwdr|oom-kills-exporter-srszh|webhooks-54f54d655c-pz7w8|"
+    "kruise-controller-manager-7cb6b5cf65-fz66g";
+
+const LabelMatchers kMonitoringPods56{
+    {.name = "__name__", .value = "kube_pod_container_info", .type = kExactMatch},
+    {.name = "namespace", .value = "d8-monitoring", .type = kExactMatch},
+    {.name = "container", .value = "POD", .type = kExactNotMatch},
+    {.name = "pod", .value = kZergPods, .type = kRegexpMatch},
+};
+
+const LabelMatchers kExcludingMonitoringPods56{
+    {.name = "__name__", .value = "kube_pod_container_info", .type = kExactMatch},
+    {.name = "namespace", .value = "d8-monitoring", .type = kExactMatch},
+    {.name = "container", .value = "POD", .type = kExactNotMatch},
+    {.name = "pod", .value = kZergPods, .type = kRegexpNotMatch},
+};
+
+const LabelMatchers kRuleEtcdLatency{
+    {.name = "__name__", .value = "etcd_request_duration_seconds_bucket", .type = kExactMatch},
+    {.name = "job", .value = "kube-apiserver", .type = kExactMatch},
+    {.name = "namespace", .value = "d8-.*|kube-.*|upmeter-.*|", .type = kRegexpMatch},
+};
+
+const LabelMatchers kDashboardEnginePhase{
+    {.name = "__name__", .value = "prometheus_engine_query_duration_seconds_sum", .type = kExactMatch},
+    {.name = "job", .value = "prometheus", .type = kExactMatch},
+    {.name = "pod", .value = "prometheus-main-0", .type = kExactMatch},
+};
+
 void LssQuery(benchmark::State& state, const LabelMatchers& matchers, bool expect_empty = false) {
   PROMPP_PROFILE(function);
   const auto* lss = get_lss();
@@ -214,5 +257,9 @@ BENCHMARK_CAPTURE(LssQuery, RulePodCpu, kRulePodCpu)->ComputeStatistics("min", b
 BENCHMARK_CAPTURE(LssQuery, RuleKubeletDown, kRuleKubeletDown)->ComputeStatistics("min", benchmark::min_time);
 BENCHMARK_CAPTURE(LssQuery, MonitoringPods, kMonitoringPods)->ComputeStatistics("min", benchmark::min_time);
 BENCHMARK_CAPTURE(LssQuery, ExcludingMonitoringPods, kExcludingMonitoringPods)->ComputeStatistics("min", benchmark::min_time);
+BENCHMARK_CAPTURE(LssQuery, MonitoringPods56, kMonitoringPods56)->ComputeStatistics("min", benchmark::min_time);
+BENCHMARK_CAPTURE(LssQuery, ExcludingMonitoringPods56, kExcludingMonitoringPods56)->ComputeStatistics("min", benchmark::min_time);
+BENCHMARK_CAPTURE(LssQuery, RuleEtcdLatency, kRuleEtcdLatency)->ComputeStatistics("min", benchmark::min_time);
+BENCHMARK_CAPTURE(LssQuery, DashboardEnginePhase, kDashboardEnginePhase)->ComputeStatistics("min", benchmark::min_time);
 
 }  // namespace

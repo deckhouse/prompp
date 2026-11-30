@@ -86,7 +86,7 @@ class SeriesIdSequenceSnapshot {
 
     // Keep the logical snapshot boundary when the shared buffer grows.
     PROMPP(inline) void skip_to(value_type target) noexcept {
-      remaining_series_ -= iterator_.skip_to<4>(target, remaining_series_);
+      remaining_series_ -= iterator_.skip_to(target, remaining_series_);
     }
 
     PROMPP(inline) bool operator==(const SeriesIdSequence::IteratorSentinel&) const noexcept { return remaining_series_ == 0; }
