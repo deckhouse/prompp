@@ -138,11 +138,11 @@ TEST_F(PostingSequencesFixture, IntersectUnionKeepsEachCandidateOnce) {
 
 TEST_F(PostingSequencesFixture, IntersectWideUnionSkipsGapsAndKeepsEachCandidateOnce) {
   // Arrange
-  std::vector<uint32_t> alternating_deltas;
-  for (uint32_t i = 0; i < 160; ++i) {
-    alternating_deltas.push_back(3 * (i / 2) + i % 2);
+  std::vector<uint32_t> posting_ids(160);
+  for (uint32_t i = 0; i < posting_ids.size(); ++i) {
+    posting_ids[i] = 3 * (i / 2) + i % 2;
   }
-  const auto matches = make_matches({alternating_deltas, {1, 5, 110, 120, 150, 903}, {0, 23, 110, 250}});
+  const auto matches = make_matches({posting_ids, {1, 5, 110, 120, 150, 903}, {0, 23, 110, 250}});
   std::vector<uint32_t> candidates{110, 120, 150, 250, 900};
   const std::vector<uint32_t> expected{110, 120, 150, 250};
   MatchesMerger merger;
