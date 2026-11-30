@@ -693,7 +693,7 @@ func (s *RotateLSSSuite) TestQueryOptionalLabelAcrossShrink() {
 	newLSS := cppbridge.NewQueryableLssStorage()
 	rotation := s.rotate(uint32(len(rows)), oldLSS, newLSS)
 	s.Require().Equal(labelSetToCppBridgeLabels(rows[1:]), newLSS.GetLabelSets([]uint32{0, 1, 2}).LabelsSets())
-	s.Require().NotEqual(oldIDs[1], uint32(1))
+	s.Require().NotEqual(uint32(1), oldIDs[1])
 	check(oldLSS)
 	check(newLSS)
 	runtime.KeepAlive(rotation)
