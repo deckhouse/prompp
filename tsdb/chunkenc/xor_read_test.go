@@ -266,6 +266,20 @@ func FuzzXORReadRoundTrip(f *testing.F) {
 		f.Add(seed)
 	}
 
+	f.Add([]byte(""))
+	f.Add([]byte("A"))
+	f.Add([]byte("X"))
+	f.Add([]byte("b7"))
+	f.Add([]byte("B1"))
+	f.Add([]byte("02"))
+	f.Add([]byte(" 7"))
+	f.Add([]byte("X2"))
+	f.Add([]byte("X1"))
+	f.Add([]byte("200000000"))
+	f.Add([]byte("000000000"))
+	f.Add([]byte("c100000A0"))
+	f.Add([]byte("0000000001"))
+
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) == 0 || len(data) > 2048 {
 			t.Skip()
