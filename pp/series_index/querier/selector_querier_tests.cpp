@@ -103,6 +103,16 @@ INSTANTIATE_TEST_SUITE_P(
                                                {.status = MatchStatus::kEmptyMatch, .type = MatcherType::kExactNotMatch}}}}}));
 
 INSTANTIATE_TEST_SUITE_P(
+    OverlappingRegexpAlternatives,
+    SelectorQuerierFixture,
+    testing::Values(SelectorQuerierTestCase{
+        .label_sets = {{{"task", "php"}}, {{"task", "ahp"}}, {{"task", "python"}}},
+        .label_matchers = {{.name = "task", .value = "php|.hp", .type = MatcherType::kRegexpMatch}},
+        .expected = {
+            .status = QuerierStatus::kMatch,
+            .selector = {.matchers = {{.matches = {0, 1}, .label_name_match = 0, .status = MatchStatus::kPartialMatch, .type = MatcherType::kRegexpMatch}}}}}));
+
+INSTANTIATE_TEST_SUITE_P(
     InvalidRegexp,
     SelectorQuerierFixture,
     testing::Values(

@@ -660,6 +660,45 @@ func (s *RotateLSSSuite) TestCheckQueryOnFreezeLSS2() {
 	runtime.KeepAlive(snapshot)
 }
 
+func (s *RotateLSSSuite) TestQueryOptionalLabelAcrossShrink() {
+	rows := []model.LabelSet{
+		model.LabelSetFromPairs("job", "other", "namespace", "unused"),
+		model.LabelSetFromPairs("job", "api"),
+		model.LabelSetFromPairs("job", "api", "namespace", "prod"),
+		model.LabelSetFromPairs("job", "api", "namespace", "dev"),
+	}
+	source := cppbridge.NewQueryableLssStorage()
+	for _, row := range rows {
+		source.FindOrEmplace(row)
+	}
+
+	oldLSS := cppbridge.NewQueryableLssStorage()
+	source.CreateLabelSetSnapshot().CopyAddedSeries(source.BitsetSeries(), oldLSS)
+	oldIDs := make([]uint32, 0, len(rows)-1)
+	for _, row := range rows[1:] {
+		oldIDs = append(oldIDs, oldLSS.FindOrEmplace(row).LabelSetID)
+	}
+
+	matchers := []model.LabelMatcher{
+		{Name: "job", Value: "api", MatcherType: model.MatcherTypeExactMatch},
+		{Name: "namespace", Value: "|prod", MatcherType: model.MatcherTypeRegexpMatch},
+	}
+	check := func(lss *cppbridge.LabelSetStorage) {
+		selector, status := lss.QuerySelector(matchers)
+		s.Require().Equal(cppbridge.LSSQueryStatusMatch, status)
+		s.ElementsMatch(labelSetToCppBridgeLabels(rows[1:3]), s.convertQueryResultToLabelSets(lss.CreateLabelSetSnapshot(), selector))
+	}
+	check(oldLSS)
+
+	newLSS := cppbridge.NewQueryableLssStorage()
+	rotation := s.rotate(uint32(len(rows)), oldLSS, newLSS)
+	s.Require().Equal(labelSetToCppBridgeLabels(rows[1:]), newLSS.GetLabelSets([]uint32{0, 1, 2}).LabelsSets())
+	s.Require().NotEqual(uint32(1), oldIDs[1])
+	check(oldLSS)
+	check(newLSS)
+	runtime.KeepAlive(rotation)
+}
+
 func (s *RotateLSSSuite) TestCopyOnRotateEmplaceNewLS() {
 	// Arrange
 	newLSS := cppbridge.NewQueryableLssStorage()

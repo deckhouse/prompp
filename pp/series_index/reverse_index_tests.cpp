@@ -12,6 +12,12 @@ using series_index::SeriesReverseIndex;
 class SeriesIdSequenceSnapshotFixture : public ::testing::Test {
  protected:
   SeriesIdSequence sequence_{};
+
+  void append_alternating_deltas(uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+      sequence_.push_back(3 * (i / 2) + i % 2);
+    }
+  }
 };
 
 TEST_F(SeriesIdSequenceSnapshotFixture, UseSnapsotAfterModifySource) {
@@ -26,6 +32,72 @@ TEST_F(SeriesIdSequenceSnapshotFixture, UseSnapsotAfterModifySource) {
 
   // Assert
   EXPECT_THAT(snapshot, testing::ElementsAre(0U, 1U, 2U));
+}
+
+TEST_F(SeriesIdSequenceSnapshotFixture, SkipToPreservesRunValuesAndSnapshotBoundary) {
+  // Arrange
+  sequence_.push_back(1);
+  sequence_.push_back(3);
+  sequence_.push_back(5);
+  sequence_.push_back(7);
+  sequence_.push_back(12);
+  sequence_.push_back(17);
+  sequence_.push_back(22);
+  const SeriesIdSequenceSnapshot snapshot(sequence_);
+  sequence_.push_back(27);
+  auto cursor = snapshot.begin();
+
+  // Act
+  cursor.skip_to(6);
+  const auto in_first_run = *cursor;
+  cursor.skip_to(18);
+  const auto in_second_run = *cursor;
+  cursor.skip_to(23);
+
+  // Assert
+  EXPECT_EQ(7U, in_first_run);
+  EXPECT_EQ(22U, in_second_run);
+  EXPECT_TRUE(cursor == snapshot.end());
+}
+
+TEST_F(SeriesIdSequenceSnapshotFixture, SkipToCrossesSeveralGroupsAndKeepsAnEqualTarget) {
+  // Arrange
+  append_alternating_deltas(128);
+  const SeriesIdSequenceSnapshot snapshot(sequence_);
+  auto cursor = snapshot.begin();
+
+  // Act
+  cursor.skip_to(149);
+  const auto first = *cursor;
+  cursor.skip_to(150);
+  const auto equal = *cursor;
+  cursor.skip_to(190);
+  const auto last = *cursor;
+  cursor.skip_to(191);
+
+  // Assert
+  EXPECT_EQ(150U, first);
+  EXPECT_EQ(150U, equal);
+  EXPECT_EQ(190U, last);
+  EXPECT_EQ(snapshot.end(), cursor);
+}
+
+TEST_F(SeriesIdSequenceSnapshotFixture, SkipToDoesNotReadAppendedGroups) {
+  // Arrange
+  append_alternating_deltas(70);
+  const SeriesIdSequenceSnapshot snapshot(sequence_);
+  sequence_.push_back(300);
+  sequence_.push_back(303);
+  auto cursor = snapshot.begin();
+
+  // Act
+  cursor.skip_to(102);
+  const auto before_end = *cursor;
+  cursor.skip_to(104);
+
+  // Assert
+  EXPECT_EQ(102U, before_end);
+  EXPECT_EQ(snapshot.end(), cursor);
 }
 
 class LabelReverseIndexFixture : public testing::Test {
