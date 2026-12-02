@@ -45,19 +45,19 @@ const (
 
 // NewRuleDetail creates a RuleDetail from a given Rule.
 func NewRuleDetail(r Rule) RuleDetail {
-	var kind string
-	switch r.(type) {
+	var kind, text string
+	switch rule := r.(type) {
 	case *AlertingRule:
-		kind = KindAlerting
+		kind, text = KindAlerting, rule.vectorText
 	case *RecordingRule:
-		kind = KindRecording
+		kind, text = KindRecording, rule.vectorText
 	default:
 		panic(fmt.Sprintf(`unknown rule type "%T"`, r))
 	}
 
 	return RuleDetail{
 		Name:              r.Name(),
-		Query:             r.Query().String(),
+		Query:             text,
 		Labels:            r.Labels(),
 		Kind:              kind,
 		NoDependentRules:  r.NoDependentRules(),

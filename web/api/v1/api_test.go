@@ -328,11 +328,10 @@ func (m *rulesRetrieverMock) CreateRuleGroups() {
 	}
 	engine := promqltest.NewTestEngineWithOpts(m.testing, engineOpts)
 	opts := &rules.ManagerOptions{
-		Engine:          engine,                // PP_CHANGES.md: rebuild on cpp
-		FanoutQueryable: fanoutStorage,         // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: rules.EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-		Batcher:         adapter,               // PP_CHANGES.md: rebuild on cpp
-		Queryable:       fanoutStorage,         // PP_CHANGES.md: rebuild on cpp
+		Engine:          engine,        // PP_CHANGES.md: rebuild on cpp
+		FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+		Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
 		Context:         context.Background(),
 		Logger:          log.NewNopLogger(),
 		NotifyFunc:      func(ctx context.Context, expr string, alerts ...*rules.Alert) {},

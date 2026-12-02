@@ -37,6 +37,7 @@ import (
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
+	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -62,6 +63,9 @@ type Group struct {
 	done        chan struct{}
 	terminated  chan struct{}
 	managerDone chan struct{}
+
+	newParallelInstantCache   func(int64) *querier.InstantSelectCache
+	newSequentialInstantCache func(int64) *querier.InstantSelectCache
 
 	logger log.Logger
 
@@ -150,6 +154,9 @@ func NewGroup(o GroupOptions) (*Group, error) {
 		state:               state,
 		evalIterationFunc:   evalIterationFunc,
 		concurrencyExecuter: o.Opts.ConcurrencyExecuter,
+
+		newParallelInstantCache:   planRuleInstantCache(&o, true),
+		newSequentialInstantCache: planRuleInstantCache(&o, false),
 	}, nil
 }
 
@@ -928,11 +935,13 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 		wg             sync.WaitGroup
 		mtx            sync.Mutex
 		concurrencyApp = bs.Appender(ctx)
-		queryFunc      = g.opts.EngineQueryCtor(g.opts.Engine, g.opts.FanoutQueryable)
 	)
 
 	ruleQueryOffset := g.QueryOffset()
-	g.state.SetDefTimestamp(ts.Add(-ruleQueryOffset).UnixMilli())
+	evaluationTime := ts.Add(-ruleQueryOffset).UnixMilli()
+	g.state.SetDefTimestamp(evaluationTime)
+	queries := g.ruleQueries(g.opts.FanoutQueryable, g.newParallelInstantCache, evaluationTime)
+
 	concurrencyEval := func(i int, rule Rule, cleanup func()) {
 		if cleanup != nil {
 			defer cleanup()
@@ -956,7 +965,7 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 
 		g.metrics.EvalTotal.WithLabelValues(GroupKey(g.File(), g.Name())).Inc()
 
-		vector, err := rule.Eval(spanCtx, ruleQueryOffset, ts, queryFunc, g.opts.ExternalURL, g.Limit())
+		vector, err := rule.Eval(spanCtx, ruleQueryOffset, ts, queries, g.opts.ExternalURL, g.Limit())
 		if err != nil {
 			rule.SetHealth(HealthBad)
 			rule.SetLastError(err)
@@ -1046,6 +1055,29 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 	return samplesTotal.Add(g.sequentiallyEval(ctx, ts, sequentiallyRules, bs))
 }
 
+// ruleQueries builds a fresh scope for one evaluation phase, not for template queries.
+func (g *Group) ruleQueries(
+	q storage.Queryable,
+	newCache func(int64) *querier.InstantSelectCache,
+	evaluationTime int64,
+) RuleQueries {
+	ctor := g.opts.EngineQueryCtor
+	if ctor == nil {
+		ctor = engineRuleQueries
+	}
+
+	queries := ctor(g.opts.Engine, q)
+	if newCache != nil {
+		cache := newCache(evaluationTime)
+		eval := queries.Expr
+		queries.Expr = func(ctx context.Context, expr parser.Expr, text string, t time.Time) (promql.Vector, error) {
+			return eval(cache.Context(ctx), expr, text, t)
+		}
+	}
+
+	return queries
+}
+
 // sequentiallyEval evaluates the rules sequentially.
 func (g *Group) sequentiallyEval(
 	ctx context.Context,
@@ -1057,16 +1089,17 @@ func (g *Group) sequentiallyEval(
 		return 0
 	}
 
-	var (
-		samplesTotal float64
-		queryFunc    = g.opts.EngineQueryCtor(
-			g.opts.Engine,
-			storage.NewFanoutQueryable(bs, g.opts.FanoutQueryable),
-		)
+	ruleQueryOffset := g.QueryOffset()
+	evaluationTime := ts.Add(-ruleQueryOffset).UnixMilli()
+	g.state.SetDefTimestamp(evaluationTime)
+	queries := g.ruleQueries(
+		storage.NewFanoutQueryable(bs, g.opts.FanoutQueryable),
+		g.newSequentialInstantCache,
+		evaluationTime,
 	)
 
-	ruleQueryOffset := g.QueryOffset()
-	g.state.SetDefTimestamp(ts.Add(-ruleQueryOffset).UnixMilli())
+	var samplesTotal float64
+
 	eval := func(i int, rule Rule, cleanup func()) {
 		if cleanup != nil {
 			defer cleanup()
@@ -1090,7 +1123,7 @@ func (g *Group) sequentiallyEval(
 
 		g.metrics.EvalTotal.WithLabelValues(GroupKey(g.File(), g.Name())).Inc()
 
-		vector, err := rule.Eval(spanCtx, ruleQueryOffset, ts, queryFunc, g.opts.ExternalURL, g.Limit())
+		vector, err := rule.Eval(spanCtx, ruleQueryOffset, ts, queries, g.opts.ExternalURL, g.Limit())
 		if err != nil {
 			rule.SetHealth(HealthBad)
 			rule.SetLastError(err)
@@ -1164,4 +1197,71 @@ func (g *Group) sequentiallyEval(
 	}
 
 	return samplesTotal
+}
+
+// isInstantRuleSelector excludes selectors whose own range or enclosing subquery prevents caching.
+func isInstantRuleSelector(path []parser.Node) bool {
+	for _, ancestor := range path {
+		switch node := ancestor.(type) {
+		case *parser.SubqueryExpr:
+			return false
+		case *parser.MatrixSelector:
+			if node.Range.Milliseconds() != 0 {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// planRuleInstantCache admits repeated static selection windows in the given evaluation phase.
+// A custom query constructor can generate selectors not present in the rule AST.
+func planRuleInstantCache(o *GroupOptions, parallel bool) func(int64) *querier.InstantSelectCache {
+	hasParallelPhase := o.Opts.ConcurrencyExecuter != nil
+	if !o.Opts.RuleInstantSelectCache || (parallel && !hasParallelPhase) {
+		return nil
+	}
+	if o.Opts.EngineQueryCtor != nil {
+		return func(int64) *querier.InstantSelectCache { return querier.NewInstantSelectCache() }
+	}
+
+	var selectors []querier.InstantSelectCandidate
+	for _, rule := range o.Rules {
+		if (hasParallelPhase && rule.NoDependencyRules()) != parallel {
+			continue
+		}
+
+		expr := rule.Query()
+		if expr == nil {
+			continue
+		}
+
+		parser.Inspect(expr, func(node parser.Node, path []parser.Node) error {
+			if selector, ok := node.(*parser.VectorSelector); ok && isInstantRuleSelector(path) {
+				selectors = append(selectors, ruleInstantSelectCandidate(selector))
+			}
+
+			return nil
+		})
+	}
+
+	return querier.NewRepeatedInstantSelectCacheFactory(selectors)
+}
+
+// ruleInstantSelectCandidate derives the window end using the same millisecond offset as PromQL.
+// In instant queries, start() and end() both resolve to the rule evaluation timestamp.
+func ruleInstantSelectCandidate(selector *parser.VectorSelector) querier.InstantSelectCandidate {
+	candidate := querier.InstantSelectCandidate{
+		Matchers:  selector.LabelMatchers,
+		EndMillis: -selector.OriginalOffset.Milliseconds(),
+	}
+
+	atEvaluationTime := selector.StartOrEnd == parser.START || selector.StartOrEnd == parser.END
+	if !atEvaluationTime && selector.Timestamp != nil {
+		candidate.EndMillis += *selector.Timestamp
+		candidate.Absolute = true
+	}
+
+	return candidate
 }

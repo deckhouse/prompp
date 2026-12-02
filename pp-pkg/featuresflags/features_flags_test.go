@@ -207,6 +207,9 @@ func (noopFlagConfig) DisableBlockManagerStorage() {}
 // EnableNewUI implements FlagConfig.
 func (noopFlagConfig) EnableNewUI() {}
 
+// EnableRuleInstantSelectCache implements [FlagConfig].
+func (noopFlagConfig) EnableRuleInstantSelectCache() {}
+
 // SetLabelReplaceCacheSize implements FlagConfig.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}
 
@@ -217,8 +220,14 @@ func (noopFlagConfig) SetLabelReplaceRegexCacheSize(int) {}
 type recordingFlagConfig struct {
 	noopFlagConfig
 
-	labelReplaceCacheSize      int
-	labelReplaceRegexCacheSize int
+	enableRuleInstantSelectCache bool
+	labelReplaceCacheSize        int
+	labelReplaceRegexCacheSize   int
+}
+
+// EnableRuleInstantSelectCache implements [FlagConfig].
+func (c *recordingFlagConfig) EnableRuleInstantSelectCache() {
+	c.enableRuleInstantSelectCache = true
 }
 
 // SetLabelReplaceCacheSize implements FlagConfig.
@@ -229,6 +238,18 @@ func (c *recordingFlagConfig) SetLabelReplaceCacheSize(size int) {
 // SetLabelReplaceRegexCacheSize implements FlagConfig.
 func (c *recordingFlagConfig) SetLabelReplaceRegexCacheSize(size int) {
 	c.labelReplaceRegexCacheSize = size
+}
+
+func TestRuleInstantSelectCacheFeature(t *testing.T) {
+	// Arrange
+	cfg := &recordingFlagConfig{}
+	t.Setenv(featuresEnv, "enable_rule_instant_select_cache")
+
+	// Act
+	ReadPromPPFeatures(log.NewNopLogger(), cfg, prometheus.NewRegistry())
+
+	// Assert
+	require.True(t, cfg.enableRuleInstantSelectCache)
 }
 
 type LabelReplaceCacheSizeSuite struct {

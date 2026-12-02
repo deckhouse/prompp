@@ -105,10 +105,18 @@ func (s *statsShard) LSS() querier.LSS {
 
 type statsDataStorage struct {
 	querier.DataStorage
-	needLoad bool
+	needLoad     bool
+	instantCalls atomic.Int64
+	rangeCalls   atomic.Int64
+	onInstant    func(int64)
 }
 
 func (d *statsDataStorage) InstantQuery(maxt int64, ids []uint32, samples uintptr) cppbridge.DataStorageQueryResult {
+	call := d.instantCalls.Add(1)
+	if d.onInstant != nil {
+		d.onInstant(call)
+	}
+
 	result := d.DataStorage.InstantQuery(maxt, ids, samples)
 
 	if d.needLoad {
@@ -121,6 +129,8 @@ func (d *statsDataStorage) InstantQuery(maxt int64, ids []uint32, samples uintpt
 func (d *statsDataStorage) Query(
 	query cppbridge.DataStorageQuery, downsampling int64, hints *storage.SelectHints,
 ) cppbridge.DataStorageQueryResult {
+	d.rangeCalls.Add(1)
+
 	result := d.DataStorage.Query(query, downsampling, hints)
 
 	if d.needLoad {
@@ -132,9 +142,11 @@ func (d *statsDataStorage) Query(
 
 type statsLSS struct {
 	querier.LSS
-	selectorErr error
-	metadataErr error
-	cancel      context.CancelFunc
+	selectorErr   error
+	metadataErr   error
+	cancel        context.CancelFunc
+	selectorCalls atomic.Int64
+	onSelector    func(int64) error
 }
 
 func (l *statsLSS) QueryLabelNames(
@@ -170,6 +182,13 @@ func (l *statsLSS) QueryLabelValues(
 func (l *statsLSS) QuerySelector(
 	id uint16, matchers []model.LabelMatcher,
 ) (uintptr, *cppbridge.LabelSetSnapshot, error) {
+	call := l.selectorCalls.Add(1)
+	if l.onSelector != nil {
+		if err := l.onSelector(call); err != nil {
+			return 0, nil, err
+		}
+	}
+
 	if l.selectorErr != nil {
 		return 0, nil, l.selectorErr
 	}
