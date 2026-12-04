@@ -93,7 +93,6 @@ func (s *AggrSeriesSetSuite) query(
 	aggSS := querier.NewAggrSeriesSet(
 		snapshot,
 		dsQueryResult.SerializedData,
-		lssQueryResult,
 		start,
 		end,
 	)

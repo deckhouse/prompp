@@ -199,7 +199,7 @@ func (s *CrossSeries) Labels() labels.Labels {
 // CrossChunkIterator
 //
 
-// CrossChunkIterator iterates over the cross samples of a time series, that can only get the next value.
+// CrossChunkIterator decodes one combined float sample at a time from a group of series.
 type CrossChunkIterator struct {
 	serializedData *cppbridge.DataStorageSerializedData
 	seriesGroups   *cppbridge.SeriesGroups

@@ -487,14 +487,14 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 		optimizationType = "aggregation"
 		resources.seriesSets = poolProvider.GetSeriesSet()
 		result = q.makeAggrSeriesSet(
-			resources.lssQueryResults, resources.snapshots, resources.serializedData, resources.seriesSets, sortSeries,
+			resources.snapshots, resources.serializedData, resources.seriesSets, sortSeries,
 			mint, maxt,
 		)
 
 	default:
 		resources.seriesSets = poolProvider.GetSeriesSet()
 		result = q.makeSeriesSet(
-			resources.lssQueryResults, resources.snapshots, resources.serializedData, resources.seriesSets, sortSeries,
+			resources.snapshots, resources.serializedData, resources.seriesSets, sortSeries,
 			mint, maxt,
 		)
 	}
@@ -510,7 +510,6 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 
 // makeAggrSeriesSet fills the caller-owned shard buffer and builds a merged set without retaining the buffer.
 func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeAggrSeriesSet(
-	lssQueryResults []*cppbridge.LSSQueryResult,
 	snapshots []*cppbridge.LabelSetSnapshot,
 	shardedSerializedData []*cppbridge.DataStorageSerializedData,
 	seriesSets []storage.SeriesSet,
@@ -522,7 +521,6 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeAggrSeriesSet(
 			seriesSets[shardID] = NewAggrSeriesSet(
 				snapshots[shardID],
 				serializedData,
-				lssQueryResults[shardID],
 				mint,
 				maxt,
 			)
@@ -537,7 +535,6 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeAggrSeriesSet(
 
 // makeSeriesSet fills the caller-owned shard buffer and builds a merged set without retaining the buffer.
 func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeSeriesSet(
-	lssQueryResults []*cppbridge.LSSQueryResult,
 	snapshots []*cppbridge.LabelSetSnapshot,
 	shardedSerializedData []*cppbridge.DataStorageSerializedData,
 	seriesSets []storage.SeriesSet,
@@ -549,7 +546,6 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeSeriesSet(
 			seriesSets[shardID] = NewSeriesSet(
 				mint,
 				maxt,
-				lssQueryResults[shardID],
 				snapshots[shardID],
 				serializedData,
 			)

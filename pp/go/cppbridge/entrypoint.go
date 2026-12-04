@@ -67,6 +67,12 @@ const (
 	GoLabelsSize = C.Sizeof_GoLabels
 )
 
+// Keep the [SeriesRef] layout in sync with the C++ ABI assertions.
+var (
+	_ [8]byte = [unsafe.Sizeof(SeriesRef{})]byte{}
+	_ [4]byte = [unsafe.Offsetof(SeriesRef{}.ChunkRef)]byte{}
+)
+
 var (
 	// per_goroutine_relabeler input_relabeling
 	perGoroutineRelabelerInputRelabelingSum = util.NewUnconflictRegisterer(prometheus.DefaultRegisterer).NewCounter(
@@ -2312,25 +2318,6 @@ func seriesDataSerializedDataDtor(serializedData uintptr) {
 	)
 }
 
-func seriesDataSerializedDataNext(serializedData uintptr) (uint32, uint32) {
-	args := struct {
-		serializedData uintptr
-	}{serializedData}
-	res := struct {
-		seriesID uint32
-		chunkRef uint32
-	}{}
-
-	testGC()
-	fastcgo.UnsafeCall2(
-		C.prompp_series_data_serialized_data_next,
-		uintptr(unsafe.Pointer(&args)),
-		uintptr(unsafe.Pointer(&res)),
-	)
-
-	return res.seriesID, res.chunkRef
-}
-
 func seriesDataSerializedDataSamplesIteratorCtor(
 	iterator *DataStorageSerializedDataSamplesIterator,
 	serializedData uintptr,
@@ -2487,6 +2474,22 @@ func seriesDataSerializedDataMultiSeriesIteratorDtor(iterator *DataStorageSerial
 		C.prompp_series_data_serialization_serialized_data_multi_series_iterator_dtor,
 		uintptr(unsafe.Pointer(iterator)),
 	)
+}
+
+func seriesDataSerializedDataSeriesRefs(serializedData uintptr) []SeriesRef {
+	var res struct {
+		refs *SeriesRef
+		size uintptr
+	}
+
+	testGC()
+	fastcgo.UnsafeCall2(
+		C.prompp_series_data_serialized_data_series_refs,
+		uintptr(unsafe.Pointer(&serializedData)),
+		uintptr(unsafe.Pointer(&res)),
+	)
+
+	return unsafe.Slice(res.refs, res.size) // #nosec G103 -- the serialized data owns the native slice.
 }
 
 func seriesDataDataStorageTimeInterval(dataStorage uintptr) TimeInterval {
