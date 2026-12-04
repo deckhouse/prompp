@@ -51,9 +51,8 @@ class SerializedDataGo {
 
       auto refs = std::make_unique_for_overwrite<SeriesRef[]>(count);
       std::size_t index = 0;
-      data_view_.enumerate_series([&](const auto& chunk, auto chunk_index) {
-        refs[index++] = {.series_id = chunk.label_set_id, .chunk_ref = static_cast<uint32_t>(chunk_index)};
-      });
+      data_view_.enumerate_series(
+          [&](const auto& chunk, auto chunk_index) { refs[index++] = {.series_id = chunk.label_set_id, .chunk_ref = static_cast<uint32_t>(chunk_index)}; });
       series_refs_size_ = count;
       series_refs_ = std::move(refs);
     }
