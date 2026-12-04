@@ -1,8 +1,6 @@
 package querier
 
 import (
-	"math"
-
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
@@ -23,24 +21,21 @@ type AggrSeriesSet struct {
 	mint             int64
 	maxt             int64
 
-	lastIndexFromLSSQueryResult int
-	series                      []AggrSeries
+	refs   []cppbridge.SeriesRef
+	series []AggrSeries
 }
 
-// NewAggrSeriesSet init new [AggrSeriesSet].
+// NewAggrSeriesSet creates a set that reads serialized series references on first use.
 func NewAggrSeriesSet(
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
 	serializedData *cppbridge.DataStorageSerializedData,
-	lssQueryResult *cppbridge.LSSQueryResult,
 	mint, maxt int64,
 ) *AggrSeriesSet {
 	return &AggrSeriesSet{
-		labelSetSnapshot:            labelSetSnapshot,
-		serializedData:              serializedData,
-		mint:                        mint,
-		maxt:                        maxt,
-		series:                      make([]AggrSeries, 0, lssQueryResult.Len()),
-		lastIndexFromLSSQueryResult: 0,
+		labelSetSnapshot: labelSetSnapshot,
+		serializedData:   serializedData,
+		mint:             mint,
+		maxt:             maxt,
 	}
 }
 
@@ -63,17 +58,23 @@ func (ss *AggrSeriesSet) Next() bool {
 		return false
 	}
 
-	seriesID, chunkRef := ss.serializedData.Next()
-	if seriesID == math.MaxUint32 {
+	if ss.series == nil {
+		ss.refs = ss.serializedData.SeriesRefs()
+		ss.series = make([]AggrSeries, 0, len(ss.refs))
+	}
+
+	index := len(ss.series)
+	if index == len(ss.refs) {
 		return false
 	}
 
+	ref := ss.refs[index]
 	ss.series = append(ss.series, NewAggrSeries(
-		labels.NewLabelsWithLSS(ss.labelSetSnapshot, seriesID),
+		labels.NewLabelsWithLSS(ss.labelSetSnapshot, ref.SeriesID),
 		ss.serializedData,
 		ss.mint,
 		ss.maxt,
-		chunkRef,
+		ref.ChunkRef,
 	))
 
 	return true
@@ -142,7 +143,7 @@ func (s *AggrSeries) Labels() labels.Labels {
 // AggrChunkIterator
 //
 
-// AggrChunkIterator iterates over the aggregations of a time series, that can only get the next value.
+// AggrChunkIterator decodes one float sample at a time from a windowed series.
 type AggrChunkIterator struct {
 	serializedData *cppbridge.DataStorageSerializedData
 	chunkIterator  cppbridge.DataStorageSerializedDataAggregationIterator

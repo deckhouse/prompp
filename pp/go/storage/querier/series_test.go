@@ -2,6 +2,7 @@ package querier_test
 
 import (
 	"math"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -98,7 +99,7 @@ func (s *SeriesSetTestSuite) query(
 	}, downsamplingMs, hints)
 
 	s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, dsQueryResult.Status)
-	return querier.NewSeriesSet(start, end, lssQueryResult, snapshot, dsQueryResult.SerializedData)
+	return querier.NewSeriesSet(start, end, snapshot, dsQueryResult.SerializedData)
 }
 
 func (s *SeriesSetTestSuite) queryAggr(
@@ -126,12 +127,13 @@ func (s *SeriesSetTestSuite) queryAggr(
 	}, downsamplingMs, hints)
 
 	s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, dsQueryResult.Status)
-	return querier.NewAggrSeriesSet(snapshot, dsQueryResult.SerializedData, lssQueryResult, start, end)
+	return querier.NewAggrSeriesSet(snapshot, dsQueryResult.SerializedData, start, end)
 }
 
 func (s *SeriesSetTestSuite) nextSample(iterator chunkenc.Iterator) cppbridge.Sample {
 	s.Equal(chunkenc.ValFloat, iterator.Next())
 	ts, v := iterator.At()
+	s.Equal(ts, iterator.AtT())
 	return cppbridge.Sample{
 		Timestamp: ts,
 		Value:     v,
@@ -374,6 +376,37 @@ func (s *SeriesSetTestSuite) TestQueryMergedSeriesSets() {
 	)
 }
 
+func (s *SeriesSetTestSuite) TestSeriesRemainsReadableAfterSetExhaustion() {
+	// Arrange
+	matcher := model.LabelMatcher{
+		Name:        labels.MetricName,
+		Value:       "metric",
+		MatcherType: model.MatcherTypeExactMatch,
+	}
+	storagetest.MustAppendTimeSeriesToLSSAndDataStorage(s.lss, s.ds, s.timeSeries...)
+	set := s.query(s.lss, s.ds, 0, 1000, cppbridge.NoDownsampling, &storage.SelectHints{}, matcher)
+	s.Require().True(set.Next())
+	first := set.At()
+	s.Require().True(set.Next())
+
+	// Act
+	s.Require().False(set.Next())
+	runtime.GC()
+	runtime.GC()
+	got := storagetest.TimeSeriesFromSeries(first, nil, true)
+
+	// Assert
+	s.Equal([]storagetest.TimeSeries{{
+		Labels: s.timeSeries[0].Labels,
+		Samples: []cppbridge.Sample{
+			{Timestamp: 10, Value: 0},
+			{Timestamp: 11, Value: 1},
+			{Timestamp: 12, Value: 3},
+			{Timestamp: 13, Value: 5},
+		},
+	}}, got)
+}
+
 func (s *SeriesSetTestSuite) TestSeriesSeek() {
 	// Arrange
 	matcher := model.LabelMatcher{
@@ -410,6 +443,46 @@ func (s *SeriesSetTestSuite) TestSeriesSeek() {
 	s.Require().Equal(v, expected[index].Samples[0].Value)
 
 	s.Require().Equal(chunkenc.ValNone, iterator.Next())
+}
+
+func (s *SeriesSetTestSuite) TestSeriesInterleavedNextAndSeek() {
+	// Arrange
+	const step int64 = 100
+	samples := make([]cppbridge.Sample, 14)
+	for i := range samples {
+		samples[i] = cppbridge.Sample{Timestamp: int64(i) * step, Value: float64(i * i)}
+	}
+
+	series := storagetest.TimeSeries{Labels: s.timeSeries[0].Labels, Samples: samples}
+	storagetest.MustAppendTimeSeriesToLSSAndDataStorage(s.lss, s.ds, series)
+
+	set := s.query(s.lss, s.ds, 0, samples[len(samples)-1].Timestamp, cppbridge.NoDownsampling, &storage.SelectHints{}, model.LabelMatcher{
+		Name:        labels.MetricName,
+		Value:       "metric",
+		MatcherType: model.MatcherTypeExactMatch,
+	})
+	s.Require().True(set.Next())
+	it := set.At().Iterator(nil)
+	checkSeek := func(target int64, expected cppbridge.Sample) {
+		s.Require().Equal(chunkenc.ValFloat, it.Seek(target))
+		ts, v := it.At()
+		s.Equal(expected, cppbridge.Sample{Timestamp: ts, Value: v})
+		s.Equal(expected.Timestamp, it.AtT())
+	}
+
+	// Act / Assert
+	s.Equal(samples[0], s.nextSample(it))
+	s.Equal(samples[1], s.nextSample(it))
+	checkSeek(samples[2].Timestamp+1, samples[3])
+	checkSeek(samples[1].Timestamp, samples[3])
+	s.Equal(samples[4], s.nextSample(it))
+	s.Equal(samples[5], s.nextSample(it))
+	checkSeek(samples[10].Timestamp+1, samples[11])
+	s.Equal(samples[12], s.nextSample(it))
+	s.Equal(samples[13], s.nextSample(it))
+	s.Equal(chunkenc.ValNone, it.Next())
+	s.Equal(chunkenc.ValNone, it.Seek(samples[11].Timestamp))
+	s.Equal(chunkenc.ValNone, it.Next())
 }
 
 func (s *SeriesSetTestSuite) TestSeriesSeekOutOfRange() {

@@ -374,13 +374,14 @@ func (s *DataStorageSerializedDataMultiSeriesIteratorSuite) collectSamples(
 	}, cppbridge.NoDownsampling, unsafe.Pointer(&hints))
 
 	it := createIterator(result.SerializedData, series)
-	defer it.Close()
 
 	out := make([]cppbridge.Sample, 0)
 	for it.HasData() {
 		out = append(out, cppbridge.Sample{Timestamp: it.Timestamp(), Value: it.Value()})
 		it.Next()
 	}
+
+	it.Close()
 
 	runtime.KeepAlive(result.SerializedData)
 	return out

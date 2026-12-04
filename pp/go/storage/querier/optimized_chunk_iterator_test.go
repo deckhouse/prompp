@@ -2,6 +2,7 @@ package querier_test
 
 import (
 	"math"
+	"runtime"
 	"testing"
 	"unsafe"
 
@@ -75,6 +76,48 @@ func (s *OptimizedChunkIteratorSuite) SetupTest() {
 	s.ds.Encode(0, 350, 40)
 	s.serializedData, s.chunkRef = s.querySerializedData(1, 1)
 	s.series = s.newSeries(s.serializedData, s.chunkRef, 1, 400)
+}
+
+func (s *OptimizedChunkIteratorSuite) TestInterleavedNextSeekAndReuse() {
+	// Arrange
+	const step int64 = 100
+	const end int64 = 1_200
+	for i := int64(4); i < end/step; i++ {
+		s.ds.Encode(0, i*step+50, float64((i+1)*10))
+	}
+	data, ref := s.querySerializedDataThrough(1, 1, end)
+	series := s.newSeries(data, ref, 1, end)
+	it := series.Iterator(nil)
+	other := series.Iterator(nil)
+
+	// Act / Assert
+	s.Require().Equal(chunkenc.ValFloat, it.Next())
+	s.requireSample(it, s.expected[0])
+	s.Require().Equal(chunkenc.ValFloat, it.Seek(s.expected[2].Timestamp-1))
+	s.requireSample(it, s.expected[2])
+	s.Require().Equal(chunkenc.ValFloat, it.Next())
+	s.requireSample(it, s.expected[3])
+
+	target := cppbridge.Sample{Timestamp: s.expected[0].Timestamp + 8*step, Value: 90}
+	s.Require().Equal(chunkenc.ValFloat, it.Seek(target.Timestamp))
+	s.requireSample(it, target)
+	s.Require().Equal(chunkenc.ValFloat, it.Next())
+	s.requireSample(it, cppbridge.Sample{Timestamp: target.Timestamp + step, Value: 100})
+	s.Require().Equal(chunkenc.ValFloat, it.Seek(target.Timestamp+2*step))
+	s.requireSample(it, cppbridge.Sample{Timestamp: target.Timestamp + 2*step, Value: 110})
+
+	runtime.GC()
+	runtime.GC()
+	s.Require().Equal(chunkenc.ValFloat, other.Next())
+	s.requireSample(other, s.expected[0])
+	s.Require().Same(it, s.series.Iterator(it))
+	s.Require().Equal(chunkenc.ValFloat, it.Next())
+	s.requireSample(it, s.expected[0])
+	for _, expected := range s.expected[1:] {
+		s.Require().Equal(chunkenc.ValFloat, it.Next())
+		s.requireSample(it, expected)
+	}
+	s.Equal(chunkenc.ValNone, it.Next())
 }
 
 func (s *OptimizedChunkIteratorSuite) TestIteratorReuseAfterExhaustion() {
@@ -210,6 +253,9 @@ func (s *OptimizedChunkIteratorSuite) TestSeekPastUpperBound() {
 	series := s.newSeries(s.serializedData, s.chunkRef, 1, s.expected[1].Timestamp)
 	it := series.Iterator(nil)
 
+	s.Require().Equal(chunkenc.ValFloat, it.Next())
+	s.requireSample(it, s.expected[0])
+
 	s.Require().Equal(chunkenc.ValNone, it.Seek(s.expected[2].Timestamp))
 
 	s.Equal(chunkenc.ValNone, it.Seek(math.MinInt64))
@@ -237,19 +283,25 @@ func (s *OptimizedChunkIteratorSuite) TestSeekWithoutNext() {
 }
 
 func (s *OptimizedChunkIteratorSuite) querySerializedData(start, hintsStart int64) (*cppbridge.DataStorageSerializedData, uint32) {
+	return s.querySerializedDataThrough(start, hintsStart, hintsStart+399)
+}
+
+func (s *OptimizedChunkIteratorSuite) querySerializedDataThrough(
+	start, hintsStart, hintsEnd int64,
+) (*cppbridge.DataStorageSerializedData, uint32) {
 	hints := &storage.SelectHints{
-		Start: hintsStart, End: hintsStart + 399, Step: 100, Range: s.rangeMS, LookbackDelta: 100, Func: s.function,
+		Start: hintsStart, End: hintsEnd, Step: 100, Range: s.rangeMS, LookbackDelta: 100, Func: s.function,
 	}
 	result := s.ds.Query(cppbridge.DataStorageQuery{
 		StartTimestampMs: start,
-		EndTimestampMs:   start + 399,
+		EndTimestampMs:   start + (hintsEnd - hintsStart),
 		LabelSetIDs:      []uint32{0},
 	}, cppbridge.NoDownsampling, unsafe.Pointer(hints))
 	s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
-	seriesID, ref := result.SerializedData.Next()
-	s.Require().NotEqual(uint32(math.MaxUint32), seriesID)
+	refs := result.SerializedData.SeriesRefs()
+	s.Require().Len(refs, 1)
 
-	return result.SerializedData, ref
+	return result.SerializedData, refs[0].ChunkRef
 }
 
 func (s *OptimizedChunkIteratorSuite) requireSample(it chunkenc.Iterator, expected cppbridge.Sample) {

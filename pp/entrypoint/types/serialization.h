@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <span>
+#include <type_traits>
 #include <variant>
 
 #include "aggregation_iterator.h"
@@ -13,6 +17,15 @@
 namespace entrypoint::types {
 
 using SamplesIterator = ::series_data::serialization::SerializedDataView::SeriesIterator;
+
+struct SeriesRef {
+  uint32_t series_id;
+  uint32_t chunk_ref;
+};
+
+static_assert(std::is_trivial_v<SeriesRef> && std::is_standard_layout_v<SeriesRef>);
+static_assert(sizeof(SeriesRef) == 2 * sizeof(uint32_t) && alignof(SeriesRef) == alignof(uint32_t));
+static_assert(offsetof(SeriesRef, series_id) == 0 && offsetof(SeriesRef, chunk_ref) == sizeof(uint32_t));
 
 template <class DataStorage>
 class SerializedDataGo {
@@ -31,7 +44,22 @@ class SerializedDataGo {
   [[nodiscard]] PROMPP(inline) auto get_buffer_view() const noexcept { return data_view_.get_buffer_view(); }
   [[nodiscard]] PROMPP(inline) auto get_chunks_view() const noexcept { return data_view_.get_chunks_view(); }
 
-  [[nodiscard]] PROMPP(inline) auto next() noexcept { return data_view_.next_series(); }
+  [[nodiscard]] std::span<const SeriesRef> series_refs() noexcept {
+    if (!series_refs_ && !data_view_.get_chunks_view().empty()) {
+      std::size_t count = 0;
+      data_view_.enumerate_series([&count](const auto&, auto) { ++count; });
+
+      auto refs = std::make_unique_for_overwrite<SeriesRef[]>(count);
+      std::size_t index = 0;
+      data_view_.enumerate_series(
+          [&](const auto& chunk, auto chunk_index) { refs[index++] = {.series_id = chunk.label_set_id, .chunk_ref = static_cast<uint32_t>(chunk_index)}; });
+      series_refs_size_ = count;
+      series_refs_ = std::move(refs);
+    }
+
+    return {series_refs_.get(), series_refs_size_};
+  }
+
   [[nodiscard]] PROMPP(inline) SamplesIterator samples_iterator(uint32_t chunk_id) const noexcept {
     return data_view_.create_series_iterator(chunk_id);
   }
@@ -53,6 +81,8 @@ class SerializedDataGo {
   ::series_data::serialization::SerializedDataView data_view_{data_};
   const SelectHints select_hints_;
   PromPP::Primitives::Timestamp downsampling_ms_{};
+  std::unique_ptr<SeriesRef[]> series_refs_;
+  std::size_t series_refs_size_{};
 };
 
 using SerializedDataVariant = std::variant<SerializedDataGo<DataStorageWithArenas>, SerializedDataGo<DataStorageWithoutArenas>>;

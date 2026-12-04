@@ -214,110 +214,173 @@ func NewDataStorageSerializedData(ds *DataStorage) *DataStorageSerializedData {
 	return sd
 }
 
-func (sd *DataStorageSerializedData) Next() (uint32, uint32) {
-	seriesID, chunkRef := seriesDataSerializedDataNext(sd.serializedData)
+// SeriesRefs returns a read-only native slice owned by sd. Keep sd alive until the last use of the slice.
+func (sd *DataStorageSerializedData) SeriesRefs() []SeriesRef {
+	refs := seriesDataSerializedDataSeriesRefs(sd.serializedData)
 	runtime.KeepAlive(sd)
-	return seriesID, chunkRef
+
+	return refs
 }
 
+// SeriesRef identifies a series and the first chunk of that series in the serialized result.
+type SeriesRef struct {
+	SeriesID uint32
+	ChunkRef uint32
+}
+
+// DataStorageSerializedDataSamplesIteratorControlBlock mirrors the native current sample and remaining count.
 type DataStorageSerializedDataSamplesIteratorControlBlock struct {
 	timestamp        int64
 	value            float64
 	remainingSamples uint8
 }
 
+// DataStorageSerializedDataSamplesIterator holds native state for decoding a single series.
+// The caller must keep the associated [DataStorageSerializedData] alive while using the iterator.
 type DataStorageSerializedDataSamplesIterator struct {
 	DataStorageSerializedDataSamplesIteratorControlBlock
-	cppInternalData [unsafe.Sizeof(CppSerializedDataSamplesIterator{}) - unsafe.Sizeof(DataStorageSerializedDataSamplesIteratorControlBlock{})]byte
+	cppInternalData [unsafe.Sizeof(CppSerializedDataSamplesIterator{}) -
+		unsafe.Sizeof(DataStorageSerializedDataSamplesIteratorControlBlock{})]byte
 }
 
-func NewDataStorageSerializedDataSamplesIterator(serializedData *DataStorageSerializedData, chunkRef uint32) DataStorageSerializedDataSamplesIterator {
-	it := DataStorageSerializedDataSamplesIterator{}
+// NewDataStorageSerializedDataSamplesIterator initializes a decoder at the first sample.
+func NewDataStorageSerializedDataSamplesIterator(
+	serializedData *DataStorageSerializedData,
+	chunkRef uint32,
+) DataStorageSerializedDataSamplesIterator {
+	var it DataStorageSerializedDataSamplesIterator
 	seriesDataSerializedDataSamplesIteratorCtor(&it, serializedData.serializedData, chunkRef)
+	runtime.KeepAlive(serializedData)
+
 	return it
 }
 
-func (it *DataStorageSerializedDataSamplesIterator) Next() {
-	seriesDataSerializedDataSamplesIteratorNext(it)
-}
-
-func (it *DataStorageSerializedDataSamplesIterator) Seek(timestamp int64) {
-	seriesDataSerializedDataSamplesIteratorSeek(it, timestamp)
-}
-
-func (it *DataStorageSerializedDataSamplesIterator) Reset(serializedData *DataStorageSerializedData, chunkRef uint32) {
-	seriesDataSerializedDataSamplesIteratorReset(it, serializedData.serializedData, chunkRef)
-}
-
+// HasData reports whether the iterator is positioned at a sample.
 func (it *DataStorageSerializedDataSamplesIterator) HasData() bool {
 	return it.remainingSamples != 0
 }
 
+// Next advances past the current sample.
+func (it *DataStorageSerializedDataSamplesIterator) Next() {
+	seriesDataSerializedDataSamplesIteratorNext(it)
+	runtime.KeepAlive(it)
+}
+
+// Reset initializes the decoder to read a different series.
+func (it *DataStorageSerializedDataSamplesIterator) Reset(serializedData *DataStorageSerializedData, chunkRef uint32) {
+	seriesDataSerializedDataSamplesIteratorReset(it, serializedData.serializedData, chunkRef)
+	runtime.KeepAlive(serializedData)
+	runtime.KeepAlive(it)
+}
+
+// Seek discards samples strictly before timestamp without consuming the first matching sample.
+func (it *DataStorageSerializedDataSamplesIterator) Seek(timestamp int64) {
+	seriesDataSerializedDataSamplesIteratorSeek(it, timestamp)
+	runtime.KeepAlive(it)
+}
+
+// Timestamp returns the current sample's timestamp in milliseconds.
 func (it *DataStorageSerializedDataSamplesIterator) Timestamp() int64 {
 	return it.timestamp
 }
 
+// Value returns the current sample's value.
 func (it *DataStorageSerializedDataSamplesIterator) Value() float64 {
 	return it.value
 }
 
+// sampleControlBlock mirrors the native current sample, using the minimum timestamp to mark exhaustion.
 type sampleControlBlock struct {
 	timestamp int64
 	value     float64
 }
 
+// HasData reports whether the iterator is positioned at a sample.
 func (it *sampleControlBlock) HasData() bool {
 	return it.timestamp != math.MinInt64
 }
 
+// Timestamp returns the current sample's timestamp in milliseconds.
 func (it *sampleControlBlock) Timestamp() int64 {
 	return it.timestamp
 }
 
+// Value returns the current sample's value.
 func (it *sampleControlBlock) Value() float64 {
 	return it.value
 }
 
+// DataStorageSerializedDataAggregationIterator holds native state for a windowed series.
+// The caller must keep the associated [DataStorageSerializedData] alive while using the iterator.
 type DataStorageSerializedDataAggregationIterator struct {
 	sampleControlBlock
 	cppInternalData [unsafe.Sizeof(CppSerializedDataAggregationIterator{}) - unsafe.Sizeof(sampleControlBlock{})]byte
 }
 
-func NewDataStorageSerializedDataAggregationIterator(serializedData *DataStorageSerializedData, chunkRef uint32) DataStorageSerializedDataAggregationIterator {
-	it := DataStorageSerializedDataAggregationIterator{}
+// NewDataStorageSerializedDataAggregationIterator initializes an aggregation at its first sample.
+func NewDataStorageSerializedDataAggregationIterator(
+	serializedData *DataStorageSerializedData,
+	chunkRef uint32,
+) DataStorageSerializedDataAggregationIterator {
+	var it DataStorageSerializedDataAggregationIterator
 	seriesDataSerializedDataAggregationIteratorCtor(&it, serializedData.serializedData, chunkRef)
+	runtime.KeepAlive(serializedData)
+
 	return it
 }
 
+// Next advances past the current sample.
 func (it *DataStorageSerializedDataAggregationIterator) Next() {
 	seriesDataSerializedDataAggregationIteratorNext(it)
+	runtime.KeepAlive(it)
 }
 
+// Reset initializes the decoder to read a different series.
 func (it *DataStorageSerializedDataAggregationIterator) Reset(serializedData *DataStorageSerializedData, chunkRef uint32) {
 	seriesDataSerializedDataAggregationIteratorReset(it, serializedData.serializedData, chunkRef)
+	runtime.KeepAlive(serializedData)
+	runtime.KeepAlive(it)
 }
 
+// DataStorageSerializedDataMultiSeriesIterator holds native state for a group of series.
+// The caller must keep the associated [DataStorageSerializedData] alive while using the iterator.
 type DataStorageSerializedDataMultiSeriesIterator struct {
 	sampleControlBlock
 	cppInternalData [unsafe.Sizeof(CppSerializedDataMultiSeriesIterator{}) - unsafe.Sizeof(sampleControlBlock{})]byte
 }
 
-func NewDataStorageSerializedDataMultiSeriesIterator(serializedData *DataStorageSerializedData, seriesIDs []uint32) DataStorageSerializedDataMultiSeriesIterator {
-	it := DataStorageSerializedDataMultiSeriesIterator{}
+// NewDataStorageSerializedDataMultiSeriesIterator initializes an iterator and owns its native state until Close.
+func NewDataStorageSerializedDataMultiSeriesIterator(
+	serializedData *DataStorageSerializedData,
+	seriesIDs []uint32,
+) DataStorageSerializedDataMultiSeriesIterator {
+	var it DataStorageSerializedDataMultiSeriesIterator
 	seriesDataSerializedDataMultiSeriesIteratorCtor(&it, serializedData.serializedData, seriesIDs)
+	runtime.KeepAlive(serializedData)
+
 	return it
 }
 
-func (it *DataStorageSerializedDataMultiSeriesIterator) Next() {
-	seriesDataSerializedDataMultiSeriesIteratorNext(it)
-}
-
-func (it *DataStorageSerializedDataMultiSeriesIterator) Reset(serializedData *DataStorageSerializedData, seriesIDs []uint32) {
-	seriesDataSerializedDataMultiSeriesIteratorReset(it, serializedData.serializedData, seriesIDs)
-}
-
+// Close destroys native state. Do not copy the iterator or use it after calling Close.
 func (it *DataStorageSerializedDataMultiSeriesIterator) Close() {
 	seriesDataSerializedDataMultiSeriesIteratorDtor(it)
+	runtime.KeepAlive(it)
+}
+
+// Next advances past the current sample.
+func (it *DataStorageSerializedDataMultiSeriesIterator) Next() {
+	seriesDataSerializedDataMultiSeriesIteratorNext(it)
+	runtime.KeepAlive(it)
+}
+
+// Reset initializes the decoder to read a different group.
+func (it *DataStorageSerializedDataMultiSeriesIterator) Reset(
+	serializedData *DataStorageSerializedData,
+	seriesIDs []uint32,
+) {
+	seriesDataSerializedDataMultiSeriesIteratorReset(it, serializedData.serializedData, seriesIDs)
+	runtime.KeepAlive(serializedData)
+	runtime.KeepAlive(it)
 }
 
 // UnloadedDataLoader is Go wrapper around series_data::Loader.

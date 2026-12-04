@@ -3,7 +3,6 @@ package storagetest
 import (
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -167,31 +166,24 @@ type SamplesMap map[uint32][]cppbridge.Sample
 func GetSamplesFromSerializedData(serializedData *cppbridge.DataStorageSerializedData) SamplesMap {
 	result := make(SamplesMap)
 
-	for {
-		seriesID, chunkRef := serializedData.Next()
-		if seriesID == math.MaxUint32 {
-			break
-		}
-
-		iterator := cppbridge.NewDataStorageSerializedDataSamplesIterator(serializedData, chunkRef)
-		for {
-			if !iterator.HasData() { //nolint:staticcheck // this is test
-				break
-			}
-
-			result[seriesID] = append(result[seriesID], cppbridge.Sample{Timestamp: iterator.Timestamp(), Value: iterator.Value()})
-			iterator.Next()
+	for _, ref := range serializedData.SeriesRefs() {
+		iterator := cppbridge.NewDataStorageSerializedDataSamplesIterator(serializedData, ref.ChunkRef)
+		for ; iterator.HasData(); iterator.Next() {
+			result[ref.SeriesID] = append(result[ref.SeriesID], cppbridge.Sample{
+				Timestamp: iterator.Timestamp(),
+				Value:     iterator.Value(),
+			})
 		}
 	}
+	runtime.KeepAlive(serializedData)
 
 	return result
 }
 
 // TimeSeriesFromSeriesSet converts a [promstorage.SeriesSet] to a slice of [TimeSeries] preserving
 // the iteration order. Sample reading is parallelised with a GOMAXPROCS-sized
-// [semaphore.Weighted]: the SeriesSet itself is drained sequentially (cheap; one cgo Next per
-// series), then each Series is iterated in its own goroutine via a fresh chunk iterator. Under
-// ASAN/ARM the per-sample cgo reads dominate and parallelisation gives a noticeable speedup.
+// [semaphore.Weighted]: the SeriesSet itself is drained sequentially, then each
+// Series is iterated in its own goroutine via a fresh chunk iterator.
 //
 // The same semaphore replaces a WaitGroup: after all goroutines are launched the caller waits by
 // acquiring all `workers` slots, which only succeeds once every Release has fired.
