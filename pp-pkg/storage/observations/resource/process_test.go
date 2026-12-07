@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -40,7 +41,7 @@ func TestProcess(t *testing.T) {
 func (s *processSuite) SetupTest() {
 	root := s.T().TempDir()
 	s.procRoot = filepath.Join(root, "proc")
-	s.procDir = filepath.Join(s.procRoot, fmt.Sprint(processTestPID))
+	s.procDir = filepath.Join(s.procRoot, strconv.Itoa(processTestPID))
 	s.cgroupDir = filepath.Join(root, "cgroup")
 	s.leafDir = filepath.Join(s.cgroupDir, "service")
 	s.Require().NoError(os.MkdirAll(filepath.Join(s.procDir, "fd"), 0o700))

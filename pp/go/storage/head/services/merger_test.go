@@ -89,14 +89,9 @@ func (*MergerSuite) createShardOnMemory(
 }
 
 func (s *MergerSuite) TestHappyPath() {
+	// Arrange
 	trigger := make(chan struct{}, 1)
-	start := make(chan struct{})
-	mediator := &mock.MediatorMock{
-		CFunc: func() <-chan struct{} {
-			close(start)
-			return trigger
-		},
-	}
+	mediator := &mock.MediatorMock{CFunc: func() <-chan struct{} { return trigger }}
 
 	unloadedFS := make([]*mock.AppendFileMock, shardsCount)
 	queriedSeriesFS := make([][2]*mock.StorageFileMock, shardsCount)
@@ -136,55 +131,39 @@ func (s *MergerSuite) TestHappyPath() {
 	isNewHead := func(string) bool { return false }
 
 	merger := services.NewMerger(activeHeadContainer, mediator, isNewHead)
-	done := make(chan struct{})
 
-	s.T().Run("execute", func(t *testing.T) {
-		t.Parallel()
+	// Act
+	trigger <- struct{}{}
+	close(trigger)
+	err := merger.Execute(s.baseCtx)
 
-		err := merger.Execute(s.baseCtx)
-		close(done)
-		s.NoError(err)
-	})
+	// Assert
+	s.NoError(err)
+	s.Require().NoError(activeHeadContainer.Close())
 
-	s.T().Run("tick", func(t *testing.T) {
-		t.Parallel()
+	for shardID := range unloadedFS {
+		s.Len(unloadedFS[shardID].OpenCalls(), 1)
+		s.Len(unloadedFS[shardID].SyncCalls(), 1)
+		s.Len(unloadedFS[shardID].WriteCalls(), 2)
 
-		<-start
-		trigger <- struct{}{}
-		close(trigger)
-		<-done
+		s.Len(queriedSeriesFS[shardID][0].OpenCalls(), 1)
+		s.Len(queriedSeriesFS[shardID][0].SeekCalls(), 1)
+		s.Len(queriedSeriesFS[shardID][0].SyncCalls(), 1)
+		s.Len(queriedSeriesFS[shardID][0].TruncateCalls(), 1)
+		s.Len(queriedSeriesFS[shardID][0].WriteCalls(), 2)
 
-		s.Require().NoError(activeHeadContainer.Close())
-
-		for shardID := range unloadedFS {
-			s.Len(unloadedFS[shardID].OpenCalls(), 1)
-			s.Len(unloadedFS[shardID].SyncCalls(), 1)
-			s.Len(unloadedFS[shardID].WriteCalls(), 2)
-
-			s.Len(queriedSeriesFS[shardID][0].OpenCalls(), 1)
-			s.Len(queriedSeriesFS[shardID][0].SeekCalls(), 1)
-			s.Len(queriedSeriesFS[shardID][0].SyncCalls(), 1)
-			s.Len(queriedSeriesFS[shardID][0].TruncateCalls(), 1)
-			s.Len(queriedSeriesFS[shardID][0].WriteCalls(), 2)
-
-			s.Empty(queriedSeriesFS[shardID][1].OpenCalls())
-			s.Empty(queriedSeriesFS[shardID][1].SeekCalls())
-			s.Empty(queriedSeriesFS[shardID][1].SyncCalls())
-			s.Empty(queriedSeriesFS[shardID][1].TruncateCalls())
-			s.Empty(queriedSeriesFS[shardID][1].WriteCalls())
-		}
-	})
+		s.Empty(queriedSeriesFS[shardID][1].OpenCalls())
+		s.Empty(queriedSeriesFS[shardID][1].SeekCalls())
+		s.Empty(queriedSeriesFS[shardID][1].SyncCalls())
+		s.Empty(queriedSeriesFS[shardID][1].TruncateCalls())
+		s.Empty(queriedSeriesFS[shardID][1].WriteCalls())
+	}
 }
 
 func (s *MergerSuite) TestSkipNewHead() {
+	// Arrange
 	trigger := make(chan struct{}, 1)
-	start := make(chan struct{})
-	mediator := &mock.MediatorMock{
-		CFunc: func() <-chan struct{} {
-			close(start)
-			return trigger
-		},
-	}
+	mediator := &mock.MediatorMock{CFunc: func() <-chan struct{} { return trigger }}
 
 	unloadedFS := make([]*mock.AppendFileMock, shardsCount)
 	queriedSeriesFS := make([][2]*mock.StorageFileMock, shardsCount)
@@ -223,42 +202,31 @@ func (s *MergerSuite) TestSkipNewHead() {
 	isNewHead := func(string) bool { return true }
 
 	merger := services.NewMerger(activeHeadContainer, mediator, isNewHead)
-	done := make(chan struct{})
 
-	s.T().Run("execute", func(t *testing.T) {
-		t.Parallel()
+	// Act
+	trigger <- struct{}{}
+	close(trigger)
+	err := merger.Execute(s.baseCtx)
 
-		err := merger.Execute(s.baseCtx)
-		close(done)
-		s.NoError(err)
-	})
+	// Assert
+	s.NoError(err)
+	s.Require().NoError(activeHeadContainer.Close())
 
-	s.T().Run("tick", func(t *testing.T) {
-		t.Parallel()
+	for shardID := range unloadedFS {
+		s.Empty(unloadedFS[shardID].OpenCalls())
+		s.Empty(unloadedFS[shardID].SyncCalls())
+		s.Empty(unloadedFS[shardID].WriteCalls())
 
-		<-start
-		trigger <- struct{}{}
-		close(trigger)
-		<-done
+		s.Empty(queriedSeriesFS[shardID][0].OpenCalls())
+		s.Empty(queriedSeriesFS[shardID][0].SeekCalls())
+		s.Empty(queriedSeriesFS[shardID][0].SyncCalls())
+		s.Empty(queriedSeriesFS[shardID][0].TruncateCalls())
+		s.Empty(queriedSeriesFS[shardID][0].WriteCalls())
 
-		s.Require().NoError(activeHeadContainer.Close())
-
-		for shardID := range unloadedFS {
-			s.Empty(unloadedFS[shardID].OpenCalls())
-			s.Empty(unloadedFS[shardID].SyncCalls())
-			s.Empty(unloadedFS[shardID].WriteCalls())
-
-			s.Empty(queriedSeriesFS[shardID][0].OpenCalls())
-			s.Empty(queriedSeriesFS[shardID][0].SeekCalls())
-			s.Empty(queriedSeriesFS[shardID][0].SyncCalls())
-			s.Empty(queriedSeriesFS[shardID][0].TruncateCalls())
-			s.Empty(queriedSeriesFS[shardID][0].WriteCalls())
-
-			s.Empty(queriedSeriesFS[shardID][1].OpenCalls())
-			s.Empty(queriedSeriesFS[shardID][1].SeekCalls())
-			s.Empty(queriedSeriesFS[shardID][1].SyncCalls())
-			s.Empty(queriedSeriesFS[shardID][1].TruncateCalls())
-			s.Empty(queriedSeriesFS[shardID][1].WriteCalls())
-		}
-	})
+		s.Empty(queriedSeriesFS[shardID][1].OpenCalls())
+		s.Empty(queriedSeriesFS[shardID][1].SeekCalls())
+		s.Empty(queriedSeriesFS[shardID][1].SyncCalls())
+		s.Empty(queriedSeriesFS[shardID][1].TruncateCalls())
+		s.Empty(queriedSeriesFS[shardID][1].WriteCalls())
+	}
 }

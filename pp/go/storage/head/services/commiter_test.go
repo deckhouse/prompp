@@ -67,14 +67,9 @@ func (*CommitterSuite) createShardOnMemory(
 }
 
 func (s *CommitterSuite) TestHappyPath() {
-	trigger := make(chan struct{}, 1)
-	start := make(chan struct{})
-	mediator := &mock.MediatorMock{
-		CFunc: func() <-chan struct{} {
-			close(start)
-			return trigger
-		},
-	}
+	// Arrange
+	trigger := make(chan struct{}, 2)
+	mediator := &mock.MediatorMock{CFunc: func() <-chan struct{} { return trigger }}
 
 	segmentWriters := make([]*mock.SegmentWriterMock, shardsCount)
 	for shardID := range shardsCount {
@@ -90,54 +85,38 @@ func (s *CommitterSuite) TestHappyPath() {
 	isNewHead := func(string) bool { return false }
 
 	committer := services.NewCommitter(activeHeadContainer, mediator, isNewHead)
-	done := make(chan struct{})
 
-	s.T().Run("execute", func(t *testing.T) {
-		t.Parallel()
+	// Act
+	trigger <- struct{}{}
+	trigger <- struct{}{}
+	close(trigger)
+	err := committer.Execute(s.baseCtx)
 
-		err := committer.Execute(s.baseCtx)
-		close(done)
-		s.NoError(err)
-	})
+	// Assert
+	s.NoError(err)
+	s.Require().NoError(activeHeadContainer.Close())
 
-	s.T().Run("tick", func(t *testing.T) {
-		t.Parallel()
-
-		<-start
-		trigger <- struct{}{}
-		trigger <- struct{}{}
-		close(trigger)
-		<-done
-
-		s.Require().NoError(activeHeadContainer.Close())
-
-		for _, segmentWriter := range segmentWriters {
-			if !s.Len(segmentWriter.WriteCalls(), 2) {
-				return
-			}
-			if !s.Len(segmentWriter.FlushCalls(), 2) {
-				return
-			}
-			if !s.Len(segmentWriter.SyncCalls(), 2) {
-				return
-			}
-
-			for _, call := range segmentWriter.WriteCalls() {
-				s.Equal(uint32(0), call.Segment.Samples())
-			}
+	for _, segmentWriter := range segmentWriters {
+		if !s.Len(segmentWriter.WriteCalls(), 2) {
+			return
 		}
-	})
+		if !s.Len(segmentWriter.FlushCalls(), 2) {
+			return
+		}
+		if !s.Len(segmentWriter.SyncCalls(), 2) {
+			return
+		}
+
+		for _, call := range segmentWriter.WriteCalls() {
+			s.Equal(uint32(0), call.Segment.Samples())
+		}
+	}
 }
 
 func (s *CommitterSuite) TestSkipNewHead() {
-	trigger := make(chan struct{}, 1)
-	start := make(chan struct{})
-	mediator := &mock.MediatorMock{
-		CFunc: func() <-chan struct{} {
-			close(start)
-			return trigger
-		},
-	}
+	// Arrange
+	trigger := make(chan struct{}, 2)
+	mediator := &mock.MediatorMock{CFunc: func() <-chan struct{} { return trigger }}
 
 	segmentWriters := make([]*mock.SegmentWriterMock, shardsCount)
 	for shardID := range shardsCount {
@@ -153,31 +132,20 @@ func (s *CommitterSuite) TestSkipNewHead() {
 
 	isNewHead := func(string) bool { return true }
 	committer := services.NewCommitter(activeHeadContainer, mediator, isNewHead)
-	done := make(chan struct{})
 
-	s.T().Run("execute", func(t *testing.T) {
-		t.Parallel()
+	// Act
+	trigger <- struct{}{}
+	trigger <- struct{}{}
+	close(trigger)
+	err := committer.Execute(s.baseCtx)
 
-		err := committer.Execute(s.baseCtx)
-		close(done)
-		s.Require().NoError(err)
-	})
+	// Assert
+	s.Require().NoError(err)
+	s.Require().NoError(activeHeadContainer.Close())
 
-	s.T().Run("tick", func(t *testing.T) {
-		t.Parallel()
-
-		<-start
-		trigger <- struct{}{}
-		trigger <- struct{}{}
-		close(trigger)
-		<-done
-
-		s.Require().NoError(activeHeadContainer.Close())
-
-		for _, segmentWriter := range segmentWriters {
-			s.Empty(segmentWriter.WriteCalls())
-			s.Empty(segmentWriter.FlushCalls())
-			s.Empty(segmentWriter.SyncCalls())
-		}
-	})
+	for _, segmentWriter := range segmentWriters {
+		s.Empty(segmentWriter.WriteCalls())
+		s.Empty(segmentWriter.FlushCalls())
+		s.Empty(segmentWriter.SyncCalls())
+	}
 }

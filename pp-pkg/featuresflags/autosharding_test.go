@@ -28,7 +28,7 @@ func (cfg *autoShardingFlagConfig) EnableNewUI() {
 
 // SetAutoSharding records each complete configuration applied by the feature parser.
 // SetAutoSharding records each complete configuration applied by the feature parser.
-func (cfg *autoShardingFlagConfig) SetAutoSharding(config autosharding.Config) { //nolint:gocritic // test
+func (cfg *autoShardingFlagConfig) SetAutoSharding(config autosharding.Config) {
 	cfg.configs = append(cfg.configs, config)
 }
 

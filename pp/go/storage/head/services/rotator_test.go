@@ -39,14 +39,9 @@ func (s *RotatorSuite) SetupSuite() {
 }
 
 func (s *RotatorSuite) TestCopySeriesOnRotate() {
+	// Arrange
 	trigger := make(chan struct{}, 1)
-	start := make(chan struct{})
-	mediator := &mock.MediatorMock{
-		CFunc: func() <-chan struct{} {
-			close(start)
-			return trigger
-		},
-	}
+	mediator := &mock.MediatorMock{CFunc: func() <-chan struct{} { return trigger }}
 
 	segmentWriters := make([]*mock.SegmentWriterMock, shardsCount)
 	for shardID := range shardsCount {
@@ -102,64 +97,53 @@ func (s *RotatorSuite) TestCopySeriesOnRotate() {
 	s.addLabelSetToHead(aHead)
 	expectedNumSeries := s.getNumSeriesFromHead(aHead)
 
-	done := make(chan struct{})
+	// Act
+	trigger <- struct{}{}
+	close(trigger)
+	err := rotator.Execute(s.baseCtx)
 
-	s.T().Run("execute", func(t *testing.T) {
-		t.Parallel()
+	// Assert
+	s.NoError(err)
+	s.Require().NoError(proxyHead.Close())
 
-		err := rotator.Execute(s.baseCtx)
-		close(done)
-		s.NoError(err)
-	})
+	s.Equal(uint64(1), rotatedCounter)
+	aHead = proxyHead.Get()
+	s.Equal(uint64(1), aHead.Generation())
+	s.Equal(s.nameIDGenerator(rotatedCounter), aHead.ID())
+	s.Equal(headInformer.SetActiveStatusCalls()[0].HeadID, aHead.ID())
+	actualNumSeries := s.getNumSeriesFromHead(aHead)
+	s.Equal(expectedNumSeries, actualNumSeries)
 
-	s.T().Run("tick", func(t *testing.T) {
-		t.Parallel()
-
-		<-start
-		trigger <- struct{}{}
-		close(trigger)
-		<-done
-
-		s.Require().NoError(proxyHead.Close())
-
-		s.Equal(uint64(1), rotatedCounter)
-		aHead := proxyHead.Get()
-		s.Equal(uint64(1), aHead.Generation())
-		s.Equal(s.nameIDGenerator(rotatedCounter), aHead.ID())
-		s.Equal(headInformer.SetActiveStatusCalls()[0].HeadID, aHead.ID())
-		actualNumSeries := s.getNumSeriesFromHead(aHead)
-		s.Equal(expectedNumSeries, actualNumSeries)
-
-		for _, segmentWriter := range segmentWriters {
-			if !s.Len(segmentWriter.WriteCalls(), 3) {
-				return
-			}
-			if !s.Len(segmentWriter.FlushCalls(), 3) {
-				return
-			}
-			if !s.Len(segmentWriter.SyncCalls(), 3) {
-				return
-			}
-
-			for _, call := range segmentWriter.WriteCalls() {
-				s.Equal(uint32(0), call.Segment.Samples())
-			}
+	for _, segmentWriter := range segmentWriters {
+		if !s.Len(segmentWriter.WriteCalls(), 3) {
+			return
+		}
+		if !s.Len(segmentWriter.FlushCalls(), 3) {
+			return
+		}
+		if !s.Len(segmentWriter.SyncCalls(), 3) {
+			return
 		}
 
-		rHeads := proxyHead.Heads()
-		s.Len(rHeads, 1)
-		s.Equal(s.nameIDGenerator(rotatedCounter-1), rHeads[0].ID())
-		s.Equal(headInformer.SetRotatedStatusCalls()[0].HeadID, rHeads[0].ID())
-		s.True(rHeads[0].IsReadOnly())
-	})
+		for _, call := range segmentWriter.WriteCalls() {
+			s.Equal(uint32(0), call.Segment.Samples())
+		}
+	}
+
+	rHeads := proxyHead.Heads()
+	s.Len(rHeads, 1)
+	s.Equal(s.nameIDGenerator(rotatedCounter-1), rHeads[0].ID())
+	s.Equal(headInformer.SetRotatedStatusCalls()[0].HeadID, rHeads[0].ID())
+	s.True(rHeads[0].IsReadOnly())
 }
 
 //revive:disable-next-line:cyclomatic // this is test.
 //revive:disable-next-line:cognitive-complexity // this is test.
 func (s *RotatorSuite) TestRotate() {
 	// Arrange
+	t := s.T()
 	ctx, cancel := context.WithTimeout(s.baseCtx, 5*time.Second)
-	s.T().Cleanup(cancel)
+	t.Cleanup(cancel)
 	trigger := make(chan struct{}, 1)
 	closeTrigger := sync.OnceFunc(func() { close(trigger) })
 	start := make(chan struct{})
@@ -169,7 +153,7 @@ func (s *RotatorSuite) TestRotate() {
 	cleanupStarted := make(chan struct{})
 	continueCleanup := make(chan struct{})
 	unblockCleanup := sync.OnceFunc(func() { close(continueCleanup) })
-	wait := func(t *testing.T, signal <-chan struct{}, description string) {
+	wait := func(signal <-chan struct{}, description string) {
 		t.Helper()
 		select {
 		case <-signal:
@@ -252,83 +236,81 @@ func (s *RotatorSuite) TestRotate() {
 	s.addLabelSetToHead(aHead)
 
 	done := make(chan struct{})
+	result := make(chan error, 1)
 	closeProxy := sync.OnceValue(proxyHead.Close)
 
-	// Act
-	s.T().Run("execute", func(t *testing.T) {
-		t.Parallel()
-
-		err := rotator.Execute(ctx)
-		close(done)
-		s.NoError(err)
+	t.Cleanup(func() {
+		closeTrigger()
+		unblockBuild()
+		unblockCleanup()
+		cancel()
+		select {
+		case <-done:
+			if err := closeProxy(); err != nil {
+				t.Errorf("close proxy: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("rotator did not stop during cleanup")
+		}
 	})
 
-	s.T().Run("tick", func(t *testing.T) {
-		t.Parallel()
-		t.Cleanup(func() {
-			closeTrigger()
-			unblockBuild()
-			unblockCleanup()
-			cancel()
-			select {
-			case <-done:
-				s.Require().NoError(closeProxy())
-			case <-time.After(5 * time.Second):
-				t.Error("rotator did not stop during cleanup")
-			}
-		})
+	// Act
+	go func() {
+		defer close(done)
+		result <- rotator.Execute(ctx)
+	}()
 
-		wait(t, start, "rotator startup")
-		s.Zero(rotator.RotationEpoch())
-		trigger <- struct{}{}
-		closeTrigger()
-		wait(t, buildStarted, "head build")
+	wait(start, "rotator startup")
+	s.Zero(rotator.RotationEpoch())
+	trigger <- struct{}{}
+	closeTrigger()
+	wait(buildStarted, "head build")
 
-		// Assert
-		s.Equal(uint64(1), rotator.RotationEpoch())
-		s.Same(aHead, proxyHead.Get())
-		unblockBuild()
-		wait(t, cleanupStarted, "post-publication cleanup")
-		s.Equal(uint64(1), rotator.RotationEpoch())
-		s.NotSame(aHead, proxyHead.Get())
-		s.False(aHead.IsReadOnly())
-		unblockCleanup()
-		wait(t, done, "rotation completion")
-		s.Equal(uint64(2), rotator.RotationEpoch())
+	// Assert
+	s.Equal(uint64(1), rotator.RotationEpoch())
+	s.Same(aHead, proxyHead.Get())
+	unblockBuild()
+	wait(cleanupStarted, "post-publication cleanup")
+	s.Equal(uint64(1), rotator.RotationEpoch())
+	s.NotSame(aHead, proxyHead.Get())
+	s.False(aHead.IsReadOnly())
+	unblockCleanup()
+	wait(done, "rotation completion")
+	s.Require().NoError(<-result)
+	s.Equal(uint64(2), rotator.RotationEpoch())
 
-		s.Require().NoError(closeProxy())
+	s.Require().NoError(closeProxy())
 
-		s.Equal(uint64(1), rotatedCounter)
-		aHead := proxyHead.Get()
-		s.Equal(uint64(1), aHead.Generation())
-		s.Equal(s.nameIDGenerator(rotatedCounter), aHead.ID())
-		s.Equal(headInformer.SetActiveStatusCalls()[0].HeadID, aHead.ID())
-		actualNumSeries := s.getNumSeriesFromHead(aHead)
-		s.Equal(uint32(2), actualNumSeries)
+	s.Equal(uint64(1), rotatedCounter)
+	aHead = proxyHead.Get()
+	s.Equal(uint64(1), aHead.Generation())
+	s.Equal(s.nameIDGenerator(rotatedCounter), aHead.ID())
+	s.Equal(headInformer.SetActiveStatusCalls()[0].HeadID, aHead.ID())
+	actualNumSeries := s.getNumSeriesFromHead(aHead)
+	s.Equal(uint32(2), actualNumSeries)
 
-		for _, segmentWriter := range segmentWriters {
-			if !s.Len(segmentWriter.WriteCalls(), 3) {
-				return
-			}
-			if !s.Len(segmentWriter.FlushCalls(), 3) {
-				return
-			}
-			if !s.Len(segmentWriter.SyncCalls(), 3) {
-				return
-			}
-
-			for _, call := range segmentWriter.WriteCalls() {
-				s.Equal(uint32(0), call.Segment.Samples())
-			}
+	for _, segmentWriter := range segmentWriters {
+		if !s.Len(segmentWriter.WriteCalls(), 3) {
+			return
+		}
+		if !s.Len(segmentWriter.FlushCalls(), 3) {
+			return
+		}
+		if !s.Len(segmentWriter.SyncCalls(), 3) {
+			return
 		}
 
-		rHeads := proxyHead.Heads()
-		s.Len(rHeads, 1)
-		s.Equal(s.nameIDGenerator(rotatedCounter-1), rHeads[0].ID())
-		s.Equal(headInformer.SetRotatedStatusCalls()[0].HeadID, rHeads[0].ID())
-		s.Equal(services.HeadTimeInterval(rHeads[0]), headInformer.SetRotatedStatusCalls()[0].TimeInterval)
-		s.True(rHeads[0].IsReadOnly())
-	})
+		for _, call := range segmentWriter.WriteCalls() {
+			s.Equal(uint32(0), call.Segment.Samples())
+		}
+	}
+
+	rHeads := proxyHead.Heads()
+	s.Len(rHeads, 1)
+	s.Equal(s.nameIDGenerator(rotatedCounter-1), rHeads[0].ID())
+	s.Equal(headInformer.SetRotatedStatusCalls()[0].HeadID, rHeads[0].ID())
+	s.Equal(services.HeadTimeInterval(rHeads[0]), headInformer.SetRotatedStatusCalls()[0].TimeInterval)
+	s.True(rHeads[0].IsReadOnly())
 }
 
 func (s *RotatorSuite) TestRotationEpochBuildFailure() {

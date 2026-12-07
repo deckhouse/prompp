@@ -6,7 +6,7 @@
 
 #include "primitives/label_set.h"
 #include "primitives/sample.h"
-#include "third_party/protozero/buffer_string.hpp"
+#include "third_party/protozero/pbf_writer.hpp"
 
 namespace {
 
@@ -91,7 +91,7 @@ TEST(ProtobufSamplesCount, CountsSamplesRatherThanSeries) {
   PromPP::WAL::hashdex::Protobuf hashdex;
   std::string protobuf;
   {
-    protozero::basic_pbf_writer<std::string> writer(protobuf);
+    protozero::pbf_writer writer(protobuf);
     PromPP::Prometheus::RemoteWrite::write_timeseries(
         writer, PromPP::Primitives::TimeseriesSemiview{LabelViewSet{{"job", "first"}}, BareBones::Vector{Sample(1, 1.0), Sample(2, 2.0)}});
     PromPP::Prometheus::RemoteWrite::write_timeseries(
