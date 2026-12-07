@@ -14,6 +14,7 @@ type observerMetrics struct {
 	decisions *prometheus.CounterVec
 	actual    *prometheus.GaugeVec
 	candidate prometheus.Gauge
+	estimated *prometheus.GaugeVec
 	queries   prometheus.Gauge
 	duration  prometheus.Summary
 }
@@ -35,6 +36,10 @@ func newObserverMetrics(registerer prometheus.Registerer) *observerMetrics {
 		candidate: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prompp_auto_sharding_candidate_shards", Help: "Proposed shard count, or zero when holding.",
 		}),
+		estimated: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "prompp_auto_sharding_estimated_shards",
+			Help: "Smallest calibrated shard count for the observed workload; absent without a matching profile.",
+		}, nil),
 		queries: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prompp_auto_sharding_queries_observed",
 			Help: "Whether the last proposal had observed query exposure.",
@@ -72,4 +77,15 @@ func (m *observerMetrics) record(decision Decision, duration time.Duration) {
 	}
 
 	m.duration.Observe(duration.Seconds())
+}
+
+// recordEstimate removes the series rather than reporting zero when no calibration applies.
+func (m *observerMetrics) recordEstimate(shards uint16) {
+	if shards == 0 {
+		m.estimated.Reset()
+
+		return
+	}
+
+	m.estimated.WithLabelValues().Set(float64(shards))
 }

@@ -103,7 +103,7 @@ const (
 //
 
 // Decision reports actual shards and an optional candidate; CandidateShards is zero for Hold.
-// For a non-Hold decision, QueriesObserved=false denotes permitted idle, not a passed latency guard.
+// For a non-Hold decision, QueriesObserved=false denotes permitted missing exposure, not a passed latency guard.
 // A non-Hold result still requires admission, publication acknowledgement and post-transition evaluation.
 type Decision struct {
 	Reason          Reason

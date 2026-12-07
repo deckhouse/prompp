@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 	"github.com/prometheus/prometheus/pp/go/storage/head/task"
 	"github.com/prometheus/prometheus/pp/go/storage/storagetest"
 	prom_storage "github.com/prometheus/prometheus/storage"
@@ -87,9 +88,10 @@ func (s *AppenderSuite) newHeadWithWalVersion(walVersion uint8) (*storage.Head, 
 	shards := make([]*shard.Shard, numberOfShards)
 	for shardID := range numberOfShards {
 		segmentWriters[shardID] = &mock.SegmentWriterMock{
-			WriteFunc: func(*cppbridge.HeadEncodedSegment) error { return nil },
-			FlushFunc: func() error { return nil },
-			CloseFunc: func() error { return nil },
+			WriteFunc:       func(*cppbridge.HeadEncodedSegment) error { return nil },
+			FlushFunc:       func() error { return nil },
+			CloseFunc:       func() error { return nil },
+			SizeCounterFunc: func() *size.Counter { return nil },
 		}
 
 		lss := shard.NewLSS()

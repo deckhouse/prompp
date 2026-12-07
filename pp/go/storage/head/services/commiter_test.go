@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 )
 
 type CommitterSuite struct {
@@ -82,7 +83,7 @@ func (s *CommitterSuite) TestHappyPath() {
 			FlushFunc:       func() error { return nil },
 			SyncFunc:        func() error { return nil },
 			CloseFunc:       func() error { return nil },
-			CurrentSizeFunc: func() int64 { return 0 },
+			SizeCounterFunc: func() *size.Counter { return nil },
 		}
 	}
 	activeHeadContainer := container.NewWeighted(s.createHead(segmentWriters), container.DefaultBackPressure)
@@ -145,7 +146,7 @@ func (s *CommitterSuite) TestSkipNewHead() {
 			FlushFunc:       func() error { return nil },
 			SyncFunc:        func() error { return nil },
 			CloseFunc:       func() error { return nil },
-			CurrentSizeFunc: func() int64 { return 0 },
+			SizeCounterFunc: func() *size.Counter { return nil },
 		}
 	}
 	activeHeadContainer := container.NewWeighted(s.createHead(segmentWriters), container.DefaultBackPressure)

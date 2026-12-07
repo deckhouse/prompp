@@ -12,6 +12,7 @@ type queryWatchdog struct {
 	baselineBefore  resource.Snapshot
 	baselineAfter   resource.Snapshot
 	baselineNow     int64
+	baselineQueries window
 	baselineProfile uint64
 	previousShards  uint16
 	shards          uint16
@@ -26,29 +27,42 @@ type queryWatchdog struct {
 	appendBefore    resource.Snapshot
 	appendHead      services.RotationHead
 	appendProfile   uint64
+	breach          Reason
+	relativeBreach  uint8
 	intervalBreach  Reason
 }
 
 // checkClasses requires exposure for all seen classes; a proven breach is not masked by a sparse class.
-func (w *queryWatchdog) checkClasses(current *query.Snapshot, policy *Policy) (Reason, bool) {
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (w *queryWatchdog) checkClasses(
+	current *query.Snapshot,
+	duration float64,
+	policy *EvaluationPolicy,
+) (Reason, bool) {
 	if w.seen == 0 {
 		return reasonQueryIdle, true
 	}
 
 	reason := reasonQualified
 	var rebase bool
+	measured := window{duration: duration}
 	for kind := range query.TypeCount {
 		if w.seen&(1<<kind) == 0 {
 			continue
 		}
 
 		before, after := w.before.Profile(kind), current.Profile(kind)
-		result, reset := checkWatchdogClass(kind, &before, &after, policy)
-		if result == reasonQueryBudget || result == reasonTrialQueries {
+		result, reset := checkWatchdogClass(kind, &before, &after, &policy.Core)
+		if result == reasonQualified && (w.baselineQueries.profile.queryTypes|w.relativeBreach)&(1<<kind) != 0 {
+			result = w.checkRelativeClass(&measured, kind, &before, &after, policy)
+		}
+
+		if queryBreach(result) {
 			return result, true
 		}
 
-		if reason == reasonQualified {
+		if reason == reasonQualified || reason == reasonQueryExposure && result != reasonQualified {
 			reason = result
 		}
 
@@ -58,27 +72,69 @@ func (w *queryWatchdog) checkClasses(current *query.Snapshot, policy *Policy) (R
 	return reason, rebase
 }
 
+// checkRelativeClass uses only comparable query classes from the pre-publication reference.
+func (w *queryWatchdog) checkRelativeClass(
+	measured *window, kind query.Type, before, after *query.Profile, policy *EvaluationPolicy,
+) Reason {
+	if reason := measured.measureQueryClass(kind, before, after, &policy.Core); reason != reasonQualified {
+		return reason
+	}
+	baseline := &w.baselineQueries
+	if !comparableQueryClass(baseline, measured, kind, policy.MaxRateDriftPct) {
+		if w.relativeBreach&(1<<kind) != 0 {
+			return reasonTrialQueryUncertain
+		}
+
+		return reasonQualified
+	}
+
+	reason := checkRelativeQueryLatency(
+		baseline.queryLatency[kind],
+		measured.queryLatency[kind],
+		policy.MaxQueryRegressionPct,
+	)
+	switch reason {
+	case reasonTrialQueryRegression:
+		w.relativeBreach |= 1 << kind
+	case reasonQualified:
+		w.relativeBreach &^= 1 << kind
+	}
+
+	return reason
+}
+
 // observe checks fresh query windows independently of append exposure and preserves sparse classes across rebases.
-func (w *queryWatchdog) observe(point *Observation, head services.RotationHead, now int64, policy *Policy) Reason {
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (w *queryWatchdog) observe(
+	point *Observation,
+	head services.RotationHead,
+	now int64,
+	policy *EvaluationPolicy,
+) Reason {
 	started := point.QueryStartedAt
-	if !freshQueryBoundary(point, now, policy) || started < w.finished {
+	if !freshQueryBoundary(point, now, &policy.Core) || started < w.finished {
 		return reasonQueryTiming
 	}
 
 	w.observeClasses(&point.Queries)
 	age := started - w.started
-	if head != w.head || point.Profile != w.queryProfile || age > int64(policy.Window.MaxDuration) {
+	if head != w.head || point.Profile != w.queryProfile || age > int64(policy.Core.Window.MaxDuration) {
 		w.setBoundary(point, head)
 
 		return reasonQueryExposure
 	}
 
-	if age < int64(policy.Window.MinDuration) {
+	if age < int64(policy.Core.Window.MinDuration) {
 		return reasonQueryExposure
 	}
 
-	reason, rebase := w.checkClasses(&point.Queries, policy)
-	if rebase || age == int64(policy.Window.MaxDuration) {
+	if now-w.baselineAfter.ObservedAt() > int64(policy.MaxBaselineAge) || point.Profile != w.baselineProfile {
+		w.baselineQueries.profile.queryTypes = 0
+	}
+
+	reason, rebase := w.checkClasses(&point.Queries, float64(age), policy)
+	if rebase || age == int64(policy.Core.Window.MaxDuration) {
 		w.setBoundary(point, head)
 	}
 

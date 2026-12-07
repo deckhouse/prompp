@@ -135,6 +135,26 @@ func TestExperimentalTrialReturnsLateUsingLastKeeperSlot(t *testing.T) {
 	})
 }
 
+func TestAppendDrivenTrialCompensatesOnceAfterQueriesResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		policy := nativeLateReturnPolicy()
+		policy.Evaluation.Core.AllowQueryIdle, policy.Evaluation.Core.AllowSparseQueries = false, true
+		f := newNativeTrialFixtureWithPolicy(t, policy)
+		original := f.manager.proxy.Get()
+		probe := f.expireIdleProbe()
+
+		f.advanceToLateReturn()
+
+		require.Equal(t, autosharding.Reason("query_budget"), f.returnReason)
+		f.requireReturn(original, probe)
+		actual := f.manager.proxy.Get()
+		f.recordQuery(nativeTrialQueryBreach)
+		f.window(time.Millisecond)
+		require.Same(t, actual, f.manager.proxy.Get())
+		require.EqualValues(t, 2, f.report.Reshard.Publications)
+	})
+}
+
 func TestExperimentalTrialDoesNotReturnOnPreIntervalQueryBreach(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Arrange: the single breach precedes the minimum interval.

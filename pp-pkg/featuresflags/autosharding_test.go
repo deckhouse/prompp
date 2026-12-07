@@ -50,14 +50,17 @@ func (s *AutoShardingFeaturesSuite) TestReadPromPPFeaturesAutoSharding() {
 		observe bool
 		blocked bool
 	}{
-		{name: "disabled"},
-		{name: "explicitly disabled", raw: "enable_auto_sharding_observe=false"},
-		{name: "missing policy", raw: "enable_auto_sharding_observe", observe: true, blocked: true},
+		{name: "default observe", observe: true},
+		{name: "explicitly disabled", raw: "disable_auto_sharding_observe"},
+		{name: "explicitly observe", raw: "disable_auto_sharding_observe=false", observe: true},
 		{name: "production unsupported", raw: "enable_auto_sharding", blocked: true},
-		{name: "both modes", raw: "enable_auto_sharding_observe,enable_auto_sharding", observe: true, blocked: true},
+		{name: "retired enable flag", raw: "enable_auto_sharding_observe=false", blocked: true},
 		{name: "unknown namespace", raw: "auto_sharding_unknown=1", blocked: true},
-		{name: "bad boolean", raw: "enable_auto_sharding_observe=bad", blocked: true},
-		{name: "bad disabled setting", raw: "auto_sharding_sample_interval=bad", blocked: true},
+		{name: "bad boolean", raw: "disable_auto_sharding_observe=bad", blocked: true},
+		{
+			name: "bad disabled setting", raw: "disable_auto_sharding_observe,auto_sharding_sample_interval=bad",
+			blocked: true,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv(featuresEnv, test.raw+",enable_new_ui")
@@ -78,7 +81,11 @@ func (s *AutoShardingFeaturesSuite) TestReadPromPPFeaturesAutoSharding() {
 				require.Contains(t, logs.String(), "state=blocked_config")
 			} else {
 				require.NoError(t, cfg.configs[0].Err)
-				require.Contains(t, logs.String(), "state=disabled")
+				if test.observe {
+					require.Contains(t, logs.String(), "state=observe")
+				} else {
+					require.Contains(t, logs.String(), "state=disabled")
+				}
 			}
 			require.Contains(t, logs.String(), "level=info")
 			require.Contains(t, logs.String(), "policy_version=observe-v1")
@@ -92,7 +99,6 @@ func (s *AutoShardingFeaturesSuite) TestReadPromPPFeaturesAutoShardingObserve() 
 	t := s.T()
 	// Arrange
 	features := []string{
-		"enable_auto_sharding_observe",
 		"auto_sharding_sample_interval=1s",
 		"auto_sharding_window_min_duration=10s",
 		"auto_sharding_window_max_duration=30s",

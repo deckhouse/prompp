@@ -12,8 +12,8 @@ import (
 
 // isAutoShardingFeature routes the whole namespace through one atomic configuration parser.
 func isAutoShardingFeature(name string) bool {
-	return name == "enable_auto_sharding_observe" || name == "enable_auto_sharding" ||
-		strings.HasPrefix(name, "auto_sharding_")
+	return name == "disable_auto_sharding_observe" || name == "enable_auto_sharding_observe" ||
+		name == "enable_auto_sharding" || strings.HasPrefix(name, "auto_sharding_")
 }
 
 // setAutoSharding applies one complete startup configuration and logs its effective policy.

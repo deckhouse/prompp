@@ -40,6 +40,7 @@ type ReshardingSuite struct {
 	suite.Suite
 	ctx        context.Context
 	proxy      *storage.Proxy
+	registry   *prometheus.Registry
 	baseline   *storage.Head
 	trigger    chan struct{}
 	rotated    chan struct{}
@@ -60,13 +61,13 @@ func (s *ReshardingSuite) SetupTest() {
 	log, err := catalog.NewFileLogV2(filepath.Join(dataDir, "catalog.log"))
 	s.Require().NoError(err)
 	s.T().Cleanup(func() { s.NoError(log.Close()) })
-	registry := prometheus.NewRegistry()
+	s.registry = prometheus.NewRegistry()
 	ctlg, err := catalog.New(
 		clockwork.NewFakeClockAt(time.Unix(0, 0)), log, catalog.DefaultIDGenerator{},
-		catalog.DefaultMaxLogFileSize, registry,
+		catalog.DefaultMaxLogFileSize, s.registry,
 	)
 	s.Require().NoError(err)
-	builder := storage.NewBuilder(ctlg, dataDir, storagetest.MaxSegmentSize, registry, 0)
+	builder := storage.NewBuilder(ctlg, dataDir, storagetest.MaxSegmentSize, s.registry, 0)
 	active, err := builder.Build(0, 3)
 	s.Require().NoError(err)
 	_, err = ctlg.SetStatus(active.ID(), catalog.StatusActive)
@@ -107,7 +108,7 @@ func (s *ReshardingSuite) SetupTest() {
 			},
 		},
 		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](shard.CopyLSSWithShrink),
-		func() { rotated <- struct{}{} }, registry, nil,
+		func() { rotated <- struct{}{} }, s.registry, nil,
 	)
 	done := make(chan error, 1)
 	go func() { done <- rotator.Execute(ctx) }()

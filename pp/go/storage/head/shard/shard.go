@@ -5,10 +5,12 @@ package shard
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 )
 
 // Wal the minimum required Wal implementation for a [Shard].
@@ -23,8 +25,8 @@ type Wal interface {
 	// intended for a long-running finalization (e.g. after copying all added series into a new head).
 	LongCommit() error
 
-	// CurrentSize returns current wal size.
-	CurrentSize() int64
+	// SizeCounter returns the WAL file size counter, or nil if there is no file.
+	SizeCounter() *size.Counter
 
 	// Flush flush all contetnt into wal.
 	Flush() error
@@ -54,6 +56,7 @@ type Shard struct {
 	queriedSeriesStorage *QueriedSeriesStorage
 	loadAndQueryTask     *LoadAndQuerySeriesDataTask
 	wal                  Wal
+	walSize              atomic.Pointer[size.Counter]
 	id                   uint16
 }
 
@@ -66,7 +69,7 @@ func NewShard(
 	wal Wal,
 	shardID uint16,
 ) *Shard {
-	return &Shard{
+	s := &Shard{
 		id:                   shardID,
 		lss:                  lss,
 		dataStorage:          dataStorage,
@@ -75,6 +78,9 @@ func NewShard(
 		loadAndQueryTask:     &LoadAndQuerySeriesDataTask{},
 		wal:                  wal,
 	}
+	s.walSize.Store(wal.SizeCounter())
+
+	return s
 }
 
 // AppendInnerSeriesSlice add InnerSeries to [DataStorage].
@@ -102,11 +108,8 @@ func (s *Shard) Close() error {
 // and WalWrite return [wal.ErrWalClosed], WalCurrentSize returns 0, and
 // CloseWal itself becomes a no-op. CloseWal is idempotent.
 //
-// The wal field is mutated without synchronization, so callers must ensure
-// that no other goroutine reads or writes the WAL while CloseWal runs. In
-// practice the rotator calls CloseWal while the head is still !IsReadOnly()
-// and has already been swapped out of the active slot, which is sufficient
-// to exclude all known readers (writers, Persistener, MetricsUpdater).
+// The caller must prevent concurrent WAL operations except [Shard.WalCurrentSize],
+// which reads the file size independently of the WAL interface.
 func (s *Shard) CloseWal() error {
 	if _, ok := s.wal.(wal.ClosedWal); ok {
 		return nil
@@ -114,6 +117,7 @@ func (s *Shard) CloseWal() error {
 
 	err := s.wal.Close()
 	s.wal = wal.ClosedWal{}
+	s.walSize.Store(nil)
 
 	return err
 }
@@ -190,9 +194,10 @@ func (s *Shard) WalLongCommit() error {
 	return s.wal.LongCommit()
 }
 
-// WalCurrentSize returns current [Wal] size.
+// WalCurrentSize returns the size in bytes without acquiring WAL or head locks.
+// It returns zero after [Shard.CloseWal].
 func (s *Shard) WalCurrentSize() int64 {
-	return s.wal.CurrentSize()
+	return s.walSize.Load().Bytes()
 }
 
 // WalFlush flush all contetnt into wal.

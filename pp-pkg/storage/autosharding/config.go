@@ -10,22 +10,92 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/resource"
 )
 
 // configIntegerBase is the decimal radix for integer configuration values.
 const configIntegerBase = 10
 
+// configFieldErrorFormat wraps [ErrPolicy] and the cause with the invalid feature key.
+const configFieldErrorFormat = "%w: %s: %w"
+
+const (
+	// disableObserveKey stops periodic sampling without granting any publication capability.
+	disableObserveKey = "disable_auto_sharding_observe"
+	// obsoleteObserveKey is rejected so a formerly disabled deployment cannot start sampling unexpectedly.
+	obsoleteObserveKey = "enable_auto_sharding_observe"
+	// enableActuationKey is reserved and never authorizes production rotation.
+	enableActuationKey = "enable_auto_sharding"
+	// defaultObserveInterval matches the frozen observe-only cost experiment.
+	defaultObserveInterval = 5 * time.Second
+)
+
+// Observe-only defaults from the cost experiment, not calibrated for actuation.
+const (
+	// defaultObserveWindowMinDuration is the shortest usable interval between snapshots.
+	defaultObserveWindowMinDuration = 4900 * time.Millisecond
+	// defaultObserveWindowMaxDuration is the longest usable interval between snapshots.
+	defaultObserveWindowMaxDuration = 5250 * time.Millisecond
+	// defaultObserveWindowMaxStaleness bounds the age of a resource snapshot.
+	defaultObserveWindowMaxStaleness = time.Second
+	// defaultObserveWindowMinCalls is the minimum append call count per window.
+	defaultObserveWindowMinCalls = 8
+	// defaultObserveWindowMinSamples is the minimum append sample count per window.
+	defaultObserveWindowMinSamples = 65536
+
+	// defaultObserveMinQueryCalls is the minimum query call count for query evidence.
+	defaultObserveMinQueryCalls = 2
+	// defaultObserveMaxQuerySkew bounds the time skew between query and resource snapshots.
+	defaultObserveMaxQuerySkew = 100 * time.Millisecond
+	// defaultObserveQueryP95 is the absolute query latency budget.
+	defaultObserveQueryP95 = 500 * time.Millisecond
+
+	// defaultObserveAppendP95 is the append latency budget used to detect pressure.
+	defaultObserveAppendP95 = 100 * time.Millisecond
+	// defaultObserveAppendSafetyP95 is the append latency ceiling for a safe proposal.
+	defaultObserveAppendSafetyP95 = time.Second
+	// defaultObserveDownAppendP95 is the append latency limit for proposing fewer shards.
+	defaultObserveDownAppendP95 = 25 * time.Millisecond
+	// defaultObserveWaitP95 is the write admission wait threshold for detecting pressure.
+	defaultObserveWaitP95 = 16 * time.Millisecond
+	// defaultObserveDownWaitP95 is the write admission wait limit for proposing fewer shards.
+	defaultObserveDownWaitP95 = 5 * time.Millisecond
+
+	// defaultObservePendingSamples is the pending sample threshold for detecting pressure.
+	defaultObservePendingSamples = 32768
+	// defaultObserveDownPendingSamples is the pending sample limit for proposing fewer shards.
+	defaultObserveDownPendingSamples = 16384
+	// defaultObserveUpWindows is the required number of consecutive upscale windows.
+	defaultObserveUpWindows = 2
+	// defaultObserveDownWindows is the required number of consecutive downscale windows.
+	defaultObserveDownWindows = 2
+	// defaultObserveMinReshardInterval is the minimum time between shard count changes.
+	defaultObserveMinReshardInterval = 3 * time.Second
+	// defaultObserveBackoff suppresses a recently rejected target.
+	defaultObserveBackoff = 6 * time.Second
+
+	// defaultObserveMinAvailableBytes is the minimum available memory for proposals.
+	defaultObserveMinAvailableBytes = 256 << 20
+	// defaultObserveMaxRSSBytes is the process RSS ceiling for proposals.
+	defaultObserveMaxRSSBytes = 3 << 30
+	// defaultObserveMinFreeFDs is the minimum file descriptor reserve for proposals.
+	defaultObserveMinFreeFDs = 64
+	// defaultObserveMaxRetainedHeads is the retained head limit for proposals.
+	defaultObserveMaxRetainedHeads = 6
+)
+
 //
 // Config
 //
 
-// Config configures observation only. Observe records the requested mode;
-// an Err blocks it without authorizing head publication.
+// Config requests observe-only sampling. Err blocks observation.
 type Config struct {
 	Observe  bool
 	Policy   Policy
 	Interval time.Duration
 	Err      error
+	estimate *estimateProfile
 }
 
 // NewConfig enables observation and validates the supplied policy and sample interval.
@@ -42,76 +112,79 @@ func NewConfig(policy *Policy, interval time.Duration) Config {
 	return cfg
 }
 
-// ParseConfig parses the active-head auto-sharding namespace without reading the environment.
-// Acceptance limits are checked when present, but do not implement relative guards
-// or establish readiness for production actuation.
-//
-//revive:disable-next-line:function-length // this is a complex algorithm.
-//revive:disable-next-line:cyclomatic // this is a complex algorithm.
-//revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
+// ParseConfig enables observe-only by default and validates startup overrides atomically.
+// It never grants production actuation.
 func ParseConfig(features map[string]string) Config {
-	var cfg Config
-	for _, key := range []string{"enable_auto_sharding_observe", "enable_auto_sharding"} {
-		value, present := features[key]
-		if !present {
-			continue
-		}
-
-		enabled := true
-		var err error
-
-		if value != "" {
-			enabled, err = strconv.ParseBool(value)
-		}
-
-		if err != nil {
-			cfg.Err = errors.Join(cfg.Err, fmt.Errorf("%w: %s: %w", ErrPolicy, key, err))
-		}
-
-		if key == "enable_auto_sharding_observe" {
-			cfg.Observe = enabled
-		} else if enabled {
-			if cfg.Observe {
-				cfg.Err = errors.Join(cfg.Err, fmt.Errorf("%w: observe and production modes conflict", ErrPolicy))
-			} else {
-				cfg.Err = errors.Join(cfg.Err, fmt.Errorf("%w: production actuation is unsupported", ErrPolicy))
-			}
-		}
+	disabled, disableErr := parseModeFlag(features, disableObserveKey)
+	actuation, actuationErr := parseModeFlag(features, enableActuationKey)
+	cfg := Config{Err: errors.Join(disableErr, actuationErr)}
+	if actuation {
+		cfg.Err = errors.Join(cfg.Err, fmt.Errorf("%w: production actuation is unsupported", ErrPolicy))
+	}
+	if _, obsolete := features[obsoleteObserveKey]; obsolete {
+		cfg.Err = errors.Join(cfg.Err, fmt.Errorf("%w: remove %s; use %s to stop sampling",
+			ErrPolicy, obsoleteObserveKey, disableObserveKey))
 	}
 
-	policy := Policy{MinShards: 1, MaxShards: uint16(min(math.MaxUint16, max(1, runtime.GOMAXPROCS(0))))}
-	fields := newConfigFields(&policy, &cfg.Interval)
+	policy, interval := defaultObservePolicy(), defaultObserveInterval
+	haveSettings := cfg.setPolicyOverrides(features, &policy, &interval)
+	if cfg.Err != nil || (disabled && !haveSettings) {
+		return cfg
+	}
+
+	cfg = NewConfig(&policy, interval)
+	cfg.Observe = !disabled && cfg.Err == nil
+	if cfg.Observe {
+		cfg.setEstimateProfile(features)
+	}
+
+	return cfg
+}
+
+// setPolicyOverrides validates optional observe-only overrides and reports whether any were supplied.
+func (c *Config) setPolicyOverrides(features map[string]string, policy *Policy, interval *time.Duration) bool {
+	var fields configFields
 	haveSettings := false
 
 	for _, key := range slices.Sorted(maps.Keys(features)) {
 		if !strings.HasPrefix(key, "auto_sharding_") {
 			continue
 		}
-
 		haveSettings = true
-		if err := fields.parse(key, features[key], &policy); err != nil {
-			cfg.Err = errors.Join(cfg.Err, fmt.Errorf("%w: %s: %w", ErrPolicy, key, err))
+		if key == estimateProfileKey {
+			continue
+		}
+		if fields.durations == nil {
+			fields = newConfigFields(policy, interval)
+		}
+		if err := fields.parse(key, features[key], policy); err != nil {
+			c.Err = errors.Join(c.Err, fmt.Errorf(configFieldErrorFormat, ErrPolicy, key, err))
 		}
 	}
 
-	if cfg.Observe {
-		for _, key := range fields.required() {
-			if _, present := features[key]; !present {
-				cfg.Err = errors.Join(cfg.Err, fmt.Errorf("%w: missing %s", ErrPolicy, key))
-			}
-		}
+	return haveSettings
+}
 
-		validated := NewConfig(&policy, cfg.Interval)
-		cfg.Err = errors.Join(cfg.Err, validated.Err)
-	} else if policy.MaxShards < policy.MinShards {
-		cfg.Err = errors.Join(cfg.Err, fmt.Errorf("%w: shard bounds", ErrPolicy))
+// setEstimateProfile loads an optional calibration only for an otherwise valid observer.
+func (c *Config) setEstimateProfile(features map[string]string) {
+	path, exists := features[estimateProfileKey]
+	if !exists || c.Err != nil {
+		return
+	}
+	if strings.TrimSpace(path) == "" {
+		c.Err = fmt.Errorf("%w: %s requires a profile file", ErrPolicy, estimateProfileKey)
+
+		return
 	}
 
-	if cfg.Observe || haveSettings {
-		cfg.Policy = policy
+	profile, err := loadEstimateProfile(path, &c.Policy)
+	if err != nil {
+		c.Err = fmt.Errorf(configFieldErrorFormat, ErrPolicy, estimateProfileKey, err)
+
+		return
 	}
 
-	return cfg
+	c.estimate = profile
 }
 
 //
@@ -215,25 +288,10 @@ func (fields configFields) parse(key, value string, policy *Policy) error {
 			case "hold":
 			case "absolute_budget":
 				policy.AllowQueryIdle = true
+			case "append_driven":
+				policy.AllowSparseQueries = true
 			default:
-				err = errors.New("query idle policy must be hold or absolute_budget")
-			}
-
-		case "auto_sharding_max_query_regression_pct",
-			"auto_sharding_max_stationary_regret_pct",
-			"auto_sharding_max_total_regret_pct",
-			"auto_sharding_max_observe_append_p95_regression_pct":
-			var parsed float64
-			parsed, err = strconv.ParseFloat(value, 64) //revive:disable-line:add-constant // it's bitSize
-			if err == nil && (math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0) {
-				err = errors.New("percentage must be finite and nonnegative")
-			}
-
-		case "auto_sharding_convergence_up_budget", "auto_sharding_convergence_down_budget":
-			var parsed time.Duration
-			parsed, err = time.ParseDuration(value)
-			if err == nil && parsed <= 0 {
-				err = errors.New("duration must be positive")
+				err = errors.New("query idle policy must be hold, append_driven, or absolute_budget")
 			}
 
 		default:
@@ -244,13 +302,51 @@ func (fields configFields) parse(key, value string, policy *Policy) error {
 	return err
 }
 
-// required lists the numeric settings without production calibration defaults.
-func (fields configFields) required() []string {
-	keys := slices.Collect(maps.Keys(fields.durations))
-	keys = append(keys, slices.Collect(maps.Keys(fields.counts))...)
-	keys = append(keys, slices.Collect(maps.Keys(fields.windows))...)
-	keys = append(keys, "auto_sharding_max_retained_heads")
-	slices.Sort(keys)
+// defaultObservePolicy uses the read-only budgets from the cost experiment with ordinary shard bounds.
+// It is not a calibrated actuation policy.
+func defaultObservePolicy() Policy {
+	return Policy{
+		MinShards: 1,
+		MaxShards: uint16(min(math.MaxUint16, max(1, runtime.GOMAXPROCS(0)))),
+		Window: resource.Requirements{
+			MinDuration:  defaultObserveWindowMinDuration,
+			MaxDuration:  defaultObserveWindowMaxDuration,
+			MaxStaleness: defaultObserveWindowMaxStaleness,
+			MinCalls:     defaultObserveWindowMinCalls,
+			MinSamples:   defaultObserveWindowMinSamples,
+		},
+		MinQueryCalls:      defaultObserveMinQueryCalls,
+		MaxQuerySkew:       defaultObserveMaxQuerySkew,
+		QueryP95:           defaultObserveQueryP95,
+		AppendP95:          defaultObserveAppendP95,
+		AppendSafetyP95:    defaultObserveAppendSafetyP95,
+		DownAppendP95:      defaultObserveDownAppendP95,
+		WaitP95:            defaultObserveWaitP95,
+		DownWaitP95:        defaultObserveDownWaitP95,
+		PendingSamples:     defaultObservePendingSamples,
+		DownPendingSamples: defaultObserveDownPendingSamples,
+		UpWindows:          defaultObserveUpWindows,
+		DownWindows:        defaultObserveDownWindows,
+		MinReshardInterval: defaultObserveMinReshardInterval,
+		Backoff:            defaultObserveBackoff,
+		MinAvailableBytes:  defaultObserveMinAvailableBytes,
+		MaxRSSBytes:        defaultObserveMaxRSSBytes,
+		MinFreeFDs:         defaultObserveMinFreeFDs,
+		MaxRetainedHeads:   defaultObserveMaxRetainedHeads,
+	}
+}
 
-	return keys
+// parseModeFlag accepts a bare feature key or an explicit boolean.
+func parseModeFlag(features map[string]string, key string) (bool, error) {
+	value, present := features[key]
+	if value == "" {
+		return present, nil
+	}
+
+	enabled, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf(configFieldErrorFormat, ErrPolicy, key, err)
+	}
+
+	return enabled, nil
 }

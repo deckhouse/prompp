@@ -25,23 +25,6 @@ func (s *WalSuite) SetupSuite() {
 	s.locker = locker.NoopLocker{}
 }
 
-func (s *WalSuite) TestCurrentSize() {
-	expectedWalSize := int64(42)
-	enc := &EncoderMock[*EncodedSegmentMock]{}
-	segmentWriter := &SegmentWriterMock[*EncodedSegmentMock]{
-		CurrentSizeFunc: func() int64 { return expectedWalSize },
-		CloseFunc:       func() error { return nil },
-	}
-	maxSegmentSize := uint32(100)
-
-	wl := wal.NewWal(enc, segmentWriter, wal.FileFormatVersion, s.locker, maxSegmentSize, 0, nil)
-
-	s.Equal(expectedWalSize, wl.CurrentSize())
-
-	s.Require().NoError(wl.Close())
-	s.Len(segmentWriter.CloseCalls(), 1)
-}
-
 func (s *WalSuite) TestClose() {
 	enc := &EncoderMock[*EncodedSegmentMock]{}
 	segmentWriter := &SegmentWriterMock[*EncodedSegmentMock]{
@@ -367,7 +350,7 @@ func (s *WalSuite) TestIndependentCommitV2() {
 
 func (s *WalSuite) TestCorrupted() {
 	wl := wal.NewCorruptedWal[*EncodedSegmentMock, *SegmentWriterMock[*EncodedSegmentMock]]()
-	s.Equal(int64(0), wl.CurrentSize())
+	s.Nil(wl.SizeCounter())
 	s.False(wl.IndependentCommit())
 
 	limitExhausted, err := wl.Write([]cppbridge.InnerSeries{})

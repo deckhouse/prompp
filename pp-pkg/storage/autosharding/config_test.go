@@ -1,7 +1,9 @@
 package autosharding
 
 import (
-	"maps"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -11,8 +13,8 @@ import (
 )
 
 const (
-	// configTestEnableObserve names the observation-mode feature key used by parsing tests.
-	configTestEnableObserve = "enable_auto_sharding_observe"
+	// configTestDisableObserve names the public opt-out key.
+	configTestDisableObserve = "disable_auto_sharding_observe"
 	// configTestEnableAutoSharding names the production-mode feature key used by parsing tests.
 	configTestEnableAutoSharding = "enable_auto_sharding"
 	// configTestSampleInterval names the observation cadence feature key used by parsing tests.
@@ -27,10 +29,6 @@ const (
 	configTestMaxRetainedHeads = "auto_sharding_max_retained_heads"
 	// configTestQueryIdlePolicy names the query-idle policy feature key used by parsing tests.
 	configTestQueryIdlePolicy = "auto_sharding_query_idle_policy"
-	// configTestConvergenceDownBudget names the downscale convergence budget key used by parsing tests.
-	configTestConvergenceDownBudget = "auto_sharding_convergence_down_budget"
-	// configTestMaxQueryRegressionPct names the query regression limit key used by parsing tests.
-	configTestMaxQueryRegressionPct = "auto_sharding_max_query_regression_pct"
 	// configTestAppendP95Budget supplies the append latency budget used by parsing tests.
 	configTestAppendP95Budget = "100ms"
 	// configTestEnabled explicitly enables a feature in parsing tests.
@@ -85,25 +83,69 @@ func (s *ConfigSuite) TestParseConfigDefaultsAndIdlePolicy() {
 	require.True(t, cfg.Policy.AllowQueryIdle)
 }
 
+func (s *ConfigSuite) TestParseAppendDrivenWithoutEnablingProduction() {
+	t := s.T()
+	features := explicitConfigFeatures()
+	features[configTestQueryIdlePolicy] = "append_driven"
+
+	cfg := ParseConfig(features)
+	require.NoError(t, cfg.Err)
+	require.True(t, cfg.Policy.AllowSparseQueries)
+	require.False(t, cfg.Policy.AllowQueryIdle)
+
+	features[configTestEnableAutoSharding] = ""
+	require.ErrorIs(t, ParseConfig(features).Err, ErrPolicy)
+}
+
+func (s *ConfigSuite) TestEstimateProfileRequiresValidMeasuredBudgets() {
+	t := s.T()
+	features := make(map[string]string)
+	cfg := ParseConfig(nil)
+	require.NoError(t, cfg.Err)
+	f := newCoreFixture(t)
+	f.policy = cfg.Policy
+	profile := observerTestEstimateProfile(f)
+	path := filepath.Join(t.TempDir(), "estimate.json")
+	features[estimateProfileKey] = path
+
+	store := func() {
+		t.Helper()
+		data, err := json.Marshal(profile)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+	}
+
+	store()
+	require.NoError(t, ParseConfig(features).Err)
+	profile.WaitP95++
+	store()
+	require.ErrorIs(t, ParseConfig(features).Err, ErrPolicy)
+
+	features[configTestDisableObserve] = ""
+	disabled := ParseConfig(features)
+	require.NoError(t, disabled.Err)
+	require.False(t, disabled.Observe)
+}
+
+func (s *ConfigSuite) TestParseConfigRejectsStandOnlySettings() {
+	cfg := ParseConfig(map[string]string{
+		"auto_sharding_acceptance_manifest": "trial.json",
+		"auto_sharding_acceptance_profile":  "controlled-scrape",
+	})
+	s.Require().ErrorIs(cfg.Err, ErrPolicy)
+	s.False(cfg.Observe)
+}
+
 func (s *ConfigSuite) TestParseConfigDisabled() {
 	t := s.T()
-	// Arrange
 	for _, features := range []map[string]string{
-		nil,
-		{},
-		{"unrelated": "invalid"},
-		{configTestEnableObserve: configTestDisabled},
-		{configTestEnableAutoSharding: configTestDisabled},
-		{"auto_sharding_append_p95_budget": configTestAppendP95Budget},
+		{configTestDisableObserve: ""},
+		{configTestDisableObserve: configTestEnabled, configTestSampleInterval: "5s"},
 	} {
-		// Act
 		cfg := ParseConfig(features)
-
-		// Assert
 		require.NoError(t, cfg.Err)
 		require.False(t, cfg.Observe)
 	}
-	require.Equal(t, Config{}, ParseConfig(nil))
 }
 
 func (s *ConfigSuite) TestParseConfigExplicitPolicy() {
@@ -147,20 +189,18 @@ func (s *ConfigSuite) TestParseConfigExplicitPolicy() {
 	require.False(t, cfg.Policy.AllowQueryIdle)
 }
 
-func (s *ConfigSuite) TestParseConfigInvalidDisabledSettings() {
+func (s *ConfigSuite) TestParseConfigRejectsInvalidSettingsWithOrWithoutOptOut() {
 	t := s.T()
 	// Arrange
 	for _, features := range []map[string]string{
 		{configTestEnableAutoSharding: ""},
 		{configTestEnableAutoSharding: configTestEnabled},
-		{configTestEnableObserve: configTestInvalidValue},
-		{configTestEnableObserve: configTestDisabled, configTestSampleInterval: configTestInvalidValue},
+		{configTestDisableObserve: configTestInvalidValue},
+		{configTestDisableObserve: configTestEnabled, configTestSampleInterval: configTestInvalidValue},
 		{configTestMaxShards: "65536"},
 		{configTestDownPendingSamples: "-1"},
 		{configTestMaxRetainedHeads: "-1"},
 		{configTestQueryIdlePolicy: "unknown"},
-		{"auto_sharding_max_observe_append_p95_regression_pct": "NaN"},
-		{configTestConvergenceDownBudget: "-1m"},
 		{"auto_sharding_unknown": "1"},
 	} {
 		// Act
@@ -179,9 +219,9 @@ func (s *ConfigSuite) TestParseConfigInvalidSettings() {
 		key   string
 		value string
 	}{
-		{"bad boolean", configTestEnableObserve, "maybe"},
+		{"bad boolean", configTestDisableObserve, "maybe"},
 		{"bad production boolean", configTestEnableAutoSharding, "maybe"},
-		{"conflicting modes", configTestEnableAutoSharding, configTestEnabled},
+		{"unsupported production mode", configTestEnableAutoSharding, configTestEnabled},
 		{"bad duration", configTestSampleInterval, "later"},
 		{"zero duration", configTestSampleInterval, "0s"},
 		{"cadence exceeds window", configTestSampleInterval, "1m"},
@@ -197,12 +237,6 @@ func (s *ConfigSuite) TestParseConfigInvalidSettings() {
 		{"zero count", "auto_sharding_window_min_calls", "0"},
 		{"negative retained", configTestMaxRetainedHeads, "-1"},
 		{"retained overflow", configTestMaxRetainedHeads, "18446744073709551616"},
-		{"negative percentage", configTestMaxQueryRegressionPct, "-1"},
-		{"NaN percentage", configTestMaxQueryRegressionPct, "NaN"},
-		{"infinite percentage", "auto_sharding_max_total_regret_pct", "+Inf"},
-		{"invalid percentage", "auto_sharding_max_stationary_regret_pct", configTestInvalidValue},
-		{"bad convergence", "auto_sharding_convergence_up_budget", configTestInvalidValue},
-		{"zero convergence", configTestConvergenceDownBudget, "0s"},
 		{"bad idle policy", configTestQueryIdlePolicy, "ignore"},
 		{"unknown namespace key", "auto_sharding_typo", "1"},
 		{"incompatible safety", "auto_sharding_append_safety_p95_budget", "1ms"},
@@ -223,9 +257,6 @@ func (s *ConfigSuite) TestParseConfigInvalidSettings() {
 			// Assert
 
 			require.ErrorIs(t, cfg.Err, ErrPolicy)
-			if test.key != configTestEnableObserve {
-				require.True(t, cfg.Observe)
-			}
 		})
 	}
 }
@@ -251,62 +282,55 @@ func (s *ConfigSuite) TestParseConfigNumericBoundaries() {
 	require.Equal(t, 2, cfg.Policy.MaxRetainedHeads)
 }
 
-func (s *ConfigSuite) TestParseConfigOptionalAcceptanceLimits() {
-	t := s.T()
-	// Arrange
-	features := explicitConfigFeatures()
-	maps.Copy(features, map[string]string{
-		configTestMaxQueryRegressionPct:                       "0",
-		"auto_sharding_max_stationary_regret_pct":             "5.5",
-		"auto_sharding_max_total_regret_pct":                  "10",
-		"auto_sharding_max_observe_append_p95_regression_pct": "1",
-		"auto_sharding_convergence_up_budget":                 "10m",
-		configTestConvergenceDownBudget:                       "1h",
-		configTestQueryIdlePolicy:                             "hold",
-		configTestEnableObserve:                               configTestEnabled,
-		configTestEnableAutoSharding:                          configTestDisabled,
-		"unrelated":                                           "invalid",
-	})
+func (s *ConfigSuite) TestParseConfigRejectsAcceptanceLimits() {
+	for _, test := range []struct {
+		key   string
+		value string
+	}{
+		{"auto_sharding_max_query_regression_pct", "25"},
+		{"auto_sharding_max_stationary_regret_pct", "5.5"},
+		{"auto_sharding_max_total_regret_pct", "0"},
+		{"auto_sharding_max_observe_append_p95_regression_pct", "5"},
+		{"auto_sharding_convergence_up_budget", "10m"},
+		{"auto_sharding_convergence_down_budget", "1h"},
+	} {
+		s.Run(test.key, func() {
+			cfg := ParseConfig(map[string]string{test.key: test.value})
 
-	// Act
-
-	cfg := ParseConfig(features)
-
-	// Assert
-
-	require.NoError(t, cfg.Err)
-	require.True(t, cfg.Observe)
-	require.False(t, cfg.Policy.AllowQueryIdle)
-}
-
-func (s *ConfigSuite) TestParseConfigRequiresExplicitCoreSettings() {
-	t := s.T()
-	// Arrange
-	for key := range explicitConfigFeatures() {
-		if key == configTestEnableObserve || key == configTestMinShards || key == configTestMaxShards {
-			continue
-		}
-		t.Run(key, func(t *testing.T) {
-			features := explicitConfigFeatures()
-			delete(features, key)
-
-			// Act
-
-			cfg := ParseConfig(features)
-
-			// Assert
-
-			require.True(t, cfg.Observe)
-			require.ErrorIs(t, cfg.Err, ErrPolicy)
-			require.ErrorContains(t, cfg.Err, "missing "+key)
+			s.Require().ErrorIs(cfg.Err, ErrPolicy)
+			s.Require().ErrorContains(cfg.Err, test.key)
+			s.False(cfg.Observe)
 		})
 	}
+}
+
+func (s *ConfigSuite) TestParseConfigUsesDefaultsWithoutExplicitPolicy() {
+	t := s.T()
+	for _, features := range []map[string]string{
+		nil,
+		{"unrelated": "ignored"},
+		{configTestDisableObserve: configTestDisabled},
+		{configTestEnableAutoSharding: configTestDisabled},
+	} {
+		cfg := ParseConfig(features)
+		require.NoError(t, cfg.Err)
+		require.True(t, cfg.Observe)
+		require.Equal(t, 5*time.Second, cfg.Interval)
+		require.Equal(t, 100*time.Millisecond, cfg.Policy.AppendP95)
+		require.Equal(t, 16*time.Millisecond, cfg.Policy.WaitP95)
+		require.Equal(t, 500*time.Millisecond, cfg.Policy.QueryP95)
+	}
+
+	cfg := ParseConfig(map[string]string{configTestSampleInterval: "4s"})
+	require.NoError(t, cfg.Err)
+	require.True(t, cfg.Observe)
+	require.Equal(t, 4*time.Second, cfg.Interval)
+	require.Equal(t, 100*time.Millisecond, cfg.Policy.AppendP95)
 }
 
 // explicitConfigFeatures supplies explicit synthetic settings for parsing contracts.
 func explicitConfigFeatures() map[string]string {
 	return map[string]string{
-		configTestEnableObserve:                  "",
 		configTestMinShards:                      "1",
 		configTestMaxShards:                      "16",
 		configTestSampleInterval:                 "1s",

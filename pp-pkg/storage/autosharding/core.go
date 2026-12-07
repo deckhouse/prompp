@@ -59,14 +59,17 @@ func NewAccelerated(policy *Policy, acceleration AccelerationPolicy, startedAt i
 // It does not modify input, which must not be nil.
 // Candidate comparison is available through [Evaluator]; the kernel never publishes a head.
 func (c *Core) Observe(input *Input) Decision {
-	return c.trialObserve(input, c.qualifyTiming, nil)
+	return c.trialObserve(input, c.qualifyTiming, nil, nil)
 }
 
-// trialObserve accepts the owner's timing check and exposes the baseline only on a qualified proposal.
+// trialObserve exposes qualified windows for observation and proposal baselines for the trial owner.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func (c *Core) trialObserve(
-	input *Input, qualifyTiming func(*Input) Reason, onProposal func(*Observation, *Decision),
+	input *Input,
+	qualifyTiming func(*Input) Reason,
+	onProposal func(*Observation, *Decision),
+	estimate *estimateSample,
 ) Decision {
 	point := &input.Observation
 	if input.Now < c.lastNow || input.ReadyAt < 0 ||
@@ -94,6 +97,11 @@ func (c *Core) trialObserve(
 		return c.hold(input, reason)
 	default:
 		return c.resetAndHold(input, reason)
+	}
+
+	if estimate != nil {
+		interval := estimateInterval{previous: &c.previous, current: point, window: &measured}
+		estimate.shards = estimate.profile.estimate(&c.policy, estimate.now, &interval)
 	}
 
 	decision := c.consumeWindow(input, &measured, qualifyTiming)
@@ -195,7 +203,7 @@ func (c *Core) candidate(input *Input, measured *window) Decision {
 
 	return Decision{
 		Action: action, Reason: reason, CurrentShards: shards, CandidateShards: target,
-		QueriesObserved: measured.profile.queryTypes != 0,
+		QueriesObserved: measured.queriesObserved(),
 	}
 }
 

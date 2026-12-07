@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +29,6 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/mediator"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/pp/go/storage/ready"
-	"github.com/prometheus/prometheus/pp/go/util"
 )
 
 const (
@@ -88,8 +88,16 @@ type Options struct {
 
 // Manager manages services for the work of the heads.
 type Manager struct {
-	g                run.Group
-	closer           *util.Closer
+	g             run.Group
+	stop          context.CancelFunc
+	stopMediators func()
+	runDone       chan struct{}
+	shutdownDone  chan struct{}
+	shutdownOnce  sync.Once
+	shutdownErr   error
+	// runClaimed is set by Run or Shutdown, whichever claims the group first.
+	runClaimed atomic.Bool
+
 	builder          *Builder
 	proxy            *Proxy
 	cgogc            *cppbridge.CGOGC
@@ -99,7 +107,6 @@ type Manager struct {
 	rotationRequests *services.RotationRequests[*keeper.SlotReservation]
 	mergerMediator   *mediator.Mediator
 	rotationEpoch    func() uint64
-	isRunning        uint32
 }
 
 // ShardingState is the desired shard count, manual pin, and rotation lifecycle snapshot.
@@ -175,7 +182,8 @@ func NewManager(
 
 	m := &Manager{
 		g:                run.Group{},
-		closer:           util.NewCloser(),
+		runDone:          make(chan struct{}),
+		shutdownDone:     make(chan struct{}),
 		builder:          builder,
 		proxy:            proxy,
 		cgogc:            cppbridge.NewCGOGC(r),
@@ -229,9 +237,12 @@ func (m *Manager) Proxy() *Proxy {
 	return m.proxy
 }
 
-// Run launches the [Manager]'s services.
+// Run launches the [Manager]'s services at most once, unless [Manager.Shutdown] has already started.
 func (m *Manager) Run() error {
-	defer m.closer.Done()
+	if !m.runClaimed.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer close(m.runDone)
 
 	return m.g.Run()
 }
@@ -263,26 +274,42 @@ func (m *Manager) initServices(
 	clock clockwork.Clock,
 	r prometheus.Registerer,
 ) {
-	baseCtx := context.Background()
+	ctx, stop := context.WithCancel(context.Background())
+	m.stop = stop
+
+	persistenerMediator := mediator.NewMediator(
+		mediator.NewConstantIntervalTimer(clock, defaultStartPersistnerInterval, DefaultPersistDuration),
+	)
+	committerMediator := mediator.NewMediator(
+		mediator.NewConstantIntervalTimer(clock, o.CommitInterval, o.CommitInterval),
+	)
+	metricsUpdaterMediator := mediator.NewMediator(
+		mediator.NewConstantIntervalTimer(clock, defaultStartMetricWriteInterval, DefaultMetricWriteInterval),
+	)
+
+	m.stopMediators = sync.OnceFunc(func() {
+		persistenerMediator.Close()
+		m.rotatorMediator.Close()
+		committerMediator.Close()
+		m.mergerMediator.Close()
+		metricsUpdaterMediator.Close()
+	})
+	stopMediators := func(error) { m.stopMediators() }
 
 	// Termination handler.
 	m.g.Add(
 		func() error {
 			readyNotifier.NotifyReady()
-			atomic.AddUint32(&m.isRunning, 1)
-			<-m.closer.Signal()
+			<-ctx.Done()
 
 			return nil
 		},
 		func(error) {
-			m.close()
+			stop()
 		},
 	)
 
 	// Persistener
-	persistenerMediator := mediator.NewMediator(
-		mediator.NewConstantIntervalTimer(clock, defaultStartPersistnerInterval, DefaultPersistDuration),
-	)
 	m.g.Add(
 		func() error {
 			services.NewPersistenerService(
@@ -308,13 +335,10 @@ func (m *Manager) initServices(
 
 			return nil
 		},
-		func(error) {
-			persistenerMediator.Close()
-		},
+		stopMediators,
 	)
 
 	// Rotator
-	rotatorCtx, rotatorCancel := context.WithCancel(baseCtx)
 	rotator := services.NewRotator(
 		m.proxy,
 		builder.PrepareRotation,
@@ -329,54 +353,36 @@ func (m *Manager) initServices(
 	m.rotationEpoch = rotator.RotationEpoch
 	m.g.Add(
 		func() error {
-			return rotator.Execute(rotatorCtx)
+			return rotator.Execute(ctx)
 		},
-		func(error) {
-			rotatorCancel()
-			m.rotatorMediator.Close()
-		},
+		stopMediators,
 	)
 
 	// Committer
-	committerMediator := mediator.NewMediator(
-		mediator.NewConstantIntervalTimer(clock, o.CommitInterval, o.CommitInterval),
-	)
-	committerCtx, committerCancel := context.WithCancel(baseCtx)
 	m.g.Add(
 		func() error {
 			return services.NewCommitter(
 				m.proxy,
 				committerMediator,
 				isNewHead(clock, hcatalog, o.CommitInterval),
-			).Execute(committerCtx)
+			).Execute(ctx)
 		},
-		func(error) {
-			committerMediator.Close()
-			committerCancel()
-		},
+		stopMediators,
 	)
 
 	// Merger
-	mergerCtx, mergerCancel := context.WithCancel(baseCtx)
 	m.g.Add(
 		func() error {
 			return services.NewMerger(
 				m.proxy,
 				m.mergerMediator,
 				isNewHead(clock, hcatalog, DefaultMergeDuration),
-			).Execute(mergerCtx)
+			).Execute(ctx)
 		},
-		func(error) {
-			m.mergerMediator.Close()
-			mergerCancel()
-		},
+		stopMediators,
 	)
 
 	// MetricsUpdater
-	metricsUpdaterMediator := mediator.NewMediator(
-		mediator.NewConstantIntervalTimer(clock, defaultStartMetricWriteInterval, DefaultMetricWriteInterval),
-	)
-	metricsUpdaterCtx, metricsUpdaterCancel := context.WithCancel(baseCtx)
 	m.g.Add(
 		func() error {
 			return services.NewMetricsUpdater(
@@ -384,27 +390,12 @@ func (m *Manager) initServices(
 				metricsUpdaterMediator,
 				querier.QueryHeadStatus,
 				r,
-			).Execute(metricsUpdaterCtx)
+			).Execute(ctx)
 		},
-		func(error) {
-			metricsUpdaterMediator.Close()
-			metricsUpdaterCancel()
-		},
+		stopMediators,
 	)
 
 	cppbridge.NewCppMetricsCollector(r)
-}
-
-func (m *Manager) close() {
-	if atomic.LoadUint32(&m.isRunning) == 0 {
-		m.closer.Done()
-	}
-
-	select {
-	case <-m.closer.Signal():
-	default:
-		_ = m.closer.Close()
-	}
 }
 
 // shardCopier returns the shard copier function.
@@ -416,11 +407,31 @@ func (m *Manager) shardCopier() func(source, destination *shard.Shard) {
 	return shard.CopyAddedSeries
 }
 
-// Shutdown stops the manager's services before closing the heads and CGo collector.
+// Shutdown stops the manager and releases its resources once all services have exited.
+// Canceling ctx stops the caller's wait but does not interrupt cleanup.
 func (m *Manager) Shutdown(ctx context.Context) error {
-	m.close()
+	m.shutdownOnce.Do(func() {
+		unstarted := m.runClaimed.CompareAndSwap(false, true)
+		m.stop()
+		go func() {
+			defer close(m.shutdownDone)
 
-	return errors.Join(m.proxy.Close(), m.cgogc.Shutdown(ctx))
+			if unstarted {
+				m.stopMediators()
+			} else {
+				<-m.runDone
+			}
+
+			m.shutdownErr = errors.Join(m.proxy.Close(), m.cgogc.Shutdown(context.Background()))
+		}()
+	})
+
+	select {
+	case <-m.shutdownDone:
+		return m.shutdownErr
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
 }
 
 // headInformer wrapper over [catalog.Catalog] for set statuses and get info.

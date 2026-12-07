@@ -22,6 +22,10 @@ type Policy struct {
 	AllowQueryIdle bool
 	Window         resource.Requirements
 
+	// AllowSparseQueries enables append-driven probes, including when PromQL is absent.
+	// It does not relax absolute or applicable relative query budgets.
+	AllowSparseQueries bool
+
 	MinQueryCalls uint64
 	MaxQuerySkew  time.Duration
 	QueryP95      time.Duration
@@ -50,6 +54,10 @@ type Policy struct {
 func (p *Policy) validate() error {
 	if p.MinShards == 0 || p.MaxShards < p.MinShards {
 		return fmt.Errorf("%w: shard bounds", ErrPolicy)
+	}
+
+	if p.AllowQueryIdle && p.AllowSparseQueries {
+		return fmt.Errorf("%w: query policies are mutually exclusive", ErrPolicy)
 	}
 
 	if p.Window.MinDuration <= 0 || p.Window.MaxDuration < p.Window.MinDuration ||

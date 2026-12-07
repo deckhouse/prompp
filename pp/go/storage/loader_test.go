@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,10 +252,17 @@ func (s *HeadLoadSuite) TestAppendAfterLoad() {
 			},
 		},
 	})
+	walPath := storage.GetShardWalFilename(s.headDir(), 0)
+	walBefore, err := os.Stat(walPath)
+	s.Require().NoError(err)
+	s.Positive(walBefore.Size())
+	s.Equal(walBefore.Size(), s.shards(sourceHead)[0].WalCurrentSize())
 	s.Require().NoError(sourceHead.Close())
 
 	// Act
 	loadedHead := s.mustLoadHead(0)
+	loadedShard := s.shards(loadedHead)[0]
+	s.Equal(walBefore.Size(), loadedShard.WalCurrentSize())
 	s.appendTimeSeries(loadedHead, []storagetest.TimeSeries{
 		{
 			Labels: labels.FromStrings("__name__", "wal_metric"),
@@ -263,14 +271,29 @@ func (s *HeadLoadSuite) TestAppendAfterLoad() {
 			},
 		},
 	})
+	walAfter, err := os.Stat(walPath)
+	s.Require().NoError(err)
+	s.Greater(walAfter.Size(), walBefore.Size())
+	s.Equal(walAfter.Size(), loadedShard.WalCurrentSize())
 
-	queryResult := s.shards(loadedHead)[0].DataStorage().Query(cppbridge.DataStorageQuery{
+	var observedSize int64
+	var reader sync.WaitGroup
+	reader.Go(func() {
+		observedSize = loadedShard.WalCurrentSize()
+	})
+	closeErr := loadedShard.CloseWal()
+	reader.Wait()
+	s.Require().NoError(closeErr)
+	s.Contains([]int64{0, walAfter.Size()}, observedSize)
+	s.Zero(loadedShard.WalCurrentSize())
+
+	queryResult := loadedShard.DataStorage().Query(cppbridge.DataStorageQuery{
 		StartTimestampMs: 0,
 		EndTimestampMs:   4,
 		LabelSetIDs:      []uint32{0},
 	}, cppbridge.NoDownsampling, &prom_storage.SelectHints{})
 
-	err := loadedHead.Close()
+	err = loadedHead.Close()
 
 	// Assert
 	s.Require().NoError(err)
@@ -285,7 +308,7 @@ func (s *HeadLoadSuite) TestAppendAfterLoad() {
 	}, storagetest.GetSamplesFromSerializedData(queryResult.SerializedData))
 	s.Equal([]cppbridge.Labels{
 		{{Name: "__name__", Value: "wal_metric"}},
-	}, s.shards(loadedHead)[0].LSS().Target().GetLabelSets([]uint32{0}).LabelsSets())
+	}, loadedShard.LSS().Target().GetLabelSets([]uint32{0}).LabelsSets())
 }
 
 // TestTimeIntervalAfterLoad checks that a loaded head reports the time interval of the restored data.

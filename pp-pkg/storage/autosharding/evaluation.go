@@ -61,6 +61,10 @@ const (
 	reasonTrialUncertain Reason = "trial_benefit_uncertain"
 )
 
+//
+// EvaluationWindow
+//
+
 // EvaluationWindow brackets one immutable interval using the append observer's monotonic clock.
 // Now is the qualification time of After; a stored baseline is qualified at its original time.
 // Before and After must belong to one head and one policy/workload epoch.
@@ -70,6 +74,10 @@ type EvaluationWindow struct {
 	Now    int64
 }
 
+//
+// Trial
+//
+
 // Trial contains a frozen baseline and one post-publication candidate interval.
 // It does not acknowledge publication or retain any native head resources.
 type Trial struct {
@@ -77,8 +85,12 @@ type Trial struct {
 	Candidate EvaluationWindow
 }
 
+//
+// Evaluation
+//
+
 // Evaluation separates operational target attainment from partial improvement and unknown query exposure.
-// RelativeQueriesObserved is false for an explicitly permitted query-idle baseline.
+// Missing query classes do not imply that either the absolute or relative budget passed.
 // No outcome changes actual S, authorizes publication or bypasses the owner's exploration budget.
 type Evaluation struct {
 	Outcome                 EvaluationOutcome
@@ -87,6 +99,10 @@ type Evaluation struct {
 	QueriesObserved         bool
 	RelativeQueriesObserved bool
 }
+
+//
+// Evaluator
+//
 
 // Evaluator compares immutable trial windows with fixed memory and no clock reads, I/O or publication API.
 // It is stateless after construction; repeated evaluation does not create trial confirmations or consume budgets.
@@ -129,15 +145,17 @@ func (e *Evaluator) Evaluate(trial *Trial) Evaluation {
 		return Evaluation{Reason: reason}
 	}
 
+	if e.policy.Core.AllowSparseQueries && baseline.profile.queryTypes&^candidate.profile.queryTypes != 0 {
+		candidate.querySparse = true
+	}
+
 	if reason = e.comparable(trial, &baseline, &candidate); reason != reasonQualified {
 		return Evaluation{Reason: reason}
 	}
 
-	result := Evaluation{
-		QueriesObserved:         candidate.profile.queryTypes != 0,
-		RelativeQueriesObserved: baseline.profile.queryTypes != 0,
-	}
-	if reason = e.queryGuard(&baseline, &candidate); reason != reasonQualified {
+	result := Evaluation{QueriesObserved: candidate.queriesObserved()}
+	reason, result.RelativeQueriesObserved = e.queryGuard(&baseline, &candidate)
+	if reason != reasonQualified {
 		result.Reason = reason
 		if reason == reasonTrialQueryRegression {
 			result.Outcome = EvaluationRejected
@@ -201,16 +219,20 @@ func (e *Evaluator) comparable(trial *Trial, baseline, candidate *window) Reason
 		return reasonTrialShape
 	}
 
+	if reason := e.appendRatesComparable(baseline, candidate); reason != reasonQualified {
+		return reason
+	}
+
+	if e.policy.Core.AllowSparseQueries && (baseline.querySparse || candidate.querySparse) {
+		return reasonQualified
+	}
+
 	oldProfile, newProfile := &baseline.profile, &candidate.profile
 	// Query activity may resume after a truly idle baseline only under the explicit absolute-budget policy.
 	allowNewQueries := oldProfile.queryTypes == 0 && e.policy.Core.AllowQueryIdle
 	if !allowNewQueries &&
 		(oldProfile.queryTypes != newProfile.queryTypes || oldProfile.queries != newProfile.queries) {
 		return reasonTrialShape
-	}
-
-	if reason := e.appendRatesComparable(baseline, candidate); reason != reasonQualified {
-		return reason
 	}
 
 	return e.queryRatesComparable(trial, baseline, candidate)
@@ -289,29 +311,29 @@ func (e *Evaluator) qualify(interval *EvaluationWindow) (window, Reason) {
 }
 
 // queryGuard compares per-type p95 bounds and preserves unresolved relative regression as inconclusive.
-func (e *Evaluator) queryGuard(baseline, candidate *window) Reason {
-	if baseline.profile.queryTypes == 0 {
-		return reasonQualified
-	}
+func (e *Evaluator) queryGuard(baseline, candidate *window) (Reason, bool) {
+	partial := e.policy.Core.AllowSparseQueries && (baseline.querySparse || candidate.querySparse)
 
 	reason := reasonQualified
+	var observed bool
 	for kind := range query.TypeCount {
-		if baseline.profile.queryTypes&(1<<kind) == 0 {
+		if baseline.profile.queryTypes&(1<<kind) == 0 ||
+			partial && !comparableQueryClass(baseline, candidate, kind, e.policy.MaxRateDriftPct) {
 			continue
 		}
 
-		before, after := baseline.queryLatency[kind], candidate.queryLatency[kind]
-		if before.Upper > 0 && evaluationRegression(after.Lower, before.Upper) >= e.policy.MaxQueryRegressionPct &&
-			after.Lower > before.Upper {
-			return reasonTrialQueryRegression
-		}
-
-		if before.Lower <= 0 || evaluationRegression(after.Upper, before.Lower) > e.policy.MaxQueryRegressionPct {
+		observed = true
+		switch checkRelativeQueryLatency(
+			baseline.queryLatency[kind], candidate.queryLatency[kind], e.policy.MaxQueryRegressionPct,
+		) {
+		case reasonTrialQueryRegression:
+			return reasonTrialQueryRegression, observed
+		case reasonTrialQueryUncertain:
 			reason = reasonTrialQueryUncertain
 		}
 	}
 
-	return reason
+	return reason, observed
 }
 
 // appendRatesComparable checks offered-input and cache-refill rates against the drift tolerance.
@@ -456,7 +478,12 @@ func appendShapesComparable(before, after *windowProfile) bool {
 func evaluationForSafety(reason Reason) Evaluation {
 	outcome := EvaluationInconclusive
 	switch reason {
-	case reasonSafety, reasonResource, reasonQueryBudget, reasonTrialInput, reasonTrialQueries:
+	case reasonSafety,
+		reasonResource,
+		reasonQueryBudget,
+		reasonTrialInput,
+		reasonTrialQueries,
+		reasonTrialQueryRegression:
 		outcome = EvaluationRejected
 	}
 

@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 	"github.com/prometheus/prometheus/pp/go/storage/head/task"
 )
 
@@ -54,7 +55,7 @@ func (s *RotatorSuite) TestCopySeriesOnRotate() {
 			FlushFunc:       func() error { return nil },
 			SyncFunc:        func() error { return nil },
 			CloseFunc:       func() error { return nil },
-			CurrentSizeFunc: func() int64 { return 0 },
+			SizeCounterFunc: func() *size.Counter { return nil },
 		}
 	}
 	removedHeadNotifier := &mock.RemovedHeadNotifierMock{NotifyFunc: func() {}}
@@ -190,7 +191,7 @@ func (s *RotatorSuite) TestRotate() {
 			FlushFunc:       func() error { return nil },
 			SyncFunc:        func() error { return nil },
 			CloseFunc:       func() error { return nil },
-			CurrentSizeFunc: func() int64 { return 0 },
+			SizeCounterFunc: func() *size.Counter { return nil },
 		}
 	}
 	removedHeadNotifier := &mock.RemovedHeadNotifierMock{NotifyFunc: func() {}}
@@ -341,14 +342,14 @@ func (s *RotatorSuite) TestRotationEpochBuildFailure() {
 	unblockBuild := sync.OnceFunc(func() { close(continueBuild) })
 	done := make(chan struct{})
 	result := make(chan error, 1)
-	writer := &mock.SegmentWriterMock{
+	segmentWriter := &mock.SegmentWriterMock{
 		WriteFunc:       func(*cppbridge.HeadEncodedSegment) error { return nil },
 		FlushFunc:       func() error { return nil },
 		SyncFunc:        func() error { return nil },
 		CloseFunc:       func() error { return nil },
-		CurrentSizeFunc: func() int64 { return 0 },
+		SizeCounterFunc: func() *size.Counter { return nil },
 	}
-	active := s.createHead("active", []*mock.SegmentWriterMock{writer}, 0, 1)
+	active := s.createHead("active", []*mock.SegmentWriterMock{segmentWriter}, 0, 1)
 	proxy := storage.NewProxy(
 		container.NewWeighted(active, container.DefaultBackPressure),
 		keeper.NewKeeper[storage.Head](2, &mock.RemovedHeadNotifierMock{NotifyFunc: func() {}}),

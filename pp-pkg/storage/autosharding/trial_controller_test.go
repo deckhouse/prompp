@@ -3,6 +3,7 @@ package autosharding
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
+	"github.com/prometheus/prometheus/pp/go/storage/head/keeper"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 )
 
@@ -164,6 +166,43 @@ func (s *TrialControllerSuite) TestOwnerIntervalHoldsQualifiedProbe() {
 	s.Empty(f.rotations.probes)
 }
 
+func (s *TrialControllerSuite) TestKeeperRefusalsLeaveProbeBudgetAvailable() {
+	f := s.f
+	f.propose()
+	source := f.report.Actual
+	refusal := fmt.Errorf("reserve probe and return: %w", keeper.ErrorNoSlots)
+
+	for range 3 {
+		f.acknowledge(&services.RotationResult{Actual: source, Err: refusal})
+		s.Require().ErrorIs(f.report.Err, keeper.ErrorNoSlots)
+		s.Equal(TrialObserve, f.report.Phase)
+		s.Equal(source, f.report.Actual)
+		s.Zero(f.report.Reshard.Publications)
+
+		f.sample(96*time.Millisecond, 32*time.Millisecond)
+		s.Require().Equal(TrialPending, f.report.Phase)
+	}
+
+	f.ackProbe(nil)
+	s.Equal(TrialWarmup, f.report.Phase)
+	s.Equal(source.Generation+1, f.report.Actual.Generation)
+	s.Equal(uint64(1), f.report.Reshard.Publications)
+}
+
+func (s *TrialControllerSuite) TestResourceRefusalConsumesProbeBudget() {
+	f := s.f
+	f.propose()
+	source := f.report.Actual
+
+	f.acknowledge(&services.RotationResult{Actual: source, Err: services.ErrRotationBudget})
+	s.Require().ErrorIs(f.report.Err, services.ErrRotationBudget)
+	f.sample(96*time.Millisecond, 32*time.Millisecond)
+
+	s.Equal(reasonTrialExploration, f.report.Reason)
+	s.Equal(source, f.report.Actual)
+	s.Len(f.rotations.probes, 1)
+}
+
 func (s *TrialControllerSuite) TestPreparingAppendDoesNotTriggerReturnButCancellationDoes() {
 	// Arrange: establish a candidate observation, then leave one append in preparation.
 	f := s.f
@@ -197,7 +236,7 @@ func (s *TrialControllerSuite) TestScheduleMustFitEntireProbeAndReturn() {
 	f.next = f.clock.Now().Add(policy.PublishTimeout).Add(policy.TrialTimeout).Add(policy.ReturnTimeout)
 
 	// Act: admission is exclusive of the timer boundary.
-	f.controller.observe(s.T().Context(), &point, false)
+	f.controller.observe(s.T().Context(), &TrialSample{Input: point}, trialSampleTiming{})
 
 	// Assert
 	s.Equal(TrialObserve, f.report.Phase)
@@ -464,6 +503,39 @@ func (s *TrialControllerSuite) TestWatchdogWaitsAfterAcceptingAnIdleProbe() {
 	s.Len(f.rotations.probes, 1)
 }
 
+func (s *TrialControllerSuite) TestAppendDrivenWatchdogBlocksNextProbeOnRelativeRegression() {
+	f := s.f
+	f.controller.core.policy.AllowSparseQueries = true
+	f.controller.policy.Evaluation.Core.AllowSparseQueries = true
+	f.controller.evaluator.policy.Core.AllowSparseQueries = true
+	f.controller.evaluator.policy.MaxQueryRegressionPct = 25
+	f.controller.policy.Evaluation.MaxQueryRegressionPct = 25
+	f.controller.policy.MaxProbes = 2
+	f.controller.sample(f.tb.Context())
+	f.sample(96*time.Millisecond, 8*time.Millisecond)
+	s.Require().Equal(TrialPending, f.report.Phase)
+	f.ackProbe(nil)
+	f.emitQueries = false
+	f.healthy()
+	f.healthy()
+	f.healthy()
+	s.Equal(EvaluationAccepted, f.report.Evaluation.Outcome)
+	s.False(f.report.Evaluation.QueriesObserved)
+
+	f.queryWindow(0, 0)
+	f.queryWindow(64*time.Millisecond, 2)
+	s.Equal(reasonTrialQueryRegression, f.report.Evaluation.Reason)
+	s.Equal(EvaluationRejected, f.report.Evaluation.Outcome)
+
+	// Sparse windows do not erase the proven breach or make a previous count safe to return to.
+	for range 4 {
+		f.healthy()
+	}
+	s.Equal(reasonTrialQueryRegression, f.report.Reason)
+	s.Len(f.rotations.probes, 1)
+	s.Empty(f.rotations.lateReturns)
+}
+
 func (s *TrialControllerSuite) TestWorkloadChangeDoesNotTriggerReturn() {
 	// Arrange
 	f := s.f
@@ -481,6 +553,37 @@ func (s *TrialControllerSuite) TestWorkloadChangeDoesNotTriggerReturn() {
 	s.Equal(uint16(3), f.report.Actual.Shards)
 	s.Equal([]*services.ReturnReservation{f.rotations.token}, f.rotations.released)
 	s.Empty(f.rotations.returns)
+}
+
+func (s *TrialControllerSuite) TestPublishedTrialOutsideScopeKeepsSafetyChecks() {
+	for _, test := range []struct {
+		name       string
+		queryTime  time.Duration
+		wantPhase  TrialPhase
+		wantReason Reason
+	}{
+		{
+			name: "unknown_benefit", queryTime: 8 * time.Millisecond,
+			wantPhase: TrialObserve, wantReason: reasonTrialScope,
+		},
+		{
+			name: "known_breach", queryTime: 300 * time.Millisecond,
+			wantPhase: TrialReturning, wantReason: reasonQueryBudget,
+		},
+	} {
+		s.Run(test.name, func() {
+			f := newTrialFixture(s.T())
+			f.propose()
+			f.ackProbe(nil)
+			f.healthy()
+			f.controller.source.InScope = func(*TrialSample) bool { return false }
+
+			f.sample(time.Millisecond, test.queryTime)
+
+			s.Equal(test.wantPhase, f.report.Phase)
+			s.Equal(test.wantReason, f.report.Reason)
+		})
+	}
 }
 
 // trialFixture combines real observation windows with deterministic owner acknowledgements.

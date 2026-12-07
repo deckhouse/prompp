@@ -49,13 +49,19 @@ func (s *AdapterAutoShardingSuite) TestCloseStopsReadsBeforeHeadResourcesAreRele
 			require.Equal(t, uint64(2), reads.Load(), "Adapter.Close left the sampler running")
 		})
 		f.SetupTest()
-		f.adapter.StartAutoSharding(t.Context(), autoShardingTestConfig(), func() pp_storage.ShardingState {
+		cfg := autosharding.ParseConfig(nil)
+		require.NoError(t, cfg.Err)
+		f.adapter.StartAutoSharding(t.Context(), &cfg, func() pp_storage.ShardingState {
 			reads.Add(1)
 
 			return pp_storage.ShardingState{DesiredShards: 2}
 		}, log.NewNopLogger(), f.registry)
 
 		// Act
+		f.clock.Advance(4 * time.Second)
+		synctest.Wait()
+		require.Zero(t, reads.Load())
+
 		f.clock.Advance(time.Second)
 		synctest.Wait()
 

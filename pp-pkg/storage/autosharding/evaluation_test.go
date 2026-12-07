@@ -121,6 +121,56 @@ func (s *EvaluationSuite) TestAcceptedDownscaleDoesNotRequireFasterAppend() {
 	s.True(result.TargetMet)
 }
 
+func (s *EvaluationSuite) TestHeadAgeDifferenceAfterKeeperRetention() {
+	for _, step := range []struct {
+		name       string
+		source     uint16
+		target     uint16
+		wait       time.Duration
+		acceptance Reason
+	}{
+		{"upscale", 2, 3, 192 * time.Millisecond, reasonTrialTarget},
+		{"downscale", 3, 2, time.Millisecond, reasonTrialReserve},
+	} {
+		s.Run(step.name, func() {
+			const ageLimit = time.Minute
+			const keeperRetention = 5 * time.Minute
+			for _, tc := range []struct {
+				name    string
+				gap     time.Duration
+				outcome EvaluationOutcome
+				reason  Reason
+			}{
+				{"at the age limit", ageLimit, EvaluationAccepted, step.acceptance},
+				{"just over the age limit", ageLimit + time.Nanosecond, EvaluationInconclusive, reasonTrialWarmup},
+				{"after keeper retention", keeperRetention, EvaluationInconclusive, reasonTrialWarmup},
+			} {
+				s.Run(tc.name, func() {
+					// Arrange: hold the exposure, cardinality and input constant; only source age changes.
+					s.SetupTest()
+					s.policy.MaxHeadAgeDifference = ageLimit
+					s.policy.MaxBaselineAge = 30 * time.Second
+					s.f.head.Shards = step.source
+					s.f.head.Series = evaluationTestSeries
+					s.f.head.CreatedAt = s.f.clock.Now().Add(-tc.gap)
+					trial := Trial{
+						Baseline:  s.intervalOfCurrentHead(step.wait, time.Millisecond, 32*time.Millisecond),
+						Candidate: s.interval(step.target, time.Millisecond, 7*time.Millisecond, 8*time.Millisecond),
+					}
+
+					// Act.
+					result := s.evaluate(&trial)
+
+					// Assert: insufficient comparability is not evidence that the new shard count is harmful.
+					s.Equal(tc.outcome, result.Outcome)
+					s.Equal(tc.reason, result.Reason)
+					s.Equal(tc.outcome == EvaluationAccepted, result.TargetMet)
+				})
+			}
+		})
+	}
+}
+
 func (s *EvaluationSuite) TestAppendFailureIsNotLowLatencySuccess() {
 	// Arrange
 	trial := s.upscale()
@@ -742,6 +792,13 @@ func (s *EvaluationSuite) interval(shards uint16, wait, execute, queryLatency ti
 	if s.f.head.Series == 0 {
 		s.f.head.Series = evaluationTestSeries
 	}
+
+	return s.intervalOfCurrentHead(wait, execute, queryLatency)
+}
+
+// intervalOfCurrentHead keeps the existing generation and creation time while recording a fresh window.
+func (s *EvaluationSuite) intervalOfCurrentHead(wait, execute, queryLatency time.Duration) EvaluationWindow {
+	s.T().Helper()
 
 	s.f.clock.Advance(20 * time.Second)
 	s.f.recordAppend(0, 0)

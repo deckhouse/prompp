@@ -81,6 +81,24 @@ func (s *WindowSuite) TestInflightQueriesAreNotAnIdleWindow() {
 	s.Equal(windowTestIncomplete, string(reason))
 }
 
+func (s *WindowSuite) TestSparseClassDoesNotHideAnotherClassBreach() {
+	f := s.f
+	f.policy.AllowSparseQueries = true
+	f.emitQueries = false
+	before := f.capture().Observation
+	f.prepare(64*time.Millisecond, 8*time.Millisecond, 0)
+	f.queryKind = query.Instant
+	f.recordQuery(8 * time.Millisecond)
+	f.queryKind = query.Range
+	f.recordQuery(300 * time.Millisecond)
+	f.recordQuery(300 * time.Millisecond)
+	after := f.capture()
+
+	_, reason := newWindow(&before, &after.Observation, after.Now, &f.policy)
+
+	s.Equal(reasonQueryBudget, reason)
+}
+
 func (s *WindowSuite) TestOverlappingQueryReadsCannotQualify() {
 	// Arrange
 	s.f.interval = 0

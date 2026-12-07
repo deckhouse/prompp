@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"sync/atomic"
 
@@ -44,20 +43,6 @@ type appendRequest struct {
 	state       *cppbridge.StateV2
 	commitToWal bool
 	observation aobservations.Observation
-}
-
-//
-// ExperimentalTrials
-//
-
-// ExperimentalTrials supplies workload-specific evidence and budgets for a controlled run.
-// Coverage reports the active and warmed targets for the requested generation, or zero when unknown.
-// Coverage and Budget are called serially; Coverage must honor context cancellation.
-type ExperimentalTrials struct {
-	Policy   autosharding.TrialPolicy
-	Coverage func(context.Context, services.RotationHead) autosharding.TargetCoverage
-	Budget   func(from, target uint16) (services.RotationBudget, error)
-	Report   func(*autosharding.TrialReport)
 }
 
 //
@@ -388,55 +373,6 @@ func (ar *Adapter) QueryObserver() promql.QueryObserver {
 	return ar.queryObservations
 }
 
-// RunExperimentalTrials runs one explicitly configured trial controller using live adapter observations.
-// The caller must cancel and join the run before stopping the manager or closing the adapter.
-// The normal server and observe-only paths do not call this method.
-//
-//revive:disable-next-line:cyclomatic // this is a complex algorithm.
-func (ar *Adapter) RunExperimentalTrials(
-	ctx context.Context,
-	manager *pp_storage.Manager,
-	spec *ExperimentalTrials,
-) error {
-	if manager == nil || manager.Proxy() != ar.proxy || spec == nil || spec.Coverage == nil {
-		return fmt.Errorf("%w: experimental trial manager, policy or coverage", autosharding.ErrPolicy)
-	}
-
-	requests, next := manager.ExperimentalRotation()
-	source := autosharding.TrialSource{
-		Clock: ar.clock, Now: ar.appendObservations.Now, NextTimer: next, Rotations: requests,
-		Budget: spec.Budget, Report: spec.Report,
-		Read: func(ctx context.Context) autosharding.TrialSample {
-			before, version := manager.ShardingState(), ar.observationProfile.Load()
-			epoch := requests.PolicyEpoch()
-			point := ar.trialObservation(ctx, epoch, version|1)
-			var coverage autosharding.TargetCoverage
-			if point.Resource.Err() == nil {
-				h := point.Resource.Head()
-				coverage = spec.Coverage(
-					ctx,
-					services.RotationHead{ID: h.ID, Generation: h.Generation, Shards: h.Shards},
-				)
-			}
-
-			after := manager.ShardingState()
-
-			return autosharding.TrialSample{
-				Input: autosharding.Input{
-					Observation: point, Now: ar.appendObservations.Now(), PinnedShards: after.PinnedShards,
-					RotationPending: before != after || after.RotationEpoch&shardingUpdateBit != 0 ||
-						version&shardingUpdateBit != 0 ||
-						version != ar.observationProfile.Load() || epoch != requests.PolicyEpoch() ||
-						point.Resource.Err() == nil && after.DesiredShards != point.Resource.Head().Shards,
-				},
-				Coverage: coverage,
-			}
-		},
-	}
-
-	return autosharding.RunTrialController(ctx, &spec.Policy, &source)
-}
-
 // StartAutoSharding starts the immutable observe-only configuration before serving requests.
 // The source holds no publication capability; reload changes its workload profile.
 // The observer copies cfg, which must not be nil.
@@ -564,20 +500,6 @@ func (ar *Adapter) resourceSnapshot(ctx context.Context) (robservations.Head, er
 	})
 
 	return snapshot, err
-}
-
-// trialObservation brackets independent query counters in the same clock domain as append observations.
-func (ar *Adapter) trialObservation(ctx context.Context, epoch, profile uint64) autosharding.Observation {
-	point := autosharding.Observation{
-		Resource: ar.resourceObservations.Snapshot(ctx),
-		Epoch:    epoch,
-		Profile:  profile,
-	}
-	point.QueryStartedAt = ar.appendObservations.Now()
-	point.Queries = ar.queryObservations.Snapshot()
-	point.QueryFinishedAt = ar.appendObservations.Now()
-
-	return point
 }
 
 // activeHeadIsInQueryRange reports whether the active head can hold data for the [mint, maxt]

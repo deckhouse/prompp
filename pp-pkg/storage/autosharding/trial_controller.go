@@ -9,6 +9,7 @@ import (
 
 	"github.com/jonboulle/clockwork"
 
+	"github.com/prometheus/prometheus/pp/go/storage/head/keeper"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 )
 
@@ -29,6 +30,8 @@ const (
 	reasonTrialCompletion Reason = "trial_completion_failed"
 	// reasonTrialAcceptedPending means an operation has been submitted but has no receipt yet.
 	reasonTrialAcceptedPending Reason = "trial_submitted"
+	// reasonTrialScope means the current observation does not match the registered trial scope.
+	reasonTrialScope Reason = "outside_trial_scope"
 )
 
 // TrialPhase identifies the current phase of an experimental run.
@@ -84,7 +87,7 @@ func RunTrialController(ctx context.Context, policy *TrialPolicy, source *TrialS
 //
 
 // TrialPolicy gives an experimental run explicit timing, exploration, and evaluation bounds.
-// No value is inferred from production defaults; MaxProbes bounds experimental probe submissions.
+// MaxProbes bounds queued probes, excluding refusals that did not publish because keeper had no slots.
 type TrialPolicy struct {
 	Evaluation     EvaluationPolicy
 	Warmup         WarmupPolicy
@@ -212,6 +215,8 @@ type TrialSource struct {
 	Rotations TrialRotations
 	Budget    func(from, target uint16) (services.RotationBudget, error)
 	Report    func(*TrialReport)
+	// InScope limits proposals and benefit evaluation without suppressing safety returns.
+	InScope func(*TrialSample) bool
 }
 
 // configured reports whether the source supplies all dependencies for a trial run.
@@ -256,6 +261,13 @@ type trialController struct {
 	readyAt   int64
 	probes    uint32
 	phase     TrialPhase
+}
+
+// trialSampleTiming records when the read started and the reshard interval remaining before it.
+// The remaining interval is sampled only while the watchdog is waiting to confirm a breach.
+type trialSampleTiming struct {
+	startedAt        int64
+	reshardRemaining time.Duration
 }
 
 // admitProposal checks trial-specific limits before asking the rotation owner to act.
@@ -306,6 +318,7 @@ func (c *trialController) degrade(reason Reason, err error) {
 //
 //revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
+//revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
 func (c *trialController) evaluate(ctx context.Context, sample *TrialSample) {
 	point, trial := &sample.Input.Observation, c.trial
 	if qualifyHeadroom(&point.Resource, &c.policy.Evaluation.Core) == reasonResource {
@@ -333,12 +346,21 @@ func (c *trialController) evaluate(ctx context.Context, sample *TrialSample) {
 
 	interval.After, interval.Now = *point, sample.Input.Now
 	evaluation := c.evaluator.Evaluate(&trial.trial)
-	if evaluation.QueriesObserved {
+	inScope := c.source.InScope == nil || c.source.InScope(sample)
+	if inScope && evaluation.QueriesObserved && (!c.policy.Evaluation.Core.AllowSparseQueries ||
+		evaluation.Outcome == EvaluationAccepted) {
 		trial.checkReturningQueries = false
 	}
 
-	if evaluation.Outcome == EvaluationRejected && (c.phase == TrialEvaluate || trialSafetyFailure(evaluation.Reason)) {
+	if evaluation.Outcome == EvaluationRejected &&
+		(trialSafetyFailure(evaluation.Reason) || inScope && c.phase == TrialEvaluate) {
 		c.submitReturn(ctx, evaluation)
+
+		return
+	}
+
+	if !inScope {
+		c.complete(sample.Input.Now, Evaluation{Reason: reasonTrialScope})
 
 		return
 	}
@@ -418,6 +440,7 @@ func (c *trialController) finishReturn(result *services.RotationResult) {
 // handleReceipt records actual unequal-S publication before acting on its cleanup status.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func (c *trialController) handleReceipt(result *services.RotationResult) error {
 	c.pending = nil
 	if result == nil {
@@ -445,6 +468,11 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 		return nil
 	}
 
+	// A full keeper prevents a probe from starting; a published head always consumes the budget.
+	if result.Applied || !errors.Is(result.Err, keeper.ErrorNoSlots) {
+		c.probes++
+	}
+
 	if !result.Applied {
 		if errors.Is(result.Err, services.ErrRotationDegraded) {
 			c.degrade(reasonTrialCompletion, result.Err)
@@ -457,6 +485,7 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 		return nil
 	}
 
+	c.watchdog = nil
 	c.trial.token, c.trial.actual = result.Return, result.Actual
 	switch {
 	case result.Err != nil:
@@ -474,10 +503,21 @@ func (c *trialController) handleReceipt(result *services.RotationResult) error {
 }
 
 // observe consumes a qualified proposal window and admits a probe only when the whole trial fits the schedule.
-func (c *trialController) observe(ctx context.Context, input *Input, readAfterInterval bool) {
+func (c *trialController) observe(ctx context.Context, sample *TrialSample, timing trialSampleTiming) {
+	input := &sample.Input
 	c.recordActual(input)
-	if c.watchdog != nil {
-		c.observeLateQueries(ctx, input, readAfterInterval)
+	if c.watchdog != nil && !c.observeLateQueries(ctx, input, timing) {
+		c.core.havePrevious = false
+		c.core.resetConfirmations()
+
+		return
+	}
+
+	point := &input.Observation
+	if c.source.InScope != nil && point.Resource.Err() == nil && !c.source.InScope(sample) {
+		c.core.havePrevious, c.core.haveProfile = false, false
+		c.core.resetConfirmations()
+		c.report(reasonTrialScope, Evaluation{}, nil)
 
 		return
 	}
@@ -487,14 +527,16 @@ func (c *trialController) observe(ctx context.Context, input *Input, readAfterIn
 	input.Rejected = c.rejected
 	decision := c.core.trialObserve(input, c.qualifyTiming, func(before *Observation, proposal *Decision) {
 		c.admitProposal(ctx, input, before, proposal)
-	})
+	}, nil)
 	if decision.Action == Hold {
 		c.report(decision.Reason, Evaluation{}, nil)
 	}
 }
 
-// observeLateQueries owns the Observe tick until the watchdog clears or becomes invalid.
-func (c *trialController) observeLateQueries(ctx context.Context, input *Input, readAfterInterval bool) {
+// observeLateQueries permits a fresh proposal only when append-driven policy allows the missing exposure.
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (c *trialController) observeLateQueries(ctx context.Context, input *Input, timing trialSampleTiming) bool {
 	w, status := c.watchdog, c.source.Rotations.ReshardStatus()
 	if reason := c.watchdogContinuity(w, input, status.Publications); reason != reasonQualified {
 		if reason != reasonPending && reason != reasonTelemetry {
@@ -502,15 +544,16 @@ func (c *trialController) observeLateQueries(ctx context.Context, input *Input, 
 		}
 		c.report(reason, Evaluation{}, nil)
 
-		return
+		return false
 	}
 
 	point, policy := &input.Observation, &c.policy.Evaluation.Core
-	if w.intervalBreach != "" && readAfterInterval && status.Remaining <= 0 {
+	if w.intervalBreach != "" && timing.reshardRemaining <= 0 && status.Remaining <= 0 &&
+		point.QueryStartedAt >= timing.startedAt {
 		if !freshQueryBoundary(point, input.Now, policy) {
 			c.report(reasonQueryTiming, evaluationForSafety(w.intervalBreach), nil)
 
-			return
+			return false
 		}
 
 		// A fresh confirmation window must not count activity before the interval elapsed.
@@ -520,11 +563,15 @@ func (c *trialController) observeLateQueries(ctx context.Context, input *Input, 
 		w.trackAppend(point, c.actual, policy)
 		c.report(reasonQueryExposure, Evaluation{Reason: reasonQueryExposure}, nil)
 
-		return
+		return false
 	}
 
 	w.trackAppend(point, c.actual, policy)
-	c.consumeLateQueryReason(ctx, input, status, w.observe(point, c.actual, input.Now, policy))
+	reason := w.observe(point, c.actual, input.Now, &c.policy.Evaluation)
+	c.consumeLateQueryReason(ctx, input, status, reason)
+
+	return policy.AllowSparseQueries && w.breach == "" &&
+		(reason == reasonQualified || reason == reasonQueryIdle || reason == reasonQueryExposure)
 }
 
 // consumeLateQueryReason either resolves the watchdog or gates a proven breach before submission.
@@ -536,7 +583,8 @@ func (c *trialController) consumeLateQueryReason(
 	case reasonQualified:
 		c.watchdog = nil
 		c.report(reason, Evaluation{Reason: reason, QueriesObserved: true}, nil)
-	case reasonQueryBudget, reasonTrialQueries:
+	case reasonQueryBudget, reasonTrialQueries, reasonTrialQueryRegression:
+		w.breach = reason
 		evaluation := evaluationForSafety(reason)
 		if status.Remaining > 0 || w.intervalBreach != "" {
 			w.intervalBreach = reason
@@ -555,6 +603,12 @@ func (c *trialController) consumeLateQueryReason(
 	default:
 		if w.intervalBreach != "" {
 			c.report(reasonInterval, evaluationForSafety(w.intervalBreach), nil)
+
+			return
+		}
+
+		if w.breach != "" && c.policy.Evaluation.Core.AllowSparseQueries {
+			c.report(w.breach, evaluationForSafety(w.breach), nil)
 
 			return
 		}
@@ -686,7 +740,7 @@ func (c *trialController) run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// retainQueryWatchdog carries an unresolved idle probe into Observe before releasing its lease.
+// retainQueryWatchdog follows an unresolved query budget without retaining a lease.
 func (c *trialController) retainQueryWatchdog(now int64) {
 	trial := c.trial
 	if trial == nil || trial.token == nil || !trial.checkReturningQueries || c.phase == TrialReturning {
@@ -699,6 +753,10 @@ func (c *trialController) retainQueryWatchdog(now int64) {
 		baselineProfile: baseline.After.Profile, epoch: trial.request.PolicyEpoch,
 		publication: trial.publication, previousShards: trial.request.Source.Shards, shards: trial.actual.Shards,
 		before: baseline.After.Queries,
+	}
+	if c.policy.Evaluation.Core.AllowSparseQueries {
+		w.baselineQueries, _ = c.evaluator.qualify(baseline)
+		w.seen = w.baselineQueries.profile.queryTypes
 	}
 
 	if trial.haveFirst {
@@ -717,29 +775,32 @@ func (c *trialController) retainQueryWatchdog(now int64) {
 // sample never uses a window crossing publication, pin or a workload/CPU epoch for a return decision.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func (c *trialController) sample(ctx context.Context) {
 	if c.pending != nil || c.phase == TrialDegraded {
 		return
 	}
 
 	// Check before sampling so the new query boundary cannot straddle the interval.
-	readAfterInterval := c.watchdog != nil && c.watchdog.intervalBreach != "" &&
-		c.source.Rotations.ReshardStatus().Remaining <= 0
-	started := c.source.Now()
+	var timing trialSampleTiming
+	if c.watchdog != nil && c.watchdog.intervalBreach != "" {
+		timing.reshardRemaining = c.source.Rotations.ReshardStatus().Remaining
+	}
+	timing.startedAt = c.source.Now()
 	readCtx, cancel := context.WithTimeout(ctx, c.policy.Evaluation.Core.Window.MaxStaleness)
 	sample := c.source.Read(readCtx)
 	cancel()
 	if ctx.Err() != nil {
 		return
 	}
+
 	now := c.source.Now()
-	fresh := started >= 0 && sample.Input.Now >= started && sample.Input.Now <= now &&
-		now-started <= int64(c.policy.Evaluation.Core.Window.MaxStaleness)
+	fresh := timing.startedAt >= 0 && sample.Input.Now >= timing.startedAt && sample.Input.Now <= now &&
+		now-timing.startedAt <= int64(c.policy.Evaluation.Core.Window.MaxStaleness)
 
 	if c.phase == TrialObserve {
 		if fresh {
-			readAfterInterval = readAfterInterval && sample.Input.Observation.QueryStartedAt >= started
-			c.observe(ctx, &sample.Input, readAfterInterval)
+			c.observe(ctx, &sample, timing)
 		}
 
 		return
@@ -883,10 +944,9 @@ func (c *trialController) submitProbe(ctx context.Context, input *Input, before 
 		},
 		request:               request,
 		evaluateBefore:        evaluateBefore,
-		checkReturningQueries: !decision.QueriesObserved,
+		checkReturningQueries: !decision.QueriesObserved || c.policy.Evaluation.Core.AllowSparseQueries,
 	}
 
-	c.probes++
 	c.phase = TrialPending
 	c.report(reasonTrialAcceptedPending, Evaluation{}, nil)
 }
@@ -999,7 +1059,12 @@ func trialHead(point *Observation) services.RotationHead {
 // trialSafetyFailure identifies hard guards that remain active even before warmup completes.
 func trialSafetyFailure(reason Reason) bool {
 	switch reason {
-	case reasonSafety, reasonResource, reasonQueryBudget, reasonTrialInput, reasonTrialQueries:
+	case reasonSafety,
+		reasonResource,
+		reasonQueryBudget,
+		reasonTrialInput,
+		reasonTrialQueries,
+		reasonTrialQueryRegression:
 		return true
 	default:
 		return false

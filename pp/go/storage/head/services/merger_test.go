@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 )
 
 type MergerSuite struct {
@@ -68,7 +69,7 @@ func (*MergerSuite) createShardOnMemory(
 		FlushFunc:       func() error { return nil },
 		SyncFunc:        func() error { return nil },
 		CloseFunc:       func() error { return nil },
-		CurrentSizeFunc: func() int64 { return 0 },
+		SizeCounterFunc: func() *size.Counter { return nil },
 	}
 
 	unloadedDataStorage := shard.NewUnloadedDataStorage(unloadedFS)

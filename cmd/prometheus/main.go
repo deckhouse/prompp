@@ -301,7 +301,7 @@ func (c *flagConfig) EnableNewUI() {
 	c.web.UseOldUI = false
 }
 
-// SetAutoSharding stores the immutable startup configuration for observe-only sampling.
+// SetAutoSharding stores the immutable startup settings without authorizing rotation.
 func (c *flagConfig) SetAutoSharding(cfg autosharding.Config) {
 	c.autoSharding = cfg
 }

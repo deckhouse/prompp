@@ -15,8 +15,12 @@ import (
 const (
 	// observerTestBlockedConfig identifies the observer state for invalid configurations.
 	observerTestBlockedConfig = "blocked_config"
+	// observerTestDisabled identifies the observer state when sampling is disabled.
+	observerTestDisabled = "disabled"
 	// observerTestTimeout bounds broken scheduling barriers without synchronizing by delay.
 	observerTestTimeout = 5 * time.Second
+	// estimatedShardsMetric is the gauge name clients use for an estimate.
+	estimatedShardsMetric = "prompp_auto_sharding_estimated_shards"
 )
 
 // ObserverSuite drives the actual scheduler with real observers and explicit read barriers.
@@ -67,7 +71,8 @@ func (s *ObserverSuite) TestDisabledAndBlockedConfigurationsNeverReadSources() {
 		config Config
 		state  string
 	}{
-		{"disabled", Config{}, "disabled"},
+		{observerTestDisabled, Config{}, observerTestDisabled},
+		{"disabled_flag", ParseConfig(map[string]string{disableObserveKey: ""}), observerTestDisabled},
 		{
 			name:   observerTestBlockedConfig,
 			config: Config{Observe: true, Err: errors.New("invalid configuration")},
@@ -98,6 +103,45 @@ func (s *ObserverSuite) TestDisabledAndBlockedConfigurationsNeverReadSources() {
 			}
 		})
 	}
+}
+
+func (s *ObserverSuite) TestEstimateReportsCalibratedMinimumAndClearsOutsideProfile() {
+	cfg := NewConfig(&s.f.policy, time.Second)
+	profile := observerTestEstimateProfile(s.f)
+	cfg.estimate = &profile
+	s.start(&cfg)
+
+	s.f.clock.Advance(time.Second)
+	s.completeRead()
+	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+
+	families, err := s.registry.Gather()
+	s.Require().NoError(err)
+	var estimate float64
+	for _, family := range families {
+		if family.GetName() == estimatedShardsMetric {
+			estimate = family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	s.Equal(float64(4), estimate)
+	s.Equal(float64(3), testutil.ToFloat64(s.observer.metrics.candidate))
+	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.actual))
+
+	s.f.inputSamples = 256
+	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+	s.release <- struct{}{}
+	s.await(s.captured)
+	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+
+	count, err := testutil.GatherAndCount(s.registry, estimatedShardsMetric)
+	s.Require().NoError(err)
+	s.Zero(count)
 }
 
 func (s *ObserverSuite) TestScheduledFreshWindowsExportProposalWithoutChangingActual() {
@@ -167,4 +211,28 @@ func (s *ObserverSuite) start(cfg *Config) {
 		},
 	}, s.registry)
 	s.T().Cleanup(s.observer.Close)
+}
+
+// observerTestEstimateProfile is a synthetic calibration for the fixture's qualified windows.
+func observerTestEstimateProfile(f *coreFixture) estimateProfile {
+	row := estimateRow{
+		Shards: 4, AppendCallsPerSecond: estimateRange{Min: 1, Max: 3},
+		AppendSamplesPerSecond: estimateRange{Min: 10, Max: 48},
+		CacheMissesPerSecond:   estimateRange{Max: 3},
+		InputSamplesP95:        estimateRange{Max: 32}, InputSeriesP95: estimateRange{Max: 8},
+		HeadAgeSeconds: estimateRange{Max: 60}, HeadSeries: estimateRange{Max: 8},
+		Instant: &estimateQueryProfile{
+			CallsPerSecond:  estimateRange{Min: 1, Max: 3},
+			ResultSeriesP95: estimateRange{Max: 8}, EvaluatedSamplesP95: estimateRange{Max: 8},
+		},
+	}
+	larger, outOfScope := row, row
+	larger.Shards = 6
+	outOfScope.Shards, outOfScope.AppendCallsPerSecond = 2, estimateRange{Min: 4, Max: 5}
+
+	return estimateProfile{
+		CPU: f.process.Budget, ValidUntil: f.clock.Now().Add(time.Hour),
+		AppendP95: f.policy.AppendP95, WaitP95: f.policy.WaitP95, QueryP95: f.policy.QueryP95,
+		Rows: []estimateRow{larger, outOfScope, row},
+	}
 }

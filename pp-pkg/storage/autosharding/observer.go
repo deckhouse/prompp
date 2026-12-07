@@ -55,8 +55,9 @@ func NewObserver(ctx context.Context, cfg *Config, source Source, registerer pro
 		cancel:  cancel,
 		done:    make(chan struct{}),
 	}
+
 	if o.config.Observe && o.config.Err == nil {
-		o.config = NewConfig(&o.config.Policy, o.config.Interval)
+		o.config.Err = NewConfig(&o.config.Policy, o.config.Interval).Err
 	}
 
 	if o.config.Err != nil {
@@ -101,11 +102,28 @@ func (o *Observer) Close() {
 	<-o.done
 }
 
+// observe uses one qualified window for both the adjacent decision and the optional calibration lookup.
+func (o *Observer) observe(input *Input) Decision {
+	profile := o.config.estimate
+	if profile == nil {
+		return o.core.Observe(input)
+	}
+
+	estimate := estimateSample{profile: profile, now: o.source.Clock.Now()}
+	decision := o.core.trialObserve(input, o.core.qualifyTiming, nil, &estimate)
+	o.metrics.recordEstimate(estimate.shards)
+
+	return decision
+}
+
 // run serializes collection and decisions without a queue of overdue samples.
 func (o *Observer) run(ctx context.Context, ticker clockwork.Ticker) {
 	defer close(o.done)
 	defer ticker.Stop()
 	defer o.metrics.state.WithLabelValues(observerModeObserveOnly).Set(0)
+	if o.config.estimate != nil {
+		defer o.metrics.estimated.Reset()
+	}
 
 	for {
 		select {
@@ -131,12 +149,17 @@ func (o *Observer) sample(ctx context.Context) {
 		return
 	}
 
-	decision := o.core.Observe(&input)
+	decision := o.observe(&input)
 	o.metrics.record(decision, time.Duration(o.source.Now()-started))
 	_ = level.Debug(o.source.Logger).Log(
-		"msg", "Auto-sharding observation", "mode", observerModeObserveOnly,
-		"source_shards", decision.CurrentShards, "candidate_shards", decision.CandidateShards,
-		"epoch", input.Observation.Epoch, "profile", input.Observation.Profile,
-		"action", decision.Action, "reason", decision.Reason, "queries_observed", decision.QueriesObserved,
+		"msg", "Auto-sharding observation",
+		"mode", observerModeObserveOnly,
+		"source_shards", decision.CurrentShards,
+		"candidate_shards", decision.CandidateShards,
+		"epoch", input.Observation.Epoch,
+		"profile", input.Observation.Profile,
+		"action", decision.Action,
+		"reason", decision.Reason,
+		"queries_observed", decision.QueriesObserved,
 	)
 }

@@ -41,6 +41,7 @@ type window struct {
 	queryLatency [query.TypeCount]observations.Bounds
 	profile      windowProfile
 	duration     float64
+	querySparse  bool
 }
 
 // newWindow combines append evidence with independently qualified query evidence.
@@ -151,69 +152,141 @@ func (w *window) pressure(policy *Policy) Action {
 // Both observations must be non-nil and are read without modification.
 // Relative candidate evaluation is performed by [Evaluator].
 //
-//revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
-//revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
 func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) Reason {
+	reason := reasonQualified
 	for kind := range query.TypeCount {
 		before, after := previous.Queries.Profile(kind), current.Queries.Profile(kind)
-		if after.Started() < before.Started() || after.Completed() < before.Completed() ||
-			after.Failed() < before.Failed() || after.Canceled() < before.Canceled() {
-			return reasonQueryIncomplete
+		result := w.measureQueryClass(kind, &before, &after, policy)
+		if queryBreach(result) {
+			return result
 		}
 
-		if before.Inflight() != 0 || after.Inflight() != 0 ||
-			before.Failed() != after.Failed() || before.Canceled() != after.Canceled() {
-			return reasonQueryIncomplete
-		}
-
-		completed := after.Completed() - before.Completed()
-		if after.Started()-before.Started() != completed {
-			return reasonQueryIncomplete
-		}
-
-		if completed == 0 {
-			continue
-		}
-
-		if kind == query.Unknown {
-			return reasonQueryProfile
-		}
-
-		if completed < policy.MinQueryCalls {
-			return reasonQueryExposure
-		}
-
-		bounds, reason := qualifyQueryLatency(&before, &after, completed, policy)
-		if reason != reasonQualified {
-			return reason
-		}
-
-		w.queryLatency[kind] = bounds
-
-		previousShapes := [...]observations.Histogram{
-			before.EvaluationWindow(), before.ResultSeries(), before.EvaluatedSamples(),
-		}
-		shapes := [...]observations.Histogram{
-			after.EvaluationWindow(), after.ResultSeries(), after.EvaluatedSamples(),
-		}
-
-		for index := range shapes {
-			shape, shapeValid := shapes[index].Delta(&previousShapes[index])
-			shapeBounds, shapeKnown := shape.Quantile(latencyPercentile)
-			if !shapeValid || !shapeKnown || shapeBounds.Count != completed {
-				return reasonQueryIncomplete
+		switch result {
+		case reasonQualified:
+		case reasonQueryExposure:
+			w.querySparse = true
+		default:
+			if reason == reasonQualified {
+				reason = result
 			}
-
-			w.profile.queries[kind][index*queryShapeBoundCount] = shapeBounds.Lower
-			w.profile.queries[kind][index*queryShapeBoundCount+1] = shapeBounds.Upper
 		}
-
-		w.profile.queryTypes |= 1 << kind
 	}
 
-	if w.profile.queryTypes == 0 && !policy.AllowQueryIdle {
+	switch {
+	case reason != reasonQualified:
+		return reason
+	case policy.AllowSparseQueries:
+		w.querySparse = w.querySparse || w.profile.queryTypes == 0
+	case w.querySparse:
+		return reasonQueryExposure
+	case w.profile.queryTypes == 0 && !policy.AllowQueryIdle:
 		return reasonQueryIdle
+	}
+
+	return reasonQualified
+}
+
+// measureQueryClass does not turn a sparse sample into a latency claim.
+func (w *window) measureQueryClass(kind query.Type, before, after *query.Profile, policy *Policy) Reason {
+	completed, reason := queryExposure(kind, before, after)
+	if reason != reasonQualified || completed == 0 {
+		return reason
+	}
+
+	sparse := completed < policy.MinQueryCalls
+	bounds, reason := qualifyQueryLatency(before, after, completed, policy)
+	if reason == reasonQueryIncomplete || !sparse && reason != reasonQualified {
+		return reason
+	}
+
+	if reason := w.profile.measureQueryShape(kind, before, after, completed); reason != reasonQualified {
+		return reason
+	}
+
+	if sparse {
+		return reasonQueryExposure
+	}
+
+	w.queryLatency[kind] = bounds
+	w.profile.queryTypes |= 1 << kind
+
+	return reasonQualified
+}
+
+// queryExposure rejects resets, failures and crossed query lifetimes before counting successes.
+func queryExposure(kind query.Type, before, after *query.Profile) (uint64, Reason) {
+	if watchdogCountersReset(before, after) ||
+		before.Inflight() != 0 || after.Inflight() != 0 ||
+		before.Failed() != after.Failed() || before.Canceled() != after.Canceled() {
+		return 0, reasonQueryIncomplete
+	}
+
+	completed := after.Completed() - before.Completed()
+	if after.Started()-before.Started() != completed {
+		return 0, reasonQueryIncomplete
+	}
+
+	if completed != 0 && kind == query.Unknown {
+		return 0, reasonQueryProfile
+	}
+
+	return completed, reasonQualified
+}
+
+// measureQueryShape stores comparable bounds only for valid query distributions.
+func (p *windowProfile) measureQueryShape(kind query.Type, before, after *query.Profile, completed uint64) Reason {
+	beforeShapes := [...]observations.Histogram{
+		before.EvaluationWindow(),
+		before.ResultSeries(),
+		before.EvaluatedSamples(),
+	}
+	afterShapes := [...]observations.Histogram{
+		after.EvaluationWindow(),
+		after.ResultSeries(),
+		after.EvaluatedSamples(),
+	}
+	for i := range afterShapes {
+		delta, valid := afterShapes[i].Delta(&beforeShapes[i])
+		bounds, known := delta.Quantile(latencyPercentile)
+		if !valid || !known || bounds.Count != completed {
+			return reasonQueryIncomplete
+		}
+
+		p.queries[kind][i*queryShapeBoundCount] = bounds.Lower
+		p.queries[kind][i*queryShapeBoundCount+1] = bounds.Upper
+	}
+
+	return reasonQualified
+}
+
+// queriesObserved requires complete absolute evidence, not just one qualified class.
+func (w *window) queriesObserved() bool {
+	return !w.querySparse && w.profile.queryTypes != 0
+}
+
+// queryBreach identifies query outcomes carrying proven harm.
+func queryBreach(reason Reason) bool {
+	return reason == reasonQueryBudget || reason == reasonTrialQueries || reason == reasonTrialQueryRegression
+}
+
+// comparableQueryClass requires a shared class with compatible shape and rate.
+func comparableQueryClass(baseline, candidate *window, kind query.Type, maxRateDriftPct float64) bool {
+	return baseline.profile.queryTypes&candidate.profile.queryTypes&(1<<kind) != 0 &&
+		baseline.profile.queries[kind] == candidate.profile.queries[kind] &&
+		evaluationNear(float64(baseline.queryLatency[kind].Count)/baseline.duration,
+			float64(candidate.queryLatency[kind].Count)/candidate.duration, maxRateDriftPct)
+}
+
+// checkRelativeQueryLatency compares p95 intervals without assuming a point estimate.
+func checkRelativeQueryLatency(before, after observations.Bounds, maxRegressionPct float64) Reason {
+	if before.Upper > 0 && evaluationRegression(after.Lower, before.Upper) >= maxRegressionPct &&
+		after.Lower > before.Upper {
+		return reasonTrialQueryRegression
+	}
+
+	if before.Lower <= 0 || evaluationRegression(after.Upper, before.Lower) > maxRegressionPct {
+		return reasonTrialQueryUncertain
 	}
 
 	return reasonQualified

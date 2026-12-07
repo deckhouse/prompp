@@ -197,7 +197,7 @@ type Shard interface {
 	// intended for a long-running finalization (e.g. after copying all added series into a new head).
 	WalLongCommit() error
 
-	// WalCurrentSize returns current [Wal] size.
+	// WalCurrentSize returns the WAL size in bytes and is safe to call concurrently with [Shard.CloseWal].
 	WalCurrentSize() int64
 
 	// WalFlush flush all contetnt into wal.
