@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -24,6 +25,10 @@ const (
 	autoShardingDecisions = "prompp_auto_sharding_decisions_total"
 	// autoShardingCandidate identifies the numeric proposal, which does not change actual S.
 	autoShardingCandidate = "prompp_auto_sharding_candidate_shards"
+	// autoShardingLastCandidate identifies the most recent non-hold target on the metrics endpoint.
+	autoShardingLastCandidate = "prompp_auto_sharding_last_candidate_shards"
+	// autoShardingLastProposalTime identifies the wall-clock time of the most recent proposal.
+	autoShardingLastProposalTime = "prompp_auto_sharding_last_proposal_timestamp_seconds"
 	// autoShardingRotationPending is the decision reason exposed when rotation is pending.
 	autoShardingRotationPending = "rotation_pending"
 )
@@ -122,18 +127,39 @@ func (s *AdapterAutoShardingSuite) TestFreshWindowsProposeDownscaleWithoutPublic
 		}, log.NewNopLogger(), f.registry)
 		f.clock.Advance(time.Second)
 		synctest.Wait()
+		count, err := testutil.GatherAndCount(f.registry, autoShardingLastCandidate, autoShardingLastProposalTime)
+		require.NoError(t, err)
+		require.Zero(t, count)
 
 		// Act
 		_, err = f.adapter.AppendTimeSeries(f.ctx, f.batch(1), f.state, false)
 		require.NoError(t, err)
 		f.clock.Advance(time.Second)
 		synctest.Wait()
+		firstProposalAt := float64(f.clock.Now().Unix())
 
 		// Assert
 		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingDecisions, "downscale_headroom"))
 		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingCandidate, ""))
+		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingLastCandidate, ""))
+		require.Equal(t, firstProposalAt, autoShardingMetric(t, f, autoShardingLastProposalTime, ""))
 		require.Same(t, actual, f.proxy.Get())
 		require.Equal(t, uint16(2), actual.NumberOfShards())
+
+		// Scrape after a hold instead of on the proposal tick.
+		f.clock.Advance(time.Second)
+		synctest.Wait()
+		require.Zero(t, autoShardingMetric(t, f, autoShardingCandidate, ""))
+		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingLastCandidate, ""))
+		require.Equal(t, firstProposalAt, autoShardingMetric(t, f, autoShardingLastProposalTime, ""))
+
+		// Repeating the same proposal refreshes its timestamp.
+		_, err = f.adapter.AppendTimeSeries(f.ctx, f.batch(1), f.state, false)
+		require.NoError(t, err)
+		f.clock.Advance(time.Second)
+		synctest.Wait()
+		require.Equal(t, float64(2), autoShardingMetric(t, f, autoShardingDecisions, "downscale_headroom"))
+		require.Equal(t, float64(f.clock.Now().Unix()), autoShardingMetric(t, f, autoShardingLastProposalTime, ""))
 	})
 }
 

@@ -164,6 +164,7 @@ func (s *ObserverSuite) TestScheduledFreshWindowsExportProposalWithoutChangingAc
 		s.observer.metrics.decisions.WithLabelValues("increase", coreTestPressure),
 	))
 	s.Equal(float64(3), testutil.ToFloat64(s.observer.metrics.candidate))
+	s.Equal(float64(3), testutil.ToFloat64(s.observer.metrics.lastCandidate))
 	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.actual))
 	actual := s.f.capture()
 	s.Equal(uint16(2), actual.Observation.Resource.Head().Shards)

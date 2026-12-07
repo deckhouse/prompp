@@ -10,13 +10,15 @@ import (
 
 // observerMetrics exposes bounded reasons and numeric shard targets without head or workload labels.
 type observerMetrics struct {
-	state     *prometheus.GaugeVec
-	decisions *prometheus.CounterVec
-	actual    *prometheus.GaugeVec
-	candidate prometheus.Gauge
-	estimated *prometheus.GaugeVec
-	queries   prometheus.Gauge
-	duration  prometheus.Summary
+	state            *prometheus.GaugeVec
+	decisions        *prometheus.CounterVec
+	actual           *prometheus.GaugeVec
+	candidate        prometheus.Gauge
+	lastCandidate    *prometheus.GaugeVec
+	lastProposalTime *prometheus.GaugeVec
+	estimated        *prometheus.GaugeVec
+	queries          prometheus.Gauge
+	duration         prometheus.Summary
 }
 
 // newObserverMetrics registers observe-only state and decision telemetry.
@@ -36,6 +38,14 @@ func newObserverMetrics(registerer prometheus.Registerer) *observerMetrics {
 		candidate: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prompp_auto_sharding_candidate_shards", Help: "Proposed shard count, or zero when holding.",
 		}),
+		lastCandidate: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "prompp_auto_sharding_last_candidate_shards",
+			Help: "Shard count of the last proposal, absent before the first proposal.",
+		}, nil),
+		lastProposalTime: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "prompp_auto_sharding_last_proposal_timestamp_seconds",
+			Help: "Unix time in seconds of the last proposal, absent before the first proposal.",
+		}, nil),
 		estimated: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "prompp_auto_sharding_estimated_shards",
 			Help: "Smallest calibrated shard count for the observed workload; absent without a matching profile.",
@@ -88,4 +98,10 @@ func (m *observerMetrics) recordEstimate(shards uint16) {
 	}
 
 	m.estimated.WithLabelValues().Set(float64(shards))
+}
+
+// recordProposal retains the last non-Hold target and its wall-clock time across samples.
+func (m *observerMetrics) recordProposal(shards uint16, at time.Time) {
+	m.lastCandidate.WithLabelValues().Set(float64(shards))
+	m.lastProposalTime.WithLabelValues().Set(float64(at.UnixNano()) / float64(time.Second))
 }

@@ -151,6 +151,10 @@ func (o *Observer) sample(ctx context.Context) {
 
 	decision := o.observe(&input)
 	o.metrics.record(decision, time.Duration(o.source.Now()-started))
+	if decision.CandidateShards != 0 {
+		o.metrics.recordProposal(decision.CandidateShards, o.source.Clock.Now())
+	}
+
 	_ = level.Debug(o.source.Logger).Log(
 		"msg", "Auto-sharding observation",
 		"mode", observerModeObserveOnly,
