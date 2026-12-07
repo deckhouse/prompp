@@ -182,6 +182,8 @@ type flagConfig struct {
 	HeadRetentionTimeout    model.Duration
 	UseBlockManagerStorage  bool
 	autoSharding            autosharding.Config
+	headInitialShards       uint16
+	headShardPin            uint16
 
 	labelReplaceCacheSize      int
 	labelReplaceRegexCacheSize int
@@ -304,6 +306,16 @@ func (c *flagConfig) EnableNewUI() {
 // SetAutoSharding stores the immutable startup settings without authorizing rotation.
 func (c *flagConfig) SetAutoSharding(cfg autosharding.Config) {
 	c.autoSharding = cfg
+}
+
+// SetHeadInitialShards stores the startup seed for a head built without a pin.
+func (c *flagConfig) SetHeadInitialShards(shards uint16) {
+	c.headInitialShards = shards
+}
+
+// SetHeadShardPin stores the pin used when YAML does not specify a shard count.
+func (c *flagConfig) SetHeadShardPin(shards uint16) {
+	c.headShardPin = shards
 }
 
 // SetLabelReplaceCacheSize sets the capacity of the label_replace result cache.
@@ -835,7 +847,9 @@ func main() {
 			KeeperCapacity:      2,
 			DataDir:             localStoragePath,
 			MaxSegmentSize:      cfg.WalMaxSamplesPerSegment,
-			NumberOfShards:      receiverConfig.PinnedNumberOfShards(),
+			NumberOfShards:      cfg.headInitialShards,
+			PinnedShards:        receiverConfig.PinnedNumberOfShards(),
+			FallbackShardPin:    cfg.headShardPin,
 		},
 		clock,
 		headCatalog,

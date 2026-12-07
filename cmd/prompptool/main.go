@@ -111,6 +111,12 @@ func (noopFlagConfig) EnableNewUI() {}
 // SetAutoSharding ignores active-head observer settings because prompptool does not run an observer.
 func (noopFlagConfig) SetAutoSharding(autosharding.Config) {}
 
+// SetHeadInitialShards ignores the server's startup seed.
+func (noopFlagConfig) SetHeadInitialShards(uint16) {}
+
+// SetHeadShardPin ignores the server's manual shard pin.
+func (noopFlagConfig) SetHeadShardPin(uint16) {}
+
 // SetLabelReplaceCacheSize is a no-op FlagConfig method.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}
 

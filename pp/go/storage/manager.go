@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -52,16 +53,14 @@ const (
 
 	// defaultStartPersistnerInterval the default interval for start [Persistener] timer.
 	defaultStartPersistnerInterval = 15 * time.Second
-)
 
-var (
-	// DefaultNumberOfShards default number of shards.
+	// DefaultNumberOfShards is the built-in seed when neither a head nor a configured count is available.
 	DefaultNumberOfShards uint16 = 2
-
-	// ShrinkShardCopier flags for shrinking the shard copier.
-	// Enabled by default; disable via PROMPP_FEATURES=disable_shrink_shard_copier.
-	ShrinkShardCopier = true
 )
+
+// ShrinkShardCopier enables the shrinking shard copier.
+// Disable it with PROMPP_FEATURES=disable_shrink_shard_copier.
+var ShrinkShardCopier = true
 
 //
 // Options
@@ -80,6 +79,10 @@ type Options struct {
 
 	// NumberOfShards is the startup seed when no catalog head can be resumed; zero uses the default.
 	NumberOfShards uint16
+	// PinnedShards is the explicit YAML pin at startup. Zero means no YAML pin.
+	PinnedShards uint16
+	// FallbackShardPin is the startup feature pin used whenever YAML does not specify a pin.
+	FallbackShardPin uint16
 }
 
 //
@@ -107,6 +110,7 @@ type Manager struct {
 	rotationRequests *services.RotationRequests[*keeper.SlotReservation]
 	mergerMediator   *mediator.Mediator
 	rotationEpoch    func() uint64
+	fallbackShardPin uint16
 }
 
 // ShardingState is the desired shard count, manual pin, and rotation lifecycle snapshot.
@@ -151,7 +155,8 @@ func NewManager(
 
 	builder := NewBuilder(hcatalog, o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
 	loader := NewLoader(o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
-	h, err := UploadOrBuildHead(clock, hcatalog, builder, loader, o.BlockDuration, o.NumberOfShards)
+	pin := cmp.Or(o.PinnedShards, o.FallbackShardPin)
+	h, err := UploadOrBuildHead(clock, hcatalog, builder, loader, o.BlockDuration, cmp.Or(pin, o.NumberOfShards))
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +184,9 @@ func NewManager(
 		clock,
 		nextRotation,
 	)
+	if pin != 0 {
+		requests.Reconfigure(pin, h.NumberOfShards)
+	}
 
 	m := &Manager{
 		g:                run.Group{},
@@ -194,6 +202,7 @@ func NewManager(
 		mergerMediator: mediator.NewMediator(
 			mediator.NewConstantIntervalTimer(clock, DefaultMergeDuration, DefaultMergeDuration),
 		),
+		fallbackShardPin: o.FallbackShardPin,
 	}
 
 	m.initServices(o, hcatalog, builder, loader, reloadBlocksNotifier, readyNotifier, clock, r)
@@ -202,13 +211,13 @@ func NewManager(
 	return m, nil
 }
 
-// ApplyConfig applies the manual shard pin or keeps the active shard count when unpinned.
+// ApplyConfig uses the YAML pin, the feature pin, or the active count, in that order.
 func (m *Manager) ApplyConfig(cfg *config.Config) error {
 	logger.Infof("reconfiguration start")
 	defer logger.Infof("reconfiguration completed")
 
 	m.rotationRequests.Reconfigure(
-		cfg.ReceiverConfig.PinnedNumberOfShards(),
+		cmp.Or(cfg.ReceiverConfig.PinnedNumberOfShards(), m.fallbackShardPin),
 		func() uint16 { return m.proxy.Get().NumberOfShards() },
 	)
 

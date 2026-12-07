@@ -33,11 +33,19 @@ const (
 	// msgStr is the key used in structured logging for the message field.
 	msgStr = "msg"
 
-	// defaultNumberOfShardsStr is the key used in structured logging for the default number of shards field.
-	defaultNumberOfShardsStr = "default_number_of_shards"
+	// headShardPinKey is the legacy key for a fixed shard count unless overridden in YAML.
+	headShardPinKey = "head_default_number_of_shards"
+	// headInitialShardsKey supplies a seed when no head can be recovered and no pin is set.
+	headInitialShardsKey = "head_initial_number_of_shards"
 
 	// errStr is the key used in structured logging for the error field.
 	errStr = "err"
+
+	// optionStr is the structured log key for a feature flag name.
+	optionStr = "option"
+
+	// featureListSeparator separates entries in feature flag lists.
+	featureListSeparator = ","
 
 	// featuresEnv is the environment variable with the applied feature flags.
 	featuresEnv = "PROMPP_FEATURES"
@@ -64,6 +72,12 @@ type FlagConfig interface {
 
 	// SetAutoSharding configures active-head observation without enabling actuation.
 	SetAutoSharding(autosharding.Config)
+
+	// SetHeadInitialShards sets the unpinned startup seed for a new head.
+	SetHeadInitialShards(uint16)
+
+	// SetHeadShardPin fixes the head shard count unless YAML specifies a different pin.
+	SetHeadShardPin(uint16)
 }
 
 // ReadPromPPFeatures reads the PROMPP_FEATURES environment variable
@@ -94,7 +108,7 @@ func ReadPromPPFeatures(logger log.Logger, cfg FlagConfig, registerer prometheus
 // so that feature sets can be compared regardless of order and whitespace.
 func parseFeatures(raw string) map[string]string {
 	features := make(map[string]string)
-	for feature := range strings.SplitSeq(raw, ",") {
+	for feature := range strings.SplitSeq(raw, featureListSeparator) {
 		fname, fvalue, _ := strings.Cut(feature, "=")
 		if fname = strings.TrimSpace(fname); fname == "" {
 			continue
@@ -115,8 +129,15 @@ func applyFeature(logger log.Logger, cfg FlagConfig, cppFeatures *cppbridge.Feat
 	case "head_read_concurrency":
 		setHeadReadConcurrency(logger, fvalue)
 
-	case "head_default_number_of_shards":
-		setHeadDefaultNumberOfShards(logger, fvalue)
+	case headInitialShardsKey:
+		if shards := readHeadShardCount(logger, fname, fvalue); shards != 0 {
+			cfg.SetHeadInitialShards(shards)
+		}
+
+	case headShardPinKey:
+		if shards := readHeadShardCount(logger, fname, fvalue); shards != 0 {
+			cfg.SetHeadShardPin(shards)
+		}
 
 	case "disable_commits_on_remote_write":
 		setDisableCommitsOnRemoteWrite(logger)
@@ -194,7 +215,7 @@ func applyFeature(logger log.Logger, cfg FlagConfig, cppFeatures *cppbridge.Feat
 		setLabelReplaceRegexCacheSize(logger, cfg, fvalue)
 
 	default:
-		_ = level.Warn(logger).Log(msgStr, "Unknown PROMPP_FEATURES option.", "option", fname)
+		_ = level.Warn(logger).Log(msgStr, "Unknown PROMPP_FEATURES option.", optionStr, fname)
 	}
 }
 
@@ -232,46 +253,22 @@ func setHeadReadConcurrency(logger log.Logger, fvalue string) {
 	)
 }
 
-// setHeadDefaultNumberOfShards sets the default number of shards for the head based on the provided feature value.
-func setHeadDefaultNumberOfShards(logger log.Logger, fvalue string) {
-	fvalue = strings.TrimSpace(fvalue)
-	if fvalue == "" {
+// readHeadShardCount logs a valid feature or returns zero without applying an invalid value.
+func readHeadShardCount(logger log.Logger, key, value string) uint16 {
+	shards, err := strconv.Atoi(value)
+	if err != nil || shards < 1 || shards > math.MaxUint16 {
 		_ = level.Error(logger).Log(
-			msgStr, "The default number of shards is empty, no changes.",
-			defaultNumberOfShardsStr, storage.DefaultNumberOfShards,
+			msgStr, "Invalid head shard count: expected 1-65535.",
+			optionStr, key,
+			"value", value,
 		)
 
-		return
+		return 0
 	}
 
-	v, err := strconv.Atoi(fvalue)
-	switch {
-	case err != nil:
-		_ = level.Error(logger).Log(
-			msgStr, "Error parsing head_default_number_of_shards value",
-			defaultNumberOfShardsStr, storage.DefaultNumberOfShards,
-			errStr, err,
-		)
+	_ = level.Info(logger).Log(msgStr, "Configured head shard count.", optionStr, key, "number_of_shards", shards)
 
-	case v > math.MaxUint16:
-		_ = level.Error(logger).Log(
-			msgStr, "The default number of shards is overflow(max 65535), no changes.",
-			defaultNumberOfShardsStr, storage.DefaultNumberOfShards,
-		)
-
-	case v < 1:
-		_ = level.Error(logger).Log(
-			msgStr, "The default number of shards is incorrect(min 1), no changes.",
-			defaultNumberOfShardsStr, storage.DefaultNumberOfShards,
-		)
-
-	default:
-		storage.DefaultNumberOfShards = uint16(v)
-		_ = level.Info(logger).Log(
-			msgStr, "Changed default number of shards.",
-			defaultNumberOfShardsStr, storage.DefaultNumberOfShards,
-		)
-	}
+	return uint16(shards)
 }
 
 // setDisableCommitsOnRemoteWrite disables commits on remote write and logs the action.
@@ -441,9 +438,9 @@ func checkFeaturesDefault(logger log.Logger, registerer prometheus.Registerer, f
 	differFromDefault.Set(1)
 	_ = level.Warn(logger).Log(
 		msgStr, "PROMPP_FEATURES differs from PROMPP_FEATURES_DEFAULT.",
-		"added", strings.Join(diff.added, ","),
-		"removed", strings.Join(diff.removed, ","),
-		"changed", strings.Join(diff.changed, ","),
+		"added", strings.Join(diff.added, featureListSeparator),
+		"removed", strings.Join(diff.removed, featureListSeparator),
+		"changed", strings.Join(diff.changed, featureListSeparator),
 	)
 }
 

@@ -748,6 +748,53 @@ func (s *RotationRequestsSuite) TestUnpinnedReloadKeepsPublishedCount() {
 	})
 }
 
+func TestManagerRestartAppliesFallbackShardPin(t *testing.T) {
+	// Arrange: leave a two-shard head in the catalog before restarting with a pin.
+	dir := t.TempDir()
+	var saved services.RotationHead
+	var restartedAt time.Time
+	t.Run("persist active head", func(t *testing.T) {
+		f := newRotationFixtureInDir(t, dir)
+		saved, restartedAt = f.source(), f.clock.Now()
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		const featurePin = 1
+		clock := clockwork.NewFakeClockAt(restartedAt)
+		manager := newShardStartupTestManager(t, clock, &Options{
+			DataDir: dir, NumberOfShards: rotationTestTarget, FallbackShardPin: featurePin,
+		})
+		require.Equal(t, saved.ID, manager.Proxy().Get().ID())
+		require.Equal(t, uint16(featurePin), manager.ShardingState().PinnedShards)
+
+		// Act: run the startup reconciliation.
+		runErr := make(chan error, 1)
+		go func() { runErr <- manager.Run() }()
+		defer func() {
+			require.NoError(t, manager.Shutdown(t.Context()))
+			require.NoError(t, <-runErr)
+		}()
+		synctest.Wait()
+
+		// Assert: the pin was applied through a new head, not by reinterpreting the catalog head.
+		require.Equal(t, uint16(featurePin), manager.Proxy().Get().NumberOfShards())
+		require.NotEqual(t, saved.ID, manager.Proxy().Get().ID())
+
+		// An explicit YAML pin still wins, and deleting it restores the feature pin, not the seed.
+		yaml, err := config.Load("number_of_shards: 3\n", false, log.NewNopLogger())
+		require.NoError(t, err)
+		require.NoError(t, manager.ApplyConfig(yaml))
+		synctest.Wait()
+		require.Equal(t, uint16(rotationTestTarget), manager.Proxy().Get().NumberOfShards())
+		require.Equal(t, uint16(rotationTestTarget), manager.ShardingState().PinnedShards)
+
+		require.NoError(t, manager.ApplyConfig(&config.DefaultConfig))
+		synctest.Wait()
+		require.Equal(t, uint16(featurePin), manager.Proxy().Get().NumberOfShards())
+		require.Equal(t, uint16(featurePin), manager.ShardingState().PinnedShards)
+	})
+}
+
 func TestManagerRestartKeepsPublishedShardCount(t *testing.T) {
 	// Arrange: publish a native head at a different shard count, then close the owner and catalog.
 	dir := t.TempDir()
@@ -768,23 +815,8 @@ func TestManagerRestartKeepsPublishedShardCount(t *testing.T) {
 	require.Equal(t, uint16(rotationTestTarget), published.Shards)
 
 	// Act: reopen the catalog and load startup config without a manual pin.
-	registry := prometheus.NewRegistry()
 	clock := clockwork.NewFakeClockAt(restartedAt)
-	journal, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, journal.Close()) })
-	ctlg, err := catalog.New(clock, journal, catalog.DefaultIDGenerator{}, catalog.DefaultMaxLogFileSize, registry)
-	require.NoError(t, err)
-	manager, err := NewManager(&Options{
-		DataDir: dir, BlockDuration: time.Hour, CommitInterval: time.Minute,
-		NumberOfShards: rotationTestSeed, KeeperCapacity: keeper.MinHeadConvertingQueueSize, MaxSegmentSize: 1024,
-	}, clock, ctlg, NewTriggerNotifier(), NewTriggerNotifier(), ready.NewNotifiableNotifier(), registry)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Second)
-		defer cancel()
-		require.NoError(t, manager.Shutdown(ctx))
-	})
+	manager := newShardStartupTestManager(t, clock, &Options{DataDir: dir, NumberOfShards: rotationTestSeed})
 	require.Equal(t, published.Shards, manager.ShardingState().DesiredShards)
 	require.NoError(t, manager.ApplyConfig(&config.DefaultConfig))
 
@@ -802,6 +834,63 @@ func TestManagerRestartKeepsPublishedShardCount(t *testing.T) {
 	require.Equal(t, services.ReshardStatus{Remaining: rotationTestMinInterval / 2}, requests.ReshardStatus())
 	clock.Advance(rotationTestMinInterval / 2)
 	require.Zero(t, requests.ReshardStatus().Remaining)
+}
+
+func TestManagerShardSettingsOnEmptyCatalog(t *testing.T) {
+	cases := []struct {
+		name       string
+		yamlPin    uint16
+		featurePin uint16
+		wantShards uint16
+		wantPin    uint16
+	}{
+		{name: "initial count is not pinned", wantShards: rotationTestTarget},
+		{name: "feature pin wins over seed", featurePin: 1, wantShards: 1, wantPin: 1},
+		{name: "YAML pin wins over feature pin", yamlPin: 5, featurePin: 1, wantShards: 5, wantPin: 5},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			clock := clockwork.NewFakeClockAt(time.Unix(1000, 0))
+			opts := &Options{
+				DataDir: t.TempDir(), NumberOfShards: rotationTestTarget,
+				PinnedShards: tc.yamlPin, FallbackShardPin: tc.featurePin,
+			}
+
+			// Act
+			manager := newShardStartupTestManager(t, clock, opts)
+
+			// Assert
+			require.Equal(t, tc.wantShards, manager.Proxy().Get().NumberOfShards())
+			require.Equal(t, ShardingState{DesiredShards: tc.wantShards, PinnedShards: tc.wantPin}, manager.ShardingState())
+		})
+	}
+}
+
+// newShardStartupTestManager opens an actual catalog and leaves the services unstarted.
+func newShardStartupTestManager(t *testing.T, clock clockwork.Clock, opts *Options) *Manager {
+	t.Helper()
+	opts.BlockDuration, opts.CommitInterval = time.Hour, time.Minute
+	opts.KeeperCapacity = keeper.MinHeadConvertingQueueSize
+	opts.MaxSegmentSize = 1024
+	registry := prometheus.NewRegistry()
+	journal, err := catalog.NewFileLogV2(filepath.Join(opts.DataDir, "catalog.log"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, journal.Close()) })
+	ctlg, err := catalog.New(clock, journal, catalog.DefaultIDGenerator{}, catalog.DefaultMaxLogFileSize, registry)
+	require.NoError(t, err)
+	manager, err := NewManager(
+		opts, clock, ctlg, NewTriggerNotifier(), NewTriggerNotifier(), ready.NewNotifiableNotifier(), registry,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Second)
+		defer cancel()
+		require.NoError(t, manager.Shutdown(ctx))
+	})
+
+	return manager
 }
 
 // rotationFixture owns native heads and lets a deterministic test hold append admission or service shutdown.
