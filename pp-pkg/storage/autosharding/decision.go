@@ -74,8 +74,14 @@ const (
 	reasonLatencyUncertain Reason = "append_budget_uncertain"
 	// reasonStable keeps the current count without qualified directional evidence.
 	reasonStable Reason = "within_hysteresis"
-	// reasonConfirming requests additional consecutive qualified windows.
-	reasonConfirming Reason = "confirming"
+	// reasonConfirmingUp requests more consecutive windows with qualified append pressure.
+	reasonConfirmingUp Reason = "confirming_up"
+	// reasonConfirmingDown requests more consecutive windows with qualified spare capacity.
+	reasonConfirmingDown Reason = "confirming_down"
+	// reasonDirectionChanged discards evidence for the opposite direction.
+	reasonDirectionChanged Reason = "direction_changed"
+	// reasonWindowShape discards evidence from a different measured append or query shape.
+	reasonWindowShape Reason = "window_shape_changed"
 	// reasonUpper preserves the upper bound without overflowing uint16.
 	reasonUpper Reason = "upper_shard_bound"
 	// reasonLower preserves the lower bound without unsigned underflow.

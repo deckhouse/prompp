@@ -10,15 +10,17 @@ import (
 
 // observerMetrics exposes bounded reasons and numeric shard targets without head or workload labels.
 type observerMetrics struct {
-	state            *prometheus.GaugeVec
-	decisions        *prometheus.CounterVec
-	actual           *prometheus.GaugeVec
-	candidate        prometheus.Gauge
-	lastCandidate    *prometheus.GaugeVec
-	lastProposalTime *prometheus.GaugeVec
-	estimated        *prometheus.GaugeVec
-	queries          prometheus.Gauge
-	duration         prometheus.Summary
+	state              *prometheus.GaugeVec
+	decisions          *prometheus.CounterVec
+	confirmationResets *prometheus.CounterVec
+	actual             *prometheus.GaugeVec
+	pinned             *prometheus.GaugeVec
+	candidate          prometheus.Gauge
+	lastCandidate      *prometheus.GaugeVec
+	lastProposalTime   *prometheus.GaugeVec
+	estimated          *prometheus.GaugeVec
+	queries            prometheus.Gauge
+	duration           prometheus.Summary
 }
 
 // newObserverMetrics registers observe-only state and decision telemetry.
@@ -32,8 +34,16 @@ func newObserverMetrics(registerer prometheus.Registerer) *observerMetrics {
 		decisions: factory.NewCounterVec(prometheus.CounterOpts{
 			Name: "prompp_auto_sharding_decisions_total", Help: "Observation decisions by bounded action and reason.",
 		}, []string{"action", "reason"}),
+		confirmationResets: factory.NewCounterVec(prometheus.CounterOpts{
+			Name: "prompp_auto_sharding_confirmation_resets_total",
+			Help: "Lost confirmation streaks by direction and reason.",
+		}, []string{"direction", "reason"}),
 		actual: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "prompp_auto_sharding_actual_shards", Help: "Actual shard count, absent when the head is unknown.",
+		}, nil),
+		pinned: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "prompp_auto_sharding_pinned_shards",
+			Help: "Configured manual shard count, or zero when not pinned; absent when not sampled.",
 		}, nil),
 		candidate: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prompp_auto_sharding_candidate_shards", Help: "Proposed shard count, or zero when holding.",
@@ -87,6 +97,17 @@ func (m *observerMetrics) record(decision Decision, duration time.Duration) {
 	}
 
 	m.duration.Observe(duration.Seconds())
+}
+
+// recordConfirmationReset counts evidence loss, excluding successful proposals and empty streaks.
+func (m *observerMetrics) recordConfirmationReset(reset confirmationReset) {
+	switch reset.direction {
+	case Increase:
+		m.confirmationResets.WithLabelValues("up", string(reset.reason)).Inc()
+	case Decrease:
+		m.confirmationResets.WithLabelValues("down", string(reset.reason)).Inc()
+	case Hold:
+	}
 }
 
 // recordEstimate removes the series rather than reporting zero when no calibration applies.

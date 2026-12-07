@@ -25,6 +25,8 @@ const (
 	autoShardingDecisions = "prompp_auto_sharding_decisions_total"
 	// autoShardingCandidate identifies the numeric proposal, which does not change actual S.
 	autoShardingCandidate = "prompp_auto_sharding_candidate_shards"
+	// autoShardingPinned identifies the manually configured shard count, independent of the actual and candidate counts.
+	autoShardingPinned = "prompp_auto_sharding_pinned_shards"
 	// autoShardingLastCandidate identifies the most recent non-hold target on the metrics endpoint.
 	autoShardingLastCandidate = "prompp_auto_sharding_last_candidate_shards"
 	// autoShardingLastProposalTime identifies the wall-clock time of the most recent proposal.
@@ -83,8 +85,10 @@ func (s *AdapterAutoShardingSuite) TestControlChangesAndPendingPreventProposals(
 		reload bool
 		reason string
 	}{
-		{"manual_pin", pp_storage.ShardingState{DesiredShards: 2, PinnedShards: 2}, false, "pinned"},
 		{"rotation", pp_storage.ShardingState{DesiredShards: 2, RotationEpoch: 1}, false, autoShardingRotationPending},
+		{"pinned_rotation", pp_storage.ShardingState{
+			DesiredShards: 2, PinnedShards: 2, RotationEpoch: 1,
+		}, false, autoShardingRotationPending},
 		{"target_mismatch", pp_storage.ShardingState{DesiredShards: 3}, false, autoShardingRotationPending},
 		{"reload_during_probe", pp_storage.ShardingState{DesiredShards: 2}, true, autoShardingRotationPending},
 	}
@@ -116,14 +120,15 @@ func (s *AdapterAutoShardingSuite) TestControlChangesAndPendingPreventProposals(
 	}
 }
 
-func (s *AdapterAutoShardingSuite) TestFreshWindowsProposeDownscaleWithoutPublication() {
+func (s *AdapterAutoShardingSuite) TestPinnedHeadStillGetsDownscaleProposals() {
 	s.inBubble(func(t *testing.T, f *AdapterAppendSuite) {
 		// Arrange
 		actual := f.proxy.Get()
+		pin := actual.NumberOfShards()
 		_, err := f.adapter.AppendTimeSeries(f.ctx, f.batch(1), f.state, false)
 		require.NoError(t, err)
 		f.adapter.StartAutoSharding(t.Context(), autoShardingTestConfig(), func() pp_storage.ShardingState {
-			return pp_storage.ShardingState{DesiredShards: 2}
+			return pp_storage.ShardingState{DesiredShards: actual.NumberOfShards(), PinnedShards: pin}
 		}, log.NewNopLogger(), f.registry)
 		f.clock.Advance(time.Second)
 		synctest.Wait()
@@ -141,6 +146,7 @@ func (s *AdapterAutoShardingSuite) TestFreshWindowsProposeDownscaleWithoutPublic
 		// Assert
 		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingDecisions, "downscale_headroom"))
 		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingCandidate, ""))
+		require.Equal(t, float64(2), autoShardingMetric(t, f, autoShardingPinned, ""))
 		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingLastCandidate, ""))
 		require.Equal(t, firstProposalAt, autoShardingMetric(t, f, autoShardingLastProposalTime, ""))
 		require.Same(t, actual, f.proxy.Get())
@@ -160,6 +166,17 @@ func (s *AdapterAutoShardingSuite) TestFreshWindowsProposeDownscaleWithoutPublic
 		synctest.Wait()
 		require.Equal(t, float64(2), autoShardingMetric(t, f, autoShardingDecisions, "downscale_headroom"))
 		require.Equal(t, float64(f.clock.Now().Unix()), autoShardingMetric(t, f, autoShardingLastProposalTime, ""))
+
+		// Unpinning clears the gauge, not the last proposal or the active head.
+		pin = 0
+		f.clock.Advance(time.Second)
+		synctest.Wait()
+		count, err = testutil.GatherAndCount(f.registry, autoShardingPinned)
+		require.NoError(t, err)
+		require.Equal(t, 1, count)
+		require.Zero(t, autoShardingMetric(t, f, autoShardingPinned, ""))
+		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingLastCandidate, ""))
+		require.Same(t, actual, f.proxy.Get())
 	})
 }
 

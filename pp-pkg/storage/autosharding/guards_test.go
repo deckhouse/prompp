@@ -135,7 +135,7 @@ func (s *GuardsSuite) TestManualPinAndPendingRotationDiscardEvidence() {
 			s.Equal(tc.reason, string(blocked.Reason))
 			s.Equal(Hold, blocked.Action)
 			s.Equal(Hold, got.Action)
-			s.Equal(coreTestConfirming, string(got.Reason))
+			s.Equal(coreTestConfirmingUp, string(got.Reason))
 		})
 	}
 }

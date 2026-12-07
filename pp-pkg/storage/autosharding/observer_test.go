@@ -3,6 +3,7 @@ package autosharding
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,10 +106,49 @@ func (s *ObserverSuite) TestDisabledAndBlockedConfigurationsNeverReadSources() {
 	}
 }
 
+func (s *ObserverSuite) TestExportsConfirmationDirectionAndLostEvidence() {
+	// Arrange
+	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: time.Second})
+	s.f.clock.Advance(time.Second)
+	s.completeRead()
+
+	// Act
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.inputSamples = 256
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.prepare(time.Millisecond, 23*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	for range 2 {
+		s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+		s.completeRead()
+	}
+	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+	s.observer.Close()
+
+	// Assert: shape change, direction reversal and a neutral window each discard existing evidence.
+	// Reaching the final proposal consumes confirmations without counting as a reset.
+	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", coreTestConfirmingDown)))
+	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", coreTestConfirmingUp)))
+	s.Equal(float64(3), testutil.ToFloat64(s.observer.metrics.candidate))
+	s.NoError(testutil.GatherAndCompare(s.registry, strings.NewReader(`
+# HELP prompp_auto_sharding_confirmation_resets_total Lost confirmation streaks by direction and reason.
+# TYPE prompp_auto_sharding_confirmation_resets_total counter
+prompp_auto_sharding_confirmation_resets_total{direction="down",reason="direction_changed"} 1
+prompp_auto_sharding_confirmation_resets_total{direction="down",reason="window_shape_changed"} 1
+prompp_auto_sharding_confirmation_resets_total{direction="up",reason="within_hysteresis"} 1
+`), "prompp_auto_sharding_confirmation_resets_total"))
+}
+
 func (s *ObserverSuite) TestEstimateReportsCalibratedMinimumAndClearsOutsideProfile() {
 	cfg := NewConfig(&s.f.policy, time.Second)
 	profile := observerTestEstimateProfile(s.f)
 	cfg.estimate = &profile
+	s.f.input.PinnedShards = s.f.head.Shards
 	s.start(&cfg)
 
 	s.f.clock.Advance(time.Second)

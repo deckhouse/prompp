@@ -244,17 +244,6 @@ func (r estimateRange) valid() bool {
 }
 
 //
-// estimateSample
-//
-
-// estimateSample carries an optional calibration lookup and its output for one observation.
-type estimateSample struct {
-	profile *estimateProfile
-	now     time.Time
-	shards  uint16
-}
-
-//
 // estimateInterval
 //
 

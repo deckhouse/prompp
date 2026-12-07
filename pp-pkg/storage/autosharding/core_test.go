@@ -32,7 +32,7 @@ func (s *CoreSuite) TestBurstDoesNotSupplyConsecutivePressure() {
 
 	// Assert
 	s.Equal(Hold, got.Action)
-	s.Equal(coreTestConfirming, string(got.Reason))
+	s.Equal(coreTestConfirmingUp, string(got.Reason))
 }
 
 func (s *CoreSuite) TestConsecutivePressureProposesOddNeighborWithoutChangingActual() {
@@ -307,7 +307,7 @@ func (s *CoreSuite) TestQualifiedPressureSurvivesDecodedPreparationAcrossWindows
 	second := f.high()
 
 	// Assert
-	s.Equal(coreTestConfirming, string(first.Reason))
+	s.Equal(coreTestConfirmingUp, string(first.Reason))
 	s.Equal(Increase, second.Action)
 	s.Equal(coreTestPressure, string(second.Reason))
 }
@@ -327,7 +327,7 @@ func (s *CoreSuite) TestShortSnapshotsAccumulateOneWindowAtATime() {
 
 	// Assert
 	s.Equal(Hold, first.Action)
-	s.Equal(coreTestConfirming, string(first.Reason))
+	s.Equal(coreTestConfirmingUp, string(first.Reason))
 	s.Equal(Increase, second.Action)
 }
 
@@ -342,6 +342,8 @@ func (s *CoreSuite) TestSpareCapacityRequiresLongerConfirmationThanGrowth() {
 	// Assert
 	s.Equal(Hold, first.Action)
 	s.Equal(Hold, second.Action)
+	s.Equal(coreTestConfirmingDown, string(first.Reason))
+	s.Equal(coreTestConfirmingDown, string(second.Reason))
 	s.Equal(Decrease, got.Action)
 	s.Equal(uint16(1), got.CandidateShards)
 }

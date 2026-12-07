@@ -21,8 +21,10 @@ const (
 	coreTestHead = "core-head"
 	// coreTestMiB converts the synthetic fixture's process counters to bytes.
 	coreTestMiB = 1 << 20
-	// coreTestConfirming pins the public explanation for incomplete directional evidence.
-	coreTestConfirming = "confirming"
+	// coreTestConfirmingUp pins the public explanation for incomplete upscale evidence.
+	coreTestConfirmingUp = "confirming_up"
+	// coreTestConfirmingDown pins the public explanation for incomplete downscale evidence.
+	coreTestConfirmingDown = "confirming_down"
 	// coreTestClockChanged pins the explanation for invalid control-plane timestamps.
 	coreTestClockChanged = "clock_changed"
 	// coreTestInterval pins the public explanation for the actual-publication rate guard.

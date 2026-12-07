@@ -103,27 +103,32 @@ func (o *Observer) Close() {
 }
 
 // observe uses one qualified window for both the adjacent decision and the optional calibration lookup.
-func (o *Observer) observe(input *Input) Decision {
-	profile := o.config.estimate
-	if profile == nil {
-		return o.core.Observe(input)
+func (o *Observer) observe(input *Input) (Decision, confirmationReset) {
+	observed := observationResult{estimateProfile: o.config.estimate}
+	if observed.estimateProfile != nil {
+		observed.estimateAt = o.source.Clock.Now()
 	}
 
-	estimate := estimateSample{profile: profile, now: o.source.Clock.Now()}
-	decision := o.core.trialObserve(input, o.core.qualifyTiming, nil, &estimate)
-	o.metrics.recordEstimate(estimate.shards)
+	decision := o.core.trialObserve(input, o.core.qualifyTiming, nil, &observed)
+	if observed.estimateProfile != nil {
+		o.metrics.recordEstimate(observed.estimatedShards)
+	}
 
-	return decision
+	return decision, observed.reset
 }
 
 // run serializes collection and decisions without a queue of overdue samples.
 func (o *Observer) run(ctx context.Context, ticker clockwork.Ticker) {
-	defer close(o.done)
-	defer ticker.Stop()
-	defer o.metrics.state.WithLabelValues(observerModeObserveOnly).Set(0)
-	if o.config.estimate != nil {
-		defer o.metrics.estimated.Reset()
-	}
+	defer func() {
+		if o.config.estimate != nil {
+			o.metrics.estimated.Reset()
+		}
+
+		o.metrics.pinned.Reset()
+		o.metrics.state.WithLabelValues(observerModeObserveOnly).Set(0)
+		ticker.Stop()
+		close(o.done)
+	}()
 
 	for {
 		select {
@@ -149,7 +154,12 @@ func (o *Observer) sample(ctx context.Context) {
 		return
 	}
 
-	decision := o.observe(&input)
+	// The pin prevents publication, not recommendations from this read-only observer.
+	pinnedShards := input.PinnedShards
+	input.PinnedShards = 0
+	decision, reset := o.observe(&input)
+	o.metrics.pinned.WithLabelValues().Set(float64(pinnedShards))
+	o.metrics.recordConfirmationReset(reset)
 	o.metrics.record(decision, time.Duration(o.source.Now()-started))
 	if decision.CandidateShards != 0 {
 		o.metrics.recordProposal(decision.CandidateShards, o.source.Clock.Now())
@@ -159,6 +169,7 @@ func (o *Observer) sample(ctx context.Context) {
 		"msg", "Auto-sharding observation",
 		"mode", observerModeObserveOnly,
 		"source_shards", decision.CurrentShards,
+		"pinned_shards", pinnedShards,
 		"candidate_shards", decision.CandidateShards,
 		"epoch", input.Observation.Epoch,
 		"profile", input.Observation.Profile,

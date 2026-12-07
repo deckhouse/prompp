@@ -198,7 +198,7 @@ func (c *Core) selectProbe(input *Input, neighbor Decision) (Decision, Reason) {
 			switch c.accelerationBackoff(input, neighbor.Action, target, proposal) {
 			case reasonQualified:
 				if proposal == reasonCoarseDown && c.down < c.acceleration.CoarseDownWindows {
-					return neighbor, reasonConfirming
+					return neighbor, reasonConfirmingDown
 				}
 
 				neighbor.CandidateShards, neighbor.Reason = target, proposal

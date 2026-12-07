@@ -62,7 +62,7 @@ func (s *AccelerationSuite) TestCoarseDownWaitsForLongerHeadroom() {
 
 			// Act
 			for range tc.windows - 1 {
-				s.assertHold(f.low(), reasonConfirming, tc.shards)
+				s.assertHold(f.low(), reasonConfirmingDown, tc.shards)
 			}
 
 			got := f.low()
@@ -111,7 +111,7 @@ func (s *AccelerationSuite) TestGeometricDoublesActualDeltaAndClipsBeforeNarrowi
 			got := s.strong(f)
 
 			// Assert
-			s.assertHold(first, reasonConfirming, tc.current)
+			s.assertHold(first, reasonConfirmingUp, tc.current)
 			s.assertProposal(f, got, reasonGeometricUp, tc.candidate)
 		})
 	}
@@ -138,7 +138,7 @@ func (s *AccelerationSuite) TestGeometricRequiresComparableAcceptedPublication()
 			s.start(f, s.acceleration)
 			s.publishAcceptedUpscale(f, 5)
 			tc.change(&f.input)
-			s.assertHold(s.strong(f), reasonConfirming, 5)
+			s.assertHold(s.strong(f), reasonConfirmingUp, 5)
 
 			// Act
 			got := s.strong(f)
@@ -155,7 +155,7 @@ func (s *AccelerationSuite) TestGeometricRequiresConsecutiveStrongLowerBounds() 
 	f.policy.UpWindows = 3
 	s.start(f, s.acceleration)
 	s.publishAcceptedUpscale(f, 5)
-	s.assertHold(s.strong(f), reasonConfirming, 5)
+	s.assertHold(s.strong(f), reasonConfirmingUp, 5)
 	// Total latency (131ms) straddles the 128ms strong threshold but still proves ordinary pressure.
 	straddling := f.step(time.Millisecond, 130*time.Millisecond, 8*time.Millisecond)
 
@@ -163,7 +163,7 @@ func (s *AccelerationSuite) TestGeometricRequiresConsecutiveStrongLowerBounds() 
 	got := s.strong(f)
 
 	// Assert
-	s.assertHold(straddling, reasonConfirming, 5)
+	s.assertHold(straddling, reasonConfirmingUp, 5)
 	s.assertProposal(f, got, reasonPressure, 6)
 }
 
@@ -214,7 +214,7 @@ func (s *AccelerationSuite) TestHintRequiresFreshComparableInBoundsEvidence() {
 			f.policy.MaxShards = tc.maxShards
 			s.start(f, s.acceleration)
 			s.setHint(f, 6)
-			s.assertHold(f.high(), reasonConfirming, 2)
+			s.assertHold(f.high(), reasonConfirmingUp, 2)
 			input := f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 
 			if tc.change != nil {
@@ -267,12 +267,12 @@ func (s *AccelerationSuite) TestLegacyCoreRemainsNeighborOnly() {
 	f.head.Shards = 7
 	f.restart()
 	s.setHint(f, 11)
-	s.assertHold(f.high(), reasonConfirming, 7)
+	s.assertHold(f.high(), reasonConfirmingUp, 7)
 
 	// Act
 	up := f.high()
-	s.assertHold(f.low(), reasonConfirming, 7)
-	s.assertHold(f.low(), reasonConfirming, 7)
+	s.assertHold(f.low(), reasonConfirmingDown, 7)
+	s.assertHold(f.low(), reasonConfirmingDown, 7)
 	down := f.low()
 
 	// Assert
@@ -285,14 +285,14 @@ func (s *AccelerationSuite) TestProposalsNeverSupplyAcceptedUpscales() {
 	f := newCoreFixture(s.T())
 	s.start(f, s.acceleration)
 	s.setHint(f, 6)
-	s.assertHold(s.strong(f), reasonConfirming, 2)
+	s.assertHold(s.strong(f), reasonConfirmingUp, 2)
 	s.assertProposal(f, s.strong(f), reasonProfileHint, 6)
 	f.input.Acceleration = nil
 
 	// Act
 	var proposals [3]Decision
 	for i := range proposals {
-		s.assertHold(s.strong(f), reasonConfirming, 2)
+		s.assertHold(s.strong(f), reasonConfirmingUp, 2)
 		proposals[i] = s.strong(f)
 	}
 
@@ -382,7 +382,7 @@ func (s *AccelerationSuite) TestRejectedCoarseDownFallsBackWithoutIgnoringNeighb
 			s.start(f, s.acceleration)
 
 			for range s.acceleration.CoarseDownWindows - 1 {
-				s.assertHold(f.low(), reasonConfirming, 7)
+				s.assertHold(f.low(), reasonConfirmingDown, 7)
 			}
 
 			input := f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
@@ -410,20 +410,20 @@ func (s *AccelerationSuite) TestRejectedGeometricJumpNeedsNewAcceptedHistory() {
 	f := newCoreFixture(s.T())
 	s.start(f, s.acceleration)
 	s.publishAcceptedUpscale(f, 5)
-	s.assertHold(s.strong(f), reasonConfirming, 5)
+	s.assertHold(s.strong(f), reasonConfirmingUp, 5)
 	s.assertProposal(f, s.strong(f), reasonGeometricUp, 9)
 	f.input.Rejected[0] = s.rejection(f, f.append.Now(), 9)
 
 	// Act
-	s.assertHold(s.strong(f), reasonConfirming, 5)
+	s.assertHold(s.strong(f), reasonConfirmingUp, 5)
 	expired := s.strong(f)
 	s.assertProposal(f, expired, reasonPressure, 6)
 	s.publishAcceptedUpscale(f, 6)
 	f.input.Acceleration.Upscale.AcceptedSteps = 1
-	s.assertHold(s.strong(f), reasonConfirming, 6)
+	s.assertHold(s.strong(f), reasonConfirmingUp, 6)
 	s.assertProposal(f, s.strong(f), reasonPressure, 7)
 	s.publishAcceptedUpscale(f, 7)
-	s.assertHold(s.strong(f), reasonConfirming, 7)
+	s.assertHold(s.strong(f), reasonConfirmingUp, 7)
 	restarted := s.strong(f)
 
 	// Assert
@@ -435,7 +435,7 @@ func (s *AccelerationSuite) TestRejectedHintReturnsToAnUntestedNeighbor() {
 	f := newCoreFixture(s.T())
 	s.start(f, s.acceleration)
 	s.setHint(f, 6)
-	s.assertHold(f.high(), reasonConfirming, 2)
+	s.assertHold(f.high(), reasonConfirmingUp, 2)
 	input := f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 	input.Rejected[0] = s.rejection(f, input.Now, 6)
 	f.input.Rejected = input.Rejected
@@ -443,7 +443,7 @@ func (s *AccelerationSuite) TestRejectedHintReturnsToAnUntestedNeighbor() {
 	// Act
 	active := f.core.Observe(&input)
 	f.clock.Advance(f.policy.Backoff - f.interval)
-	s.assertHold(f.high(), reasonConfirming, 2)
+	s.assertHold(f.high(), reasonConfirmingUp, 2)
 	expired := f.high()
 
 	// Assert

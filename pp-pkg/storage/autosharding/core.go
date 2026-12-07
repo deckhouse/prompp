@@ -5,6 +5,21 @@ import (
 	"time"
 )
 
+// observationResult carries optional diagnostics for a single observe-only sample.
+type observationResult struct {
+	estimateProfile *estimateProfile
+	estimateAt      time.Time
+	estimatedShards uint16
+	reset           confirmationReset
+}
+
+// confirmationReset describes which direction lost accumulated evidence and why.
+// The zero value means no evidence was discarded.
+type confirmationReset struct {
+	direction Action
+	reason    Reason
+}
+
 // Core is a single-owner, fixed-memory decision kernel with no I/O, goroutines or head publication.
 // It retains one baseline and confirmation counters. All clock values share the append observer's origin.
 // Actual publication history survives observation/profile resets and is never inferred from a proposal.
@@ -69,12 +84,12 @@ func (c *Core) trialObserve(
 	input *Input,
 	qualifyTiming func(*Input) Reason,
 	onProposal func(*Observation, *Decision),
-	estimate *estimateSample,
+	observed *observationResult,
 ) Decision {
 	point := &input.Observation
 	if input.Now < c.lastNow || input.ReadyAt < 0 ||
 		(input.PublicationKnown && (input.LastReshardAt < 0 || input.LastReshardAt > input.Now)) {
-		return c.resetAndHold(input, reasonClock)
+		return c.resetAndHold(input, reasonClock, observed)
 	}
 
 	c.lastNow = input.Now
@@ -87,7 +102,7 @@ func (c *Core) trialObserve(
 	case reasonDuplicate:
 		return c.hold(input, reason)
 	default:
-		return c.resetAndHold(input, reason)
+		return c.resetAndHold(input, reason, observed)
 	}
 
 	measured, reason := newWindow(&c.previous, point, input.Now, &c.policy)
@@ -96,15 +111,15 @@ func (c *Core) trialObserve(
 	case reasonExposure, reasonQueryExposure:
 		return c.hold(input, reason)
 	default:
-		return c.resetAndHold(input, reason)
+		return c.resetAndHold(input, reason, observed)
 	}
 
-	if estimate != nil {
+	if observed != nil && observed.estimateProfile != nil {
 		interval := estimateInterval{previous: &c.previous, current: point, window: &measured}
-		estimate.shards = estimate.profile.estimate(&c.policy, estimate.now, &interval)
+		observed.estimatedShards = observed.estimateProfile.estimate(&c.policy, observed.estimateAt, &interval)
 	}
 
-	decision := c.consumeWindow(input, &measured, qualifyTiming)
+	decision := c.consumeWindow(input, &measured, qualifyTiming, observed)
 	if onProposal != nil && decision.Action != Hold {
 		onProposal(&c.previous, &decision)
 	}
@@ -114,17 +129,19 @@ func (c *Core) trialObserve(
 }
 
 // consumeWindow updates confirmations and selects a probe without overwriting the baseline.
-func (c *Core) consumeWindow(input *Input, measured *window, qualifyTiming func(*Input) Reason) Decision {
+func (c *Core) consumeWindow(
+	input *Input, measured *window, qualifyTiming func(*Input) Reason, observed *observationResult,
+) Decision {
 	if c.haveProfile && measured.profile != c.lastProfile {
-		c.resetConfirmations()
+		c.discardConfirmations(observed, reasonWindowShape)
 	}
 
 	c.lastProfile, c.haveProfile = measured.profile, true
 	if reason := c.qualifyResources(input, measured); reason != reasonQualified {
-		return c.resetAndHold(input, reason)
+		return c.resetAndHold(input, reason, observed)
 	}
 
-	decision := c.candidate(input, measured)
+	decision := c.candidate(input, measured, observed)
 	if decision.Action == Hold {
 		return decision
 	}
@@ -140,7 +157,7 @@ func (c *Core) consumeWindow(input *Input, measured *window, qualifyTiming func(
 
 		return decision
 	case reasonClock:
-		return c.resetAndHold(input, reason)
+		return c.resetAndHold(input, reason, observed)
 	default:
 		return c.hold(input, reason)
 	}
@@ -150,7 +167,8 @@ func (c *Core) consumeWindow(input *Input, measured *window, qualifyTiming func(
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 //revive:disable-next-line:function-length // this is a complex algorithm.
-func (c *Core) candidate(input *Input, measured *window) Decision {
+//revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
+func (c *Core) candidate(input *Input, measured *window, observed *observationResult) Decision {
 	shards := input.Observation.Resource.Head().Shards
 	action := measured.pressure(&c.policy)
 	reason := reasonQualified
@@ -158,17 +176,21 @@ func (c *Core) candidate(input *Input, measured *window) Decision {
 
 	switch action {
 	case Hold:
-		c.resetConfirmations()
-
+		reason = reasonStable
 		if measured.latency.Lower < float64(c.policy.AppendP95) &&
 			measured.latency.Upper > float64(c.policy.AppendP95) ||
 			measured.wait.Lower < float64(c.policy.WaitP95) && measured.wait.Upper > float64(c.policy.WaitP95) {
-			return c.hold(input, reasonLatencyUncertain)
+			reason = reasonLatencyUncertain
 		}
 
-		return c.hold(input, reasonStable)
+		c.discardConfirmations(observed, reason)
+
+		return c.hold(input, reason)
 	case Increase:
-		c.down = 0
+		if c.down != 0 {
+			c.discardConfirmations(observed, reasonDirectionChanged)
+		}
+
 		if c.up < c.policy.UpWindows {
 			c.up++
 		}
@@ -176,7 +198,7 @@ func (c *Core) candidate(input *Input, measured *window) Decision {
 		c.observeStrongPressure(measured)
 
 		if c.up < c.policy.UpWindows {
-			return c.hold(input, reasonConfirming)
+			return c.hold(input, reasonConfirmingUp)
 		}
 
 		if shards == c.policy.MaxShards {
@@ -185,13 +207,16 @@ func (c *Core) candidate(input *Input, measured *window) Decision {
 
 		target, reason = shards+1, reasonPressure
 	case Decrease:
-		c.up, c.strongUp = 0, 0
+		if c.up != 0 {
+			c.discardConfirmations(observed, reasonDirectionChanged)
+		}
+
 		if c.down < max(c.policy.DownWindows, c.acceleration.CoarseDownWindows) {
 			c.down++
 		}
 
 		if c.down < c.policy.DownWindows {
-			return c.hold(input, reasonConfirming)
+			return c.hold(input, reasonConfirmingDown)
 		}
 
 		if shards == c.policy.MinShards {
@@ -336,11 +361,25 @@ func qualifyCooldown(input *Input) Reason {
 }
 
 // resetAndHold replaces the baseline and discards directional evidence without discarding publication history.
-func (c *Core) resetAndHold(input *Input, reason Reason) Decision {
+func (c *Core) resetAndHold(input *Input, reason Reason, observed *observationResult) Decision {
 	c.previous, c.havePrevious, c.haveProfile = input.Observation, true, false
-	c.resetConfirmations()
+	c.discardConfirmations(observed, reason)
 
 	return c.hold(input, reason)
+}
+
+// discardConfirmations records the first loss of existing evidence within the sample, then resets it.
+func (c *Core) discardConfirmations(observed *observationResult, reason Reason) {
+	if observed != nil && observed.reset.direction == Hold {
+		switch {
+		case c.up != 0:
+			observed.reset = confirmationReset{direction: Increase, reason: reason}
+		case c.down != 0:
+			observed.reset = confirmationReset{direction: Decrease, reason: reason}
+		}
+	}
+
+	c.resetConfirmations()
 }
 
 // resetConfirmations discards directional evidence without changing the actual publication clock.
