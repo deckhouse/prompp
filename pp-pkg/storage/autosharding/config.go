@@ -31,18 +31,18 @@ const (
 	defaultObserveInterval = 5 * time.Second
 )
 
-// Observe-only defaults from the cost experiment, not calibrated for actuation.
+// Observe-only defaults are not calibrated for actuation.
 const (
 	// defaultObserveWindowMinDuration is the shortest usable interval between snapshots.
 	defaultObserveWindowMinDuration = 4900 * time.Millisecond
-	// defaultObserveWindowMaxDuration is the longest usable interval between snapshots.
-	defaultObserveWindowMaxDuration = 5250 * time.Millisecond
+	// defaultObserveWindowMaxDuration lets sparse appends accumulate across sampling ticks.
+	defaultObserveWindowMaxDuration = 30 * time.Second
 	// defaultObserveWindowMaxStaleness bounds the age of a resource snapshot.
 	defaultObserveWindowMaxStaleness = time.Second
 	// defaultObserveWindowMinCalls is the minimum append call count per window.
 	defaultObserveWindowMinCalls = 8
 	// defaultObserveWindowMinSamples is the minimum append sample count per window.
-	defaultObserveWindowMinSamples = 65536
+	defaultObserveWindowMinSamples = 2000
 
 	// defaultObserveMinQueryCalls is the minimum query call count for query evidence.
 	defaultObserveMinQueryCalls = 2
@@ -284,6 +284,8 @@ func (fields configFields) parse(key, value string, policy *Policy) error {
 			}
 
 		case "auto_sharding_query_idle_policy":
+			policy.AllowQueryIdle, policy.AllowSparseQueries = false, false
+
 			switch value {
 			case "hold":
 			case "absolute_budget":
@@ -302,7 +304,7 @@ func (fields configFields) parse(key, value string, policy *Policy) error {
 	return err
 }
 
-// defaultObservePolicy uses the read-only budgets from the cost experiment with ordinary shard bounds.
+// defaultObservePolicy describes observation across both sparse and busy workloads.
 // It is not a calibrated actuation policy.
 func defaultObservePolicy() Policy {
 	return Policy{
@@ -315,6 +317,7 @@ func defaultObservePolicy() Policy {
 			MinCalls:     defaultObserveWindowMinCalls,
 			MinSamples:   defaultObserveWindowMinSamples,
 		},
+		AllowSparseQueries: true,
 		MinQueryCalls:      defaultObserveMinQueryCalls,
 		MaxQuerySkew:       defaultObserveMaxQuerySkew,
 		QueryP95:           defaultObserveQueryP95,

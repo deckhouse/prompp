@@ -52,6 +52,64 @@ func (s *CoreSuite) TestConsecutivePressureProposesOddNeighborWithoutChangingAct
 	s.Equal(uint16(2), actual.Observation.Resource.Head().Shards)
 }
 
+// TestObserveOnlyDefaults covers directional decisions at the default sampling cadence.
+func (s *CoreSuite) TestObserveOnlyDefaults() {
+	cases := []struct {
+		name       string
+		calls      int
+		samples    uint64
+		wait       time.Duration
+		ticks      int
+		queryEvery int
+		action     Action
+		candidate  uint16
+	}{
+		{
+			name: "busy_without_queries", calls: 80, samples: 1024, wait: 32 * time.Millisecond,
+			ticks: 2, action: Increase, candidate: 3,
+		},
+		{
+			name: "light_with_sparse_queries", calls: 5, samples: 160, wait: time.Millisecond,
+			ticks: 6, queryEvery: 3, action: Decrease, candidate: 1,
+		},
+		{name: "idle_without_appends", ticks: 8, action: Hold},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			// Fix only the upper shard bound so the cases don't depend on GOMAXPROCS.
+			cfg := ParseConfig(map[string]string{configTestMaxShards: "4"})
+			s.Require().NoError(cfg.Err)
+			f := newCoreFixture(s.T())
+			f.inputSamples, f.policy = tc.samples, cfg.Policy
+			f.restart()
+
+			var got Decision
+			for tick := 1; tick <= tc.ticks; tick++ {
+				next := f.clock.Now().Add(cfg.Interval)
+				for range tc.calls {
+					f.recordAppend(tc.wait, time.Millisecond)
+				}
+				if tc.queryEvery != 0 && tick%tc.queryEvery == 0 {
+					f.recordQuery(time.Millisecond)
+				}
+				f.clock.Advance(next.Sub(f.clock.Now()))
+
+				input := f.capture()
+				got = f.core.Observe(&input)
+				if tick < tc.ticks {
+					s.Require().Equal(Hold, got.Action, "unexpected proposal at tick %d", tick)
+				}
+			}
+
+			s.Equal(tc.action, got.Action, "last decision reason: %s", got.Reason)
+			s.Equal(tc.candidate, got.CandidateShards)
+			s.Equal(uint16(2), got.CurrentShards)
+			s.False(got.QueriesObserved)
+		})
+	}
+}
+
 func (s *CoreSuite) TestDuplicateSnapshotsDoNotConsumeOrDiscardEvidence() {
 	// Arrange
 	s.Equal(Hold, s.f.high().Action)

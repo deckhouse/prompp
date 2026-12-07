@@ -81,6 +81,13 @@ func (s *ConfigSuite) TestParseConfigDefaultsAndIdlePolicy() {
 	require.Equal(t, uint16(1), cfg.Policy.MinShards)
 	require.Equal(t, uint16(min(65535, max(1, runtime.GOMAXPROCS(0)))), cfg.Policy.MaxShards)
 	require.True(t, cfg.Policy.AllowQueryIdle)
+	require.False(t, cfg.Policy.AllowSparseQueries)
+
+	features[configTestQueryIdlePolicy] = "hold"
+	cfg = ParseConfig(features)
+	require.NoError(t, cfg.Err)
+	require.False(t, cfg.Policy.AllowQueryIdle)
+	require.False(t, cfg.Policy.AllowSparseQueries)
 }
 
 func (s *ConfigSuite) TestParseAppendDrivenWithoutEnablingProduction() {
