@@ -14,6 +14,10 @@ import (
 )
 
 const (
+	// cgroupControllersFile lists the controllers made available to this cgroup by its parent.
+	cgroupControllersFile = "cgroup.controllers"
+	// cgroupCPUController names the CPU controller in the kernel's controller lists.
+	cgroupCPUController = "cpu"
 	// cgroupCPUQuotaFile contains the v2 quota and period in microseconds.
 	cgroupCPUQuotaFile = "cpu.max"
 	// cgroupMemoryLimitFile contains the v2 hard memory limit in bytes.
@@ -48,7 +52,7 @@ func findCgroupLocation(groups []procfs.Cgroup, mounts []*procfs.MountInfo) (cgr
 
 	for _, group := range groups {
 		for _, controller := range group.Controllers {
-			if controller == "cpu" || controller == "memory" {
+			if controller == cgroupCPUController || controller == "memory" {
 				return cgroupLocation{}, errors.New("cgroup v1 CPU and memory controllers are unsupported")
 			}
 		}
@@ -139,6 +143,22 @@ func readCgroupCPUQuota(directory *os.Root) (float64, error) {
 	return float64(quota) / float64(period), nil
 }
 
+// checkMissingCgroupCPUQuota accepts a missing cpu.max only if the kernel did not expose the CPU controller.
+func checkMissingCgroupCPUQuota(directory *os.Root, quotaErr error) error {
+	data, err := directory.ReadFile(cgroupControllersFile)
+	if err != nil {
+		return errors.Join(quotaErr, fmt.Errorf("read cgroup controllers: %w", err))
+	}
+
+	for controller := range strings.FieldsSeq(string(data)) {
+		if controller == cgroupCPUController {
+			return quotaErr
+		}
+	}
+
+	return nil
+}
+
 // readCgroupMemory reads required memory.max and memory.current files in bytes.
 // A zero limit denotes an explicit unlimited value; missing files remain errors.
 func readCgroupMemory(directory *os.Root) (limit, usage uint64, err error) {
@@ -172,7 +192,9 @@ func readCgroupMemory(directory *os.Root) (limit, usage uint64, err error) {
 
 // readCgroupResources tightens budgets using directories confined to the visible cgroup mount.
 // It updates [Process] budgets initialized from host memory, CPU affinity and GOMAXPROCS.
-// Missing limit files are unlimited only at the true hierarchy root; an existing memory.max requires memory.current.
+// Missing limit files are allowed at the true hierarchy root. Below a visible parent,
+// a missing cpu.max is also valid when the CPU controller was not enabled for that child.
+// An existing memory.max always requires memory.current.
 //
 //revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
@@ -197,8 +219,13 @@ func readCgroupResources(location cgroupLocation, process *Process) (err error) 
 
 		hierarchyRoot := directory == location.mountPoint && location.mountRoot == "/"
 		quota, quotaErr := readCgroupCPUQuota(root)
-		if hierarchyRoot && errors.Is(quotaErr, os.ErrNotExist) {
-			quotaErr = nil
+		if errors.Is(quotaErr, os.ErrNotExist) {
+			switch {
+			case hierarchyRoot:
+				quotaErr = nil
+			case directory != location.mountPoint:
+				quotaErr = checkMissingCgroupCPUQuota(root, quotaErr)
+			}
 		}
 
 		if quotaErr != nil {

@@ -127,6 +127,8 @@ func (s *processSuite) TestAncestorMemoryPressureIncludesSiblings() {
 
 func (s *processSuite) TestBindMountDoesNotBecomeHierarchyRoot() {
 	// Arrange
+	s.write(filepath.Join(s.cgroupDir, cgroupControllersFile), "memory pids\n")
+	s.write(filepath.Join(s.leafDir, cgroupCPUQuotaFile), processTestUnlimitedCPU)
 	s.Require().NoError(os.Remove(filepath.Join(s.cgroupDir, cgroupCPUQuotaFile)))
 
 	// Act
@@ -148,6 +150,32 @@ func (s *processSuite) TestCPUQuotaMalformed() {
 
 			// Assert
 			s.Require().ErrorContains(err, "invalid cgroup CPU")
+		})
+	}
+}
+
+func (s *processSuite) TestCPUQuotaWithoutChildController() {
+	s.Require().NoError(os.Remove(filepath.Join(s.leafDir, cgroupCPUQuotaFile)))
+	s.write(filepath.Join(s.leafDir, cgroupControllersFile), "memory cpuset pids\n")
+
+	for _, tc := range []struct {
+		name        string
+		parentQuota string
+		quotaCPUs   float64
+		effective   float64
+	}{
+		{name: "limited_parent", parentQuota: cgroupTestQuota, quotaCPUs: 0.75, effective: 0.75},
+		{name: "unlimited_parent", parentQuota: processTestUnlimitedCPU, effective: 3},
+	} {
+		s.Run(tc.name, func() {
+			s.write(filepath.Join(s.cgroupDir, cgroupCPUQuotaFile), tc.parentQuota)
+
+			process, err := readProcessResources(s.fs, s.proc, 4)
+
+			s.Require().NoError(err)
+			s.Equal(tc.quotaCPUs, process.Budget.QuotaCPUs)
+			s.Equal(tc.effective, process.Budget.EffectiveCPUs)
+			s.Equal(uint64(800), process.MemoryLimitBytes)
 		})
 	}
 }
@@ -232,15 +260,23 @@ func (s *processSuite) TestMissingAffinity() {
 }
 
 func (s *processSuite) TestMissingCPUQuota() {
-	// Arrange
 	s.Require().NoError(os.Remove(filepath.Join(s.leafDir, cgroupCPUQuotaFile)))
 
-	// Act
-	_, err := readProcessResources(s.fs, s.proc, 4)
+	s.Run("unknown_controller_state", func() {
+		_, err := readProcessResources(s.fs, s.proc, 4)
 
-	// Assert
-	s.Require().ErrorContains(err, "read cgroup CPU quota")
-	s.ErrorIs(err, os.ErrNotExist)
+		s.Require().ErrorContains(err, "read cgroup controllers")
+		s.ErrorIs(err, os.ErrNotExist)
+	})
+
+	s.Run("enabled_controller", func() {
+		s.write(filepath.Join(s.leafDir, cgroupControllersFile), "memory cpu pids\n")
+
+		_, err := readProcessResources(s.fs, s.proc, 4)
+
+		s.Require().ErrorContains(err, "read cgroup CPU quota")
+		s.ErrorIs(err, os.ErrNotExist)
+	})
 }
 
 func (s *processSuite) TestMissingHostMemoryAvailable() {
