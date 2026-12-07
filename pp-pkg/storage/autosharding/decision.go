@@ -80,8 +80,12 @@ const (
 	reasonConfirmingDown Reason = "confirming_down"
 	// reasonDirectionChanged discards evidence for the opposite direction.
 	reasonDirectionChanged Reason = "direction_changed"
-	// reasonWindowShape discards evidence from a different measured append or query shape.
-	reasonWindowShape Reason = "window_shape_changed"
+	// reasonAppendShapeChanged identifies a change in append input size only.
+	reasonAppendShapeChanged Reason = "append_shape_changed"
+	// reasonQueryShapeChanged identifies a change in PromQL query shape only.
+	reasonQueryShapeChanged Reason = "query_shape_changed"
+	// reasonAppendAndQueryShapeChanged identifies a change in both shapes within the same window.
+	reasonAppendAndQueryShapeChanged Reason = "append_and_query_shape_changed"
 	// reasonUpper preserves the upper bound without overflowing uint16.
 	reasonUpper Reason = "upper_shard_bound"
 	// reasonLower preserves the lower bound without unsigned underflow.

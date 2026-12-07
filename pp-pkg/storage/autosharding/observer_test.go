@@ -111,11 +111,18 @@ func (s *ObserverSuite) TestExportsConfirmationDirectionAndLostEvidence() {
 	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: time.Second})
 	s.f.clock.Advance(time.Second)
 	s.completeRead()
+	initialSamples, initialQuerySeries := s.f.inputSamples, s.f.querySeries
 
 	// Act
 	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
 	s.completeRead()
 	s.f.inputSamples = 256
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.querySeries = 128
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.inputSamples, s.f.querySeries = initialSamples, initialQuerySeries
 	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
 	s.completeRead()
 	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
@@ -130,16 +137,18 @@ func (s *ObserverSuite) TestExportsConfirmationDirectionAndLostEvidence() {
 	s.await(s.started)
 	s.observer.Close()
 
-	// Assert: shape change, direction reversal and a neutral window each discard existing evidence.
+	// Assert: each form change discards one streak, even when both shapes changed.
 	// Reaching the final proposal consumes confirmations without counting as a reset.
-	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", coreTestConfirmingDown)))
+	s.Equal(float64(4), testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", coreTestConfirmingDown)))
 	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", coreTestConfirmingUp)))
 	s.Equal(float64(3), testutil.ToFloat64(s.observer.metrics.candidate))
 	s.NoError(testutil.GatherAndCompare(s.registry, strings.NewReader(`
 # HELP prompp_auto_sharding_confirmation_resets_total Lost confirmation streaks by direction and reason.
 # TYPE prompp_auto_sharding_confirmation_resets_total counter
+prompp_auto_sharding_confirmation_resets_total{direction="down",reason="append_and_query_shape_changed"} 1
+prompp_auto_sharding_confirmation_resets_total{direction="down",reason="append_shape_changed"} 1
 prompp_auto_sharding_confirmation_resets_total{direction="down",reason="direction_changed"} 1
-prompp_auto_sharding_confirmation_resets_total{direction="down",reason="window_shape_changed"} 1
+prompp_auto_sharding_confirmation_resets_total{direction="down",reason="query_shape_changed"} 1
 prompp_auto_sharding_confirmation_resets_total{direction="up",reason="within_hysteresis"} 1
 `), "prompp_auto_sharding_confirmation_resets_total"))
 }

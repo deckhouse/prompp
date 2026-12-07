@@ -230,8 +230,7 @@ func (e *Evaluator) comparable(trial *Trial, baseline, candidate *window) Reason
 	oldProfile, newProfile := &baseline.profile, &candidate.profile
 	// Query activity may resume after a truly idle baseline only under the explicit absolute-budget policy.
 	allowNewQueries := oldProfile.queryTypes == 0 && e.policy.Core.AllowQueryIdle
-	if !allowNewQueries &&
-		(oldProfile.queryTypes != newProfile.queryTypes || oldProfile.queries != newProfile.queries) {
+	if !allowNewQueries && !queryShapesComparable(oldProfile, newProfile) {
 		return reasonTrialShape
 	}
 
@@ -466,12 +465,6 @@ func (e *Evaluator) upscale(trial *Trial, baseline, candidate *window) (Evaluati
 	}
 
 	return EvaluationInconclusive, reasonTrialUncertain
-}
-
-// appendShapesComparable checks the p95 input samples and series buckets.
-func appendShapesComparable(before, after *windowProfile) bool {
-	return before.samplesLower == after.samplesLower && before.samplesUpper == after.samplesUpper &&
-		before.seriesLower == after.seriesLower && before.seriesUpper == after.seriesUpper
 }
 
 // evaluationForSafety marks only proven safety failures as rejected, without authorizing a compensating rotation.

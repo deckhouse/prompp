@@ -132,8 +132,10 @@ func (c *Core) trialObserve(
 func (c *Core) consumeWindow(
 	input *Input, measured *window, qualifyTiming func(*Input) Reason, observed *observationResult,
 ) Decision {
-	if c.haveProfile && measured.profile != c.lastProfile {
-		c.discardConfirmations(observed, reasonWindowShape)
+	if c.haveProfile {
+		if reason := measured.profile.shapeChange(&c.lastProfile); reason != reasonQualified {
+			c.discardConfirmations(observed, reason)
+		}
 	}
 
 	c.lastProfile, c.haveProfile = measured.profile, true

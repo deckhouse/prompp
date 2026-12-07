@@ -28,6 +28,23 @@ type windowProfile struct {
 	queries      [query.TypeCount][6]float64
 }
 
+// shapeChange classifies differences between the shapes of two qualified windows.
+func (p *windowProfile) shapeChange(previous *windowProfile) Reason {
+	appendChanged := !appendShapesComparable(previous, p)
+	queryChanged := !queryShapesComparable(previous, p)
+
+	switch {
+	case appendChanged && queryChanged:
+		return reasonAppendAndQueryShapeChanged
+	case appendChanged:
+		return reasonAppendShapeChanged
+	case queryChanged:
+		return reasonQueryShapeChanged
+	default:
+		return reasonQualified
+	}
+}
+
 //
 // window
 //
@@ -265,9 +282,20 @@ func (w *window) queriesObserved() bool {
 	return !w.querySparse && w.profile.queryTypes != 0
 }
 
+// appendShapesComparable checks the p95 input samples and series buckets.
+func appendShapesComparable(before, after *windowProfile) bool {
+	return before.samplesLower == after.samplesLower && before.samplesUpper == after.samplesUpper &&
+		before.seriesLower == after.seriesLower && before.seriesUpper == after.seriesUpper
+}
+
 // queryBreach identifies query outcomes carrying proven harm.
 func queryBreach(reason Reason) bool {
 	return reason == reasonQueryBudget || reason == reasonTrialQueries || reason == reasonTrialQueryRegression
+}
+
+// queryShapesComparable checks the qualified query kinds and their p95 shape buckets.
+func queryShapesComparable(before, after *windowProfile) bool {
+	return before.queryTypes == after.queryTypes && before.queries == after.queries
 }
 
 // comparableQueryClass requires a shared class with compatible shape and rate.
