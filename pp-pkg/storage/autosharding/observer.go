@@ -77,7 +77,7 @@ func NewObserver(ctx context.Context, cfg *Config, source Source, registerer pro
 	}
 
 	var err error
-	o.core, err = New(&o.config.Policy, source.Now())
+	o.core, err = newCore(&o.config.Policy, source.Now(), confirmationObserveOnly)
 	if err != nil {
 		o.metrics.state.WithLabelValues("blocked_config").Set(1)
 		cancel()
@@ -112,6 +112,11 @@ func (o *Observer) observe(input *Input) (Decision, confirmationReset) {
 	decision := o.core.trialObserve(input, o.core.qualifyTiming, nil, &observed)
 	if observed.estimateProfile != nil {
 		o.metrics.recordEstimate(observed.estimatedShards)
+	}
+
+	if observed.incompleteQuery.cause != "" {
+		issue := observed.incompleteQuery
+		o.metrics.queryIncomplete.WithLabelValues(issue.kind.String(), string(issue.cause)).Inc()
 	}
 
 	return decision, observed.reset

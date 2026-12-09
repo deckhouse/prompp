@@ -22,11 +22,14 @@ import (
 // maxStripes bounds the number of independently locked query observation stripes.
 const maxStripes = 64
 
+// metricsPerQueryType is the number of metrics emitted for each query type.
+const metricsPerQueryType = 9
+
 //
 // Observations
 //
 
-// Observations implements full-Exec observation with bounded, striped in-process state.
+// Observations implements full-Exec observation with striped counters and timestamps for active calls.
 // It never retains a query expression, result label set or head identity.
 type Observations struct {
 	clock   stagestats.Clock
@@ -67,6 +70,10 @@ func (o *Observations) BeginQuery(statement parser.Statement) promql.QueryObserv
 	profile := &stripe.profiles[kind]
 	profile.started++
 	profile.inflight++
+	if stripe.starts == nil {
+		stripe.starts = make(map[int64]uint64)
+	}
+	stripe.starts[start]++
 
 	if kind != Unknown {
 		profile.evaluationWindow.Observe(window)
@@ -74,7 +81,7 @@ func (o *Observations) BeginQuery(statement parser.Statement) promql.QueryObserv
 
 	stripe.mu.Unlock()
 
-	return promql.QueryObservation{Started: start, Type: uint8(kind), Stripe: index}
+	return promql.QueryObservation{Started: start, EvaluationWindow: window, Type: uint8(kind), Stripe: index}
 }
 
 // Collect exports consistent profiles through a shared cache lasting 15 seconds.
@@ -93,11 +100,18 @@ func (*Observations) Describe(ch chan<- *prometheus.Desc) {
 }
 
 // EndQuery records the outcome and partial evaluator accounting of one completed or aborted Exec.
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func (o *Observations) EndQuery(token promql.QueryObservation, result *promql.Result, sampleStats *stats.QuerySamples) {
 	stripe := &o.stripes[token.Stripe]
 	stripe.mu.Lock()
 	profile := &stripe.profiles[token.Type]
 	profile.inflight--
+	if stripe.starts[token.Started] == 1 {
+		delete(stripe.starts, token.Started)
+	} else {
+		stripe.starts[token.Started]--
+	}
 	profile.latency.Observe(uint64(o.clock.Now() - token.Started))     // #nosec G115 // Monotonic elapsed time.
 	profile.evaluatedSamples.Observe(uint64(sampleStats.TotalSamples)) // #nosec G115 // Nonnegative engine count.
 	switch {
@@ -115,6 +129,10 @@ func (o *Observations) EndQuery(token promql.QueryObservation, result *promql.Re
 		}
 	default:
 		profile.completed++
+		if Type(token.Type) != Unknown {
+			profile.completedEvaluationWindow.Observe(token.EvaluationWindow)
+		}
+
 		var series uint64
 
 		switch value := result.Value.(type) {
@@ -142,6 +160,12 @@ func (o *Observations) Snapshot() Snapshot {
 		for kind := range TypeCount {
 			snapshot.profiles[kind].Merge(&o.stripes[index].profiles[kind])
 		}
+
+		for start := range o.stripes[index].starts {
+			if !snapshot.hasInflight || start < snapshot.oldestStarted {
+				snapshot.oldestStarted, snapshot.hasInflight = start, true
+			}
+		}
 	}
 
 	for index := len(o.stripes) - 1; index >= 0; index-- {
@@ -154,7 +178,7 @@ func (o *Observations) Snapshot() Snapshot {
 // collectMetrics builds immutable metrics for all query kinds from one fresh [Observations.Snapshot].
 func (o *Observations) collectMetrics() []prometheus.Metric {
 	snapshot := o.Snapshot()
-	metrics := make([]prometheus.Metric, 0, int(TypeCount)*9)
+	metrics := make([]prometheus.Metric, 0, int(TypeCount)*metricsPerQueryType)
 
 	for kind := range TypeCount {
 		profile := snapshot.Profile(kind)
@@ -164,14 +188,18 @@ func (o *Observations) collectMetrics() []prometheus.Metric {
 		series := profile.ResultSeries()
 		samples := profile.EvaluatedSamples()
 		metrics = append(metrics,
-			prometheus.MustNewConstMetric(operationsDesc, prometheus.CounterValue, float64(profile.Started()), name, "started"),
+			prometheus.MustNewConstMetric(
+				operationsDesc, prometheus.CounterValue, float64(profile.Started()), name, "started",
+			),
 			prometheus.MustNewConstMetric(
 				operationsDesc, prometheus.CounterValue, float64(profile.Completed()), name, "completed",
 			),
 			prometheus.MustNewConstMetric(
 				operationsDesc, prometheus.CounterValue, float64(profile.Canceled()), name, "canceled",
 			),
-			prometheus.MustNewConstMetric(operationsDesc, prometheus.CounterValue, float64(profile.Failed()), name, "failed"),
+			prometheus.MustNewConstMetric(
+				operationsDesc, prometheus.CounterValue, float64(profile.Failed()), name, "failed",
+			),
 			prometheus.MustNewConstMetric(inflightDesc, prometheus.GaugeValue, float64(profile.Inflight()), name),
 			latency.Metric(latencyDesc, 1/float64(time.Second), name),
 			window.Metric(windowDesc, 1/float64(time.Second), name),
@@ -187,9 +215,10 @@ func (o *Observations) collectMetrics() []prometheus.Metric {
 // stripe
 //
 
-// stripe owns independent per-kind profiles under one mutex.
+// stripe owns query profiles and a census of active start times under one mutex.
 type stripe struct {
 	mu       sync.Mutex
 	profiles [TypeCount]Profile
+	starts   map[int64]uint64
 	_        cpu.CacheLinePad
 }

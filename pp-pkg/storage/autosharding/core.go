@@ -5,36 +5,76 @@ import (
 	"time"
 )
 
+// confirmationMode selects query attribution and shape comparison for the caller's role.
+type confirmationMode uint8
+
+const (
+	// confirmationExact compares every query class and its exposure exactly.
+	confirmationExact confirmationMode = iota
+	// confirmationObserveOnly permits the read-only query exceptions for two-to-one recommendations.
+	confirmationObserveOnly
+)
+
+//
+// observationResult
+//
+
 // observationResult carries optional diagnostics for a single observe-only sample.
 type observationResult struct {
 	estimateProfile *estimateProfile
 	estimateAt      time.Time
 	estimatedShards uint16
 	reset           confirmationReset
+	incompleteQuery queryIncompleteDiagnostic
 }
+
+//
+// confirmationReset
+//
 
 // confirmationReset describes which direction lost accumulated evidence and why.
 // The zero value means no evidence was discarded.
 type confirmationReset struct {
-	direction Action
-	reason    Reason
+	direction    Action
+	reason       Reason
+	queryChanges queryShapeChanges
 }
+
+//
+// completionScope
+//
+
+// completionScope identifies observations that can share a query completion baseline.
+type completionScope struct {
+	headID      string
+	generation  uint64
+	appendEpoch uint64
+	policy      uint64
+	profile     uint64
+}
+
+//
+// Core
+//
 
 // Core is a single-owner, fixed-memory decision kernel with no I/O, goroutines or head publication.
 // It retains one baseline and confirmation counters. All clock values share the append observer's origin.
 // Actual publication history survives observation/profile resets and is never inferred from a proposal.
 type Core struct {
-	policy           Policy
-	acceleration     AccelerationPolicy
-	previous         Observation
 	lastProfile      windowProfile
-	lastNow          int64
-	lastReshard      int64
 	up               uint32
 	down             uint32
 	strongUp         uint32
-	havePrevious     bool
 	haveProfile      bool
+	mode             confirmationMode
+	policy           Policy
+	acceleration     AccelerationPolicy
+	previous         Observation
+	queryScope       completionScope
+	queryScopeStart  int64
+	lastNow          int64
+	lastReshard      int64
+	havePrevious     bool
 	publicationKnown bool
 }
 
@@ -42,6 +82,11 @@ type Core struct {
 // It copies policy, which must not be nil.
 // Until actual publication history is supplied, startup begins a full minimum reshard interval.
 func New(policy *Policy, startedAt int64) (*Core, error) {
+	return newCore(policy, startedAt, confirmationExact)
+}
+
+// newCore constructs a kernel with the caller's confirmation comparison.
+func newCore(policy *Policy, startedAt int64, mode confirmationMode) (*Core, error) {
 	if err := policy.validate(); err != nil {
 		return nil, fmt.Errorf("construct auto-sharding core: %w", err)
 	}
@@ -50,7 +95,9 @@ func New(policy *Policy, startedAt int64) (*Core, error) {
 		return nil, fmt.Errorf("%w: negative startup clock", ErrPolicy)
 	}
 
-	return &Core{policy: *policy, lastNow: startedAt, lastReshard: startedAt}, nil
+	return &Core{
+		mode: mode, policy: *policy, lastNow: startedAt, lastReshard: startedAt,
+	}, nil
 }
 
 // NewAccelerated enables bounded non-neighbor proposals with explicit experimental thresholds.
@@ -89,6 +136,7 @@ func (c *Core) trialObserve(
 	point := &input.Observation
 	if input.Now < c.lastNow || input.ReadyAt < 0 ||
 		(input.PublicationKnown && (input.LastReshardAt < 0 || input.LastReshardAt > input.Now)) {
+		c.queryScope = completionScope{}
 		return c.resetAndHold(input, reasonClock, observed)
 	}
 
@@ -97,6 +145,7 @@ func (c *Core) trialObserve(
 		c.lastReshard, c.publicationKnown = input.LastReshardAt, true
 	}
 
+	c.trackCompletionScope(input)
 	switch reason := c.qualifyObservation(input); reason {
 	case reasonQualified:
 	case reasonDuplicate:
@@ -105,12 +154,15 @@ func (c *Core) trialObserve(
 		return c.resetAndHold(input, reason, observed)
 	}
 
-	measured, reason := newWindow(&c.previous, point, input.Now, &c.policy)
+	measured, reason := c.measureWindow(input)
 	switch reason {
 	case reasonQualified:
 	case reasonExposure, reasonQueryExposure:
 		return c.hold(input, reason)
 	default:
+		if observed != nil && reason == reasonQueryIncomplete {
+			observed.incompleteQuery = measured.incompleteQuery
+		}
 		return c.resetAndHold(input, reason, observed)
 	}
 
@@ -128,22 +180,34 @@ func (c *Core) trialObserve(
 	return decision
 }
 
-// consumeWindow updates confirmations and selects a probe without overwriting the baseline.
+// consumeWindow updates confirmations for a qualified window before checking proposal timing and backoff.
 func (c *Core) consumeWindow(
 	input *Input, measured *window, qualifyTiming func(*Input) Reason, observed *observationResult,
 ) Decision {
+	resourceReason := c.qualifyResources(input, measured)
+	action := measured.appendAction
+	if resourceReason != reasonQualified {
+		action = Hold
+	}
+
+	var reset *confirmationReset
+	if observed != nil {
+		reset = &observed.reset
+	}
+
 	if c.haveProfile {
-		if reason := measured.profile.shapeChange(&c.lastProfile); reason != reasonQualified {
-			c.discardConfirmations(observed, reason)
-		}
+		c.discardChangedShape(&measured.profile, input.Observation.Resource.Head().Shards, action, reset)
 	}
 
 	c.lastProfile, c.haveProfile = measured.profile, true
-	if reason := c.qualifyResources(input, measured); reason != reasonQualified {
-		return c.resetAndHold(input, reason, observed)
+	if resourceReason != reasonQualified {
+		c.haveProfile = false
+		c.discardConfirmations(reset, resourceReason)
+
+		return c.hold(input, resourceReason)
 	}
 
-	decision := c.candidate(input, measured, observed)
+	decision := c.candidate(input, measured, action, reset)
 	if decision.Action == Hold {
 		return decision
 	}
@@ -159,9 +223,88 @@ func (c *Core) consumeWindow(
 
 		return decision
 	case reasonClock:
-		return c.resetAndHold(input, reason, observed)
+		c.haveProfile = false
+		c.discardConfirmations(reset, reason)
+
+		return c.hold(input, reason)
 	default:
 		return c.hold(input, reason)
+	}
+}
+
+// measureWindow lets only an observe-only two-to-one window use query completions across boundaries.
+func (c *Core) measureWindow(input *Input) (window, Reason) {
+	point := &input.Observation
+	measured, reason := measureObservationWindow(&c.previous, point, input.Now, &c.policy)
+	completionEligible := c.queryScope.headID != ""
+	if reason != reasonQualified {
+		if reason == reasonExposure && completionEligible && c.inflightOverBudget(input) {
+			return measured, reasonQueryInflightOverBudget
+		}
+
+		return measured, reason
+	}
+
+	measured.appendAction = measured.pressure(&c.policy)
+	if completionEligible && measured.appendAction == Decrease {
+		reason = c.qualifyCompletionWindow(input, &measured)
+	} else {
+		reason = measured.qualifyQueries(&c.previous, point, &c.policy)
+	}
+
+	return measured, reason
+}
+
+// qualifyCompletionWindow excludes cross-epoch completions and protects against an overdue active query.
+func (c *Core) qualifyCompletionWindow(input *Input, measured *window) Reason {
+	if c.previous.QueryFinishedAt < c.queryScopeStart {
+		return reasonBaseline
+	}
+	if oldest, active := c.previous.Queries.OldestStarted(); active && oldest <= c.queryScopeStart {
+		return reasonQueryEpochCarryover
+	}
+
+	measured.queryMode = queryByCompletion
+	reason := measured.qualifyQueries(&c.previous, &input.Observation, &c.policy)
+	if (reason == reasonQualified || reason == reasonQueryExposure) && c.inflightOverBudget(input) {
+		return reasonQueryInflightOverBudget
+	}
+
+	return reason
+}
+
+// inflightOverBudget prevents fresh downscale evidence from hiding a slow, still running execution.
+func (c *Core) inflightOverBudget(input *Input) bool {
+	oldest, active := input.Observation.Queries.OldestStarted()
+
+	return active && oldest <= input.Now && input.Now-oldest >= int64(c.policy.QueryP95)
+}
+
+// trackCompletionScope fixes the query cutoff at the first valid snapshot after an identity change.
+func (c *Core) trackCompletionScope(input *Input) {
+	if c.mode != confirmationObserveOnly {
+		return
+	}
+
+	point := &input.Observation
+	head := point.Resource.Head()
+	eligible := point.Resource.Err() == nil && head.Shards == observeDownscaleSourceShards &&
+		point.Epoch != 0 && point.Profile != 0
+	if input.RotationPending || !eligible || !freshQueryBoundary(point, input.Now, &c.policy) {
+		c.queryScope = completionScope{}
+
+		return
+	}
+
+	scope := completionScope{
+		headID:      head.ID,
+		generation:  head.Generation,
+		appendEpoch: head.Append.Load().HeadEpoch,
+		policy:      point.Epoch,
+		profile:     point.Profile,
+	}
+	if scope != c.queryScope {
+		c.queryScope, c.queryScopeStart = scope, point.QueryFinishedAt
 	}
 }
 
@@ -170,9 +313,8 @@ func (c *Core) consumeWindow(
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 //revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
-func (c *Core) candidate(input *Input, measured *window, observed *observationResult) Decision {
+func (c *Core) candidate(input *Input, measured *window, action Action, reset *confirmationReset) Decision {
 	shards := input.Observation.Resource.Head().Shards
-	action := measured.pressure(&c.policy)
 	reason := reasonQualified
 	var target uint16
 
@@ -185,12 +327,12 @@ func (c *Core) candidate(input *Input, measured *window, observed *observationRe
 			reason = reasonLatencyUncertain
 		}
 
-		c.discardConfirmations(observed, reason)
+		c.discardConfirmations(reset, reason)
 
 		return c.hold(input, reason)
 	case Increase:
 		if c.down != 0 {
-			c.discardConfirmations(observed, reasonDirectionChanged)
+			c.discardConfirmations(reset, reasonDirectionChanged)
 		}
 
 		if c.up < c.policy.UpWindows {
@@ -210,7 +352,7 @@ func (c *Core) candidate(input *Input, measured *window, observed *observationRe
 		target, reason = shards+1, reasonPressure
 	case Decrease:
 		if c.up != 0 {
-			c.discardConfirmations(observed, reasonDirectionChanged)
+			c.discardConfirmations(reset, reasonDirectionChanged)
 		}
 
 		if c.down < max(c.policy.DownWindows, c.acceleration.CoarseDownWindows) {
@@ -365,19 +507,53 @@ func qualifyCooldown(input *Input) Reason {
 // resetAndHold replaces the baseline and discards directional evidence without discarding publication history.
 func (c *Core) resetAndHold(input *Input, reason Reason, observed *observationResult) Decision {
 	c.previous, c.havePrevious, c.haveProfile = input.Observation, true, false
-	c.discardConfirmations(observed, reason)
+	var reset *confirmationReset
+	if observed != nil {
+		reset = &observed.reset
+	}
+
+	c.discardConfirmations(reset, reason)
 
 	return c.hold(input, reason)
 }
 
+// ignoredQueryTypes excludes sparse range evidence only during an observe-only two-to-one confirmation.
+func (c *Core) ignoredQueryTypes(profile *windowProfile, shards uint16, action Action) uint8 {
+	if c.mode == confirmationObserveOnly && c.down != 0 && action == Decrease &&
+		shards == observeDownscaleSourceShards && profile.queryTypes&c.lastProfile.queryTypes&rangeQueryMask == 0 {
+		return rangeQueryMask
+	}
+
+	return 0
+}
+
+// discardChangedShape resets incomparable windows and records only shape changes that contributed to the reset.
+func (c *Core) discardChangedShape(profile *windowProfile, shards uint16, action Action, reset *confirmationReset) {
+	ignored := c.ignoredQueryTypes(profile, shards, action)
+	reason := profile.shapeChange(&c.lastProfile, ignored)
+	if reason == reasonQualified {
+		return
+	}
+
+	c.discardConfirmations(reset, reason)
+	if reset == nil || reset.direction == Hold {
+		return
+	}
+
+	switch reason {
+	case reasonQueryShapeChanged, reasonAppendAndQueryShapeChanged:
+		reset.queryChanges = profile.queryChanges(&c.lastProfile, ignored)
+	}
+}
+
 // discardConfirmations records the first loss of existing evidence within the sample, then resets it.
-func (c *Core) discardConfirmations(observed *observationResult, reason Reason) {
-	if observed != nil && observed.reset.direction == Hold {
+func (c *Core) discardConfirmations(reset *confirmationReset, reason Reason) {
+	if reset != nil && reset.direction == Hold {
 		switch {
 		case c.up != 0:
-			observed.reset = confirmationReset{direction: Increase, reason: reason}
+			*reset = confirmationReset{direction: Increase, reason: reason}
 		case c.down != 0:
-			observed.reset = confirmationReset{direction: Decrease, reason: reason}
+			*reset = confirmationReset{direction: Decrease, reason: reason}
 		}
 	}
 

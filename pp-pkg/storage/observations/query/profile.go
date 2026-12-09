@@ -36,15 +36,16 @@ var queryNames = [TypeCount]string{"instant", "range", "unknown"}
 // Durations and evaluation windows use nanoseconds. Series means final vector/matrix rows;
 // [Profile.EvaluatedSamples] is the engine's existing sample accounting, not unique storage series.
 type Profile struct {
-	started          uint64
-	completed        uint64
-	canceled         uint64
-	failed           uint64
-	inflight         uint64
-	latency          observations.Histogram
-	evaluationWindow observations.Histogram
-	resultSeries     observations.Histogram
-	evaluatedSamples observations.Histogram
+	started                   uint64
+	completed                 uint64
+	canceled                  uint64
+	failed                    uint64
+	inflight                  uint64
+	latency                   observations.Histogram
+	evaluationWindow          observations.Histogram
+	completedEvaluationWindow observations.Histogram
+	resultSeries              observations.Histogram
+	evaluatedSamples          observations.Histogram
 }
 
 // Canceled returns the number of canceled or timed-out executions.
@@ -55,6 +56,11 @@ func (p *Profile) Canceled() uint64 {
 // Completed returns the number of successfully completed executions.
 func (p *Profile) Completed() uint64 {
 	return p.completed
+}
+
+// CompletedEvaluationWindow returns requested evaluation spans of successful executions in nanoseconds.
+func (p *Profile) CompletedEvaluationWindow() observations.Histogram {
+	return p.completedEvaluationWindow
 }
 
 // EvaluatedSamples returns a copy of evaluator sample counts, including partial failed executions.
@@ -91,6 +97,7 @@ func (p *Profile) Merge(other *Profile) {
 	p.inflight += other.inflight
 	p.latency.Merge(&other.latency)
 	p.evaluationWindow.Merge(&other.evaluationWindow)
+	p.completedEvaluationWindow.Merge(&other.completedEvaluationWindow)
 	p.resultSeries.Merge(&other.resultSeries)
 	p.evaluatedSamples.Merge(&other.evaluatedSamples)
 }
@@ -111,7 +118,14 @@ func (p *Profile) Started() uint64 {
 
 // Snapshot records every query kind at one consistent observation boundary.
 type Snapshot struct {
-	profiles [TypeCount]Profile
+	profiles      [TypeCount]Profile
+	oldestStarted int64
+	hasInflight   bool
+}
+
+// OldestStarted returns the monotonic start of the oldest execution in flight at this snapshot.
+func (s *Snapshot) OldestStarted() (int64, bool) {
+	return s.oldestStarted, s.hasInflight
 }
 
 // Profile returns a copy of one query kind from the captured observation boundary.

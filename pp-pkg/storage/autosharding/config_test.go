@@ -155,6 +155,22 @@ func (s *ConfigSuite) TestParseConfigDisabled() {
 	}
 }
 
+func (s *ConfigSuite) TestParseConfigRejectsRemovedShadowFlags() {
+	for _, key := range []string{"auto_sharding_shadow_instant_adjacent", "auto_sharding_shadow_sparse_range"} {
+		s.Run(key, func() {
+			// Arrange
+			features := map[string]string{key: configTestEnabled}
+
+			// Act
+			cfg := ParseConfig(features)
+
+			// Assert
+			s.Require().ErrorIs(cfg.Err, ErrPolicy)
+			s.False(cfg.Observe)
+		})
+	}
+}
+
 func (s *ConfigSuite) TestParseConfigExplicitPolicy() {
 	t := s.T()
 	// Arrange

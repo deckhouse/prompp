@@ -50,6 +50,10 @@ const (
 	reasonAppendTiming Reason = "append_timing"
 	// reasonQueryIncomplete preserves unfinished or unsuccessful query outcomes.
 	reasonQueryIncomplete Reason = "query_incomplete"
+	// reasonQueryInflightOverBudget blocks observe-only downscale while a running query has reached the budget.
+	reasonQueryInflightOverBudget Reason = "query_inflight_over_budget"
+	// reasonQueryEpochCarryover rejects completions of queries carried into a new observation scope.
+	reasonQueryEpochCarryover Reason = "query_epoch_carryover"
 	// reasonQueryProfile rejects executions with an unknown query type.
 	reasonQueryProfile Reason = "query_profile_unknown"
 	// reasonQueryExposure requests enough completed queries of every observed type.

@@ -27,6 +27,8 @@ const (
 	obsoleteObserveKey = "enable_auto_sharding_observe"
 	// enableActuationKey is reserved and never authorizes production rotation.
 	enableActuationKey = "enable_auto_sharding"
+	// observeDownscaleSourceShards limits the observe-only query exceptions to the two-to-one step.
+	observeDownscaleSourceShards = 2
 	// defaultObserveInterval matches the frozen observe-only cost experiment.
 	defaultObserveInterval = 5 * time.Second
 )

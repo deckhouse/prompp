@@ -54,14 +54,17 @@ type coreFixture struct {
 	emitQueries  bool
 	queryError   error
 	querySeries  int
+	querySamples int64
 	inputSamples uint64
+	inputSeries  uint64
 }
 
 func newCoreFixture(tb testing.TB) *coreFixture {
 	tb.Helper()
 	f := &coreFixture{
 		tb: tb, clock: clockwork.NewFakeClockAt(time.Unix(0, 0)),
-		policy: experimentalPolicy(), interval: time.Second, emitQueries: true, querySeries: 1, inputSamples: 16,
+		policy: experimentalPolicy(), interval: time.Second, emitQueries: true, querySeries: 1, querySamples: 4,
+		inputSamples: 16, inputSeries: 4,
 		head: resource.Head{ID: coreTestHead, Generation: 1, Shards: 2, CreatedAt: time.Unix(0, 0)},
 		process: resource.Process{
 			CPUSeconds: 1, RSSBytes: 64 * coreTestMiB, MemoryAvailableBytes: 1024 * coreTestMiB,
@@ -128,12 +131,12 @@ func (f *coreFixture) readProcess(context.Context) (resource.Process, error) {
 
 func (f *coreFixture) recordAppend(wait, execute time.Duration) {
 	call := f.append.Begin()
-	call.SetInput(f.inputSamples, 4)
+	call.SetInput(f.inputSamples, f.inputSeries)
 	call.Wait()
 	f.clock.Advance(wait)
 	call.Admit(f.head.ID, f.head.Generation)
 	f.clock.Advance(execute)
-	call.Finish(f.inputSamples, 4, 1, nil)
+	call.Finish(f.inputSamples, f.inputSeries, 1, nil)
 }
 
 func (f *coreFixture) recordQuery(duration time.Duration) {
@@ -149,15 +152,25 @@ func (f *coreFixture) recordQuery(duration time.Duration) {
 
 	token := f.queries.BeginQuery(statement)
 	f.clock.Advance(duration)
+	f.finishQuery(token)
+}
+
+// finishQuery records the fixture's result without changing when its execution began.
+func (f *coreFixture) finishQuery(token promql.QueryObservation) {
 	f.queries.EndQuery(
 		token, &promql.Result{Value: make(promql.Vector, f.querySeries), Err: f.queryError},
-		&stats.QuerySamples{TotalSamples: 4},
+		&stats.QuerySamples{TotalSamples: f.querySamples},
 	)
 }
 
 func (f *coreFixture) restart() {
+	f.restartInMode(confirmationExact)
+}
+
+// restartInMode installs the selected mode before reading the initial observation.
+func (f *coreFixture) restartInMode(mode confirmationMode) {
 	f.tb.Helper()
-	core, err := New(&f.policy, f.append.Now())
+	core, err := newCore(&f.policy, f.append.Now(), mode)
 	require.NoError(f.tb, err)
 	f.core = core
 	input := f.capture()

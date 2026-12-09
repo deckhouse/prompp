@@ -143,6 +143,9 @@ func (s *ObservationsSuite) TestEngineHookIncludesInflightAndCancellation() {
 
 	// Assert
 	snapshot := s.load.Snapshot()
+	oldest, active := snapshot.OldestStarted()
+	s.True(active)
+	s.Zero(oldest)
 	pending := snapshot.Profile(queryobservations.Unknown)
 	s.Equal(uint64(1), pending.Started())
 	s.Equal(uint64(1), pending.Inflight())
@@ -158,6 +161,8 @@ func (s *ObservationsSuite) TestEngineHookIncludesInflightAndCancellation() {
 	}
 
 	snapshot = s.load.Snapshot()
+	_, active = snapshot.OldestStarted()
+	s.False(active)
 	finished := snapshot.Profile(queryobservations.Unknown)
 	s.Equal(uint64(1), finished.Canceled())
 	s.Zero(finished.Completed())
@@ -214,6 +219,7 @@ func (s *ObservationsSuite) TestRangeWindowAndSuccessfulSizesAreIndependent() {
 	s.T().Cleanup(query.Close)
 	query.Stats().Samples.TotalSamples = 7
 	finish := s.begin(query)
+	pending := s.load.Snapshot()
 	s.clock.value.Add(int64(2 * time.Second))
 
 	// Act
@@ -226,6 +232,11 @@ func (s *ObservationsSuite) TestRangeWindowAndSuccessfulSizesAreIndependent() {
 	s.Equal(uint64(1), profile.Completed())
 	s.Zero(profile.Inflight())
 	window := profile.EvaluationWindow()
+	completedWindow := profile.CompletedEvaluationWindow()
+	unfinished := pending.Profile(queryobservations.Range)
+	unfinishedWindow := unfinished.CompletedEvaluationWindow()
+	s.Zero(testutil.Histogram(s.T(), &unfinishedWindow).GetSampleCount())
+	s.Equal(float64(300*time.Second), testutil.Histogram(s.T(), &completedWindow).GetSampleSum())
 	latency := profile.Latency()
 	series := profile.ResultSeries()
 	samples := profile.EvaluatedSamples()

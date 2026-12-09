@@ -1,11 +1,15 @@
 package autosharding
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
+
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
+	"github.com/prometheus/prometheus/promql/parser"
 )
 
 // CoreSuite drives directional evidence through real append/query/resource observations.
@@ -331,6 +335,255 @@ func (s *CoreSuite) TestShortSnapshotsAccumulateOneWindowAtATime() {
 	s.Equal(Increase, second.Action)
 }
 
+func (s *CoreSuite) TestSparseRangeDownscaleDoesNotChangePlainCore() {
+	// Arrange
+	f := s.f
+	f.policy.DownWindows, f.policy.AllowSparseQueries = 2, true
+	f.queryKind = query.Range
+	f.restart()
+	s.Require().Equal(reasonConfirmingDown, f.low().Reason)
+
+	// Act
+	f.emitQueries = false
+	got := f.low()
+
+	// Assert
+	s.Equal(Hold, got.Action)
+	s.Equal(reasonConfirmingDown, got.Reason)
+}
+
+func (s *CoreSuite) TestCompletionDownscaleRejectsOldActiveQueryBeforeAppendExposure() {
+	// Arrange
+	f := s.f
+	f.policy.DownWindows = 2
+	f.restartInMode(confirmationObserveOnly)
+	s.Require().Equal(reasonConfirmingDown, f.low().Reason)
+	token := f.queries.BeginQuery(&parser.EvalStmt{})
+	f.clock.Advance(f.policy.QueryP95)
+	short := f.capture()
+
+	// Act
+	beforeExposure := f.core.Observe(&short)
+	afterExposure := f.low()
+	f.finishQuery(token)
+
+	// Assert: reaching the budget blocks downscale even before the next qualified append window.
+	s.Equal(reasonQueryInflightOverBudget, beforeExposure.Reason)
+	s.Equal(reasonQueryInflightOverBudget, afterExposure.Reason)
+}
+
+func (s *CoreSuite) TestCompletionDownscaleDiscardsQueryAcrossIdentityChange() {
+	for _, tc := range []struct {
+		name   string
+		change func(*coreFixture)
+		reason Reason
+	}{
+		{"head", func(f *coreFixture) { f.head.Generation++ }, "head_changed"},
+		{coreTestPolicyCase, func(f *coreFixture) { f.input.Observation.Epoch++ }, reasonPolicy},
+		{"profile", func(f *coreFixture) { f.input.Observation.Profile++ }, reasonProfile},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newCoreFixture(s.T())
+			f.policy.DownWindows = 2
+			f.restartInMode(confirmationObserveOnly)
+			s.Require().Equal(reasonConfirmingDown, f.low().Reason)
+			old := f.queries.BeginQuery(&parser.EvalStmt{})
+
+			// Act
+			tc.change(f)
+			boundary := f.low()
+			f.finishQuery(old)
+			drained := f.low()
+			firstClean, secondClean := f.low(), f.low()
+
+			// Assert: the window in which the old request finished does not seed a new confirmation.
+			s.Equal(tc.reason, boundary.Reason)
+			s.Equal(reasonQueryEpochCarryover, drained.Reason)
+			s.Equal(reasonConfirmingDown, firstClean.Reason)
+			s.Equal(Decrease, secondClean.Action)
+		})
+	}
+}
+
+func (s *CoreSuite) TestCompletionDownscaleChecksCrossingQueryOutcomes() {
+	for _, tc := range []struct {
+		name    string
+		elapsed time.Duration
+		err     error
+		reason  Reason
+		cause   queryIncompleteCause
+	}{
+		{"slow", 300 * time.Millisecond, nil, reasonQueryBudget, ""},
+		{"canceled", 8 * time.Millisecond, context.Canceled, reasonQueryIncomplete, queryIncompleteCanceled},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newCoreFixture(s.T())
+			f.policy.DownWindows = 2
+			f.restartInMode(confirmationObserveOnly)
+			f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+			a, b := f.queries.BeginQuery(&parser.EvalStmt{}), f.queries.BeginQuery(&parser.EvalStmt{})
+			point := f.capture()
+			s.Require().Equal(reasonConfirmingDown, f.core.Observe(&point).Reason)
+
+			// Act
+			f.clock.Advance(tc.elapsed)
+			f.queryError = tc.err
+			f.finishQuery(a)
+			f.finishQuery(b)
+			f.queryError = nil
+			var observed observationResult
+			decision := s.observeLow(f, &observed)
+
+			// Assert
+			s.Equal(Hold, decision.Action)
+			s.Equal(tc.reason, decision.Reason)
+			s.Equal(tc.cause, observed.incompleteQuery.cause)
+			s.Equal(reasonConfirmingDown, f.low().Reason)
+		})
+	}
+}
+
+func (s *CoreSuite) TestSparseRangeDownscaleKeepsOtherGuards() {
+	cases := []struct {
+		name        string
+		setup       func(*coreFixture)
+		change      func(*coreFixture)
+		resetReason Reason
+		rangeReset  bool
+	}{
+		{
+			name:        "enough range in both windows",
+			change:      func(f *coreFixture) { f.querySeries = 2 },
+			resetReason: reasonQueryShapeChanged,
+			rangeReset:  true,
+		},
+		{
+			name:        "append shape changes while range disappears",
+			change:      func(f *coreFixture) { f.emitQueries, f.inputSamples = false, 256 },
+			resetReason: reasonAppendShapeChanged,
+		},
+		{
+			name:        "adjacent instant buckets",
+			setup:       func(f *coreFixture) { f.queryKind = query.Instant },
+			change:      func(f *coreFixture) { f.querySeries = 2 },
+			resetReason: reasonQueryShapeChanged,
+		},
+		{
+			name:        "instant replaces range",
+			change:      func(f *coreFixture) { f.queryKind = query.Instant },
+			resetReason: reasonQueryShapeChanged,
+		},
+		{
+			name:  "failed range appears",
+			setup: func(f *coreFixture) { f.emitQueries = false },
+			change: func(f *coreFixture) {
+				f.emitQueries = true
+				f.queryError = errors.New("query failed")
+			},
+			resetReason: reasonQueryIncomplete,
+		},
+		{
+			name: "range exceeds latency budget",
+			setup: func(f *coreFixture) {
+				f.emitQueries = false
+				f.policy.QueryP95 = time.Millisecond
+			},
+			change:      func(f *coreFixture) { f.emitQueries = true },
+			resetReason: reasonQueryBudget,
+		},
+		{
+			name:        "other shard count",
+			setup:       func(f *coreFixture) { f.head.Shards++ },
+			change:      func(f *coreFixture) { f.emitQueries = false },
+			resetReason: reasonQueryShapeChanged,
+			rangeReset:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newCoreFixture(s.T())
+			f.policy.DownWindows, f.policy.AllowSparseQueries = 2, true
+			f.queryKind = query.Range
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			f.restartInMode(confirmationObserveOnly)
+			s.Require().Equal(reasonConfirmingDown, f.low().Reason)
+
+			// Act
+			tc.change(f)
+			var observed observationResult
+			got := s.observeLow(f, &observed)
+
+			// Assert
+			s.Equal(Hold, got.Action)
+			s.Equal(Decrease, observed.reset.direction)
+			s.Equal(tc.resetReason, observed.reset.reason)
+			s.Equal(tc.rangeReset, observed.reset.queryChanges[query.Range] != [queryShapeComponentCount]bool{})
+		})
+	}
+}
+
+func (s *CoreSuite) TestSparseRangeDownscaleMaintainsConfirmationAcrossExposureChanges() {
+	cases := []struct {
+		name   string
+		first  int
+		second int
+	}{
+		{"qualified to idle", 2, 0},
+		{"idle to qualified", 0, 2},
+		{"qualified to sparse", 2, 1},
+		{"sparse to idle", 1, 0},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			// Arrange
+			f := newCoreFixture(s.T())
+			f.policy.DownWindows, f.policy.AllowSparseQueries = 2, true
+			f.queryKind, f.emitQueries = query.Range, false
+			f.restartInMode(confirmationObserveOnly)
+			for range tc.first {
+				f.recordQuery(8 * time.Millisecond)
+			}
+			s.Require().Equal(reasonConfirmingDown, f.low().Reason)
+
+			// Act
+			for range tc.second {
+				f.recordQuery(8 * time.Millisecond)
+			}
+			var observed observationResult
+			got := s.observeLow(f, &observed)
+
+			// Assert
+			s.Equal(Decrease, got.Action)
+			s.Equal(uint16(1), got.CandidateShards)
+			s.Equal(tc.second >= int(f.policy.MinQueryCalls), got.QueriesObserved)
+			s.Zero(observed.reset)
+		})
+	}
+}
+
+func (s *CoreSuite) TestSparseRangeUpscaleKeepsShapeGuard() {
+	// Arrange
+	f := s.f
+	f.policy.AllowSparseQueries = true
+	f.queryKind = query.Range
+	f.restartInMode(confirmationObserveOnly)
+	s.Require().Equal(reasonConfirmingUp, f.high().Reason)
+
+	// Act
+	f.emitQueries = false
+	got := f.high()
+
+	// Assert
+	s.Equal(Hold, got.Action)
+	s.Equal(reasonConfirmingUp, got.Reason)
+}
+
 func (s *CoreSuite) TestSpareCapacityRequiresLongerConfirmationThanGrowth() {
 	// Arrange
 	first := s.f.low()
@@ -360,4 +613,11 @@ func (s *CoreSuite) TestStraddlingAppendBucketDoesNotProvePressureOrReserve() {
 	s.Equal(Hold, got.Action)
 	s.Equal("append_budget_uncertain", string(got.Reason))
 	s.Zero(got.CandidateShards)
+}
+
+// observeLow drives an observe-only comparison with a real low-pressure window.
+func (*CoreSuite) observeLow(f *coreFixture, observed *observationResult) Decision {
+	input := f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+
+	return f.core.trialObserve(&input, f.core.qualifyTiming, nil, observed)
 }

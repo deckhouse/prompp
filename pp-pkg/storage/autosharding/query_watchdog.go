@@ -17,6 +17,7 @@ type queryWatchdog struct {
 	previousShards  uint16
 	shards          uint16
 	seen            uint8
+	relativeBreach  uint8
 	epoch           uint64
 	publication     uint64
 	before          query.Snapshot
@@ -28,7 +29,6 @@ type queryWatchdog struct {
 	appendHead      services.RotationHead
 	appendProfile   uint64
 	breach          Reason
-	relativeBreach  uint8
 	intervalBreach  Reason
 }
 
@@ -74,11 +74,15 @@ func (w *queryWatchdog) checkClasses(
 
 // checkRelativeClass uses only comparable query classes from the pre-publication reference.
 func (w *queryWatchdog) checkRelativeClass(
-	measured *window, kind query.Type, before, after *query.Profile, policy *EvaluationPolicy,
+	measured *window,
+	kind query.Type,
+	before, after *query.Profile,
+	policy *EvaluationPolicy,
 ) Reason {
-	if reason := measured.measureQueryClass(kind, before, after, &policy.Core); reason != reasonQualified {
+	if reason, _ := measured.measureQueryClass(kind, before, after, &policy.Core); reason != reasonQualified {
 		return reason
 	}
+
 	baseline := &w.baselineQueries
 	if !comparableQueryClass(baseline, measured, kind, policy.MaxRateDriftPct) {
 		if w.relativeBreach&(1<<kind) != 0 {

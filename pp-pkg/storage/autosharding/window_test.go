@@ -36,18 +36,25 @@ func (s *WindowSuite) TestAbsoluteQueryGuardUsesBoundsAndPreservesUnknownOutcome
 		change   func(*coreFixture)
 		duration time.Duration
 		reason   string
+		cause    queryIncompleteCause
 	}{
-		{"normal", func(*coreFixture) {}, 8 * time.Millisecond, "qualified"},
-		{"idle", func(f *coreFixture) { f.emitQueries = false }, 0, "query_unobserved"},
-		{"unknown_type", func(f *coreFixture) { f.queryKind = query.Unknown }, 8 * time.Millisecond, "query_profile_unknown"},
+		{"normal", func(*coreFixture) {}, 8 * time.Millisecond, "qualified", ""},
+		{"idle", func(f *coreFixture) { f.emitQueries = false }, 0, "query_unobserved", ""},
+		{
+			"unknown_type", func(f *coreFixture) { f.queryKind = query.Unknown },
+			8 * time.Millisecond, "query_profile_unknown", "",
+		},
 		{
 			"failed", func(f *coreFixture) { f.queryError = errors.New("query failed") },
-			8 * time.Millisecond, windowTestIncomplete,
+			8 * time.Millisecond, windowTestIncomplete, queryIncompleteFailed,
 		},
-		{"canceled", func(f *coreFixture) { f.queryError = context.Canceled }, 8 * time.Millisecond, windowTestIncomplete},
-		{"few_queries", func(f *coreFixture) { f.policy.MinQueryCalls = 3 }, 8 * time.Millisecond, "query_exposure"},
-		{"over_budget", func(*coreFixture) {}, 300 * time.Millisecond, "query_budget"},
-		{"straddling_bucket", func(*coreFixture) {}, 100 * time.Millisecond, "query_budget_uncertain"},
+		{
+			"canceled", func(f *coreFixture) { f.queryError = context.Canceled },
+			8 * time.Millisecond, windowTestIncomplete, queryIncompleteCanceled,
+		},
+		{"few_queries", func(f *coreFixture) { f.policy.MinQueryCalls = 3 }, 8 * time.Millisecond, "query_exposure", ""},
+		{"over_budget", func(*coreFixture) {}, 300 * time.Millisecond, "query_budget", ""},
+		{"straddling_bucket", func(*coreFixture) {}, 100 * time.Millisecond, "query_budget_uncertain", ""},
 	}
 
 	for _, tc := range cases {
@@ -59,10 +66,11 @@ func (s *WindowSuite) TestAbsoluteQueryGuardUsesBoundsAndPreservesUnknownOutcome
 			after := f.prepare(64*time.Millisecond, 8*time.Millisecond, tc.duration)
 
 			// Act
-			_, reason := newWindow(&before, &after.Observation, after.Now, &f.policy)
+			measured, reason := newWindow(&before, &after.Observation, after.Now, &f.policy)
 
 			// Assert
 			s.Equal(tc.reason, string(reason))
+			s.Equal(tc.cause, measured.incompleteQuery.cause)
 		})
 	}
 }
@@ -75,28 +83,57 @@ func (s *WindowSuite) TestInflightQueriesAreNotAnIdleWindow() {
 	after := s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 
 	// Act
-	_, reason := newWindow(&before, &after.Observation, after.Now, &s.f.policy)
+	measured, reason := newWindow(&before, &after.Observation, after.Now, &s.f.policy)
 
 	// Assert
 	s.Equal(windowTestIncomplete, string(reason))
+	s.Equal(queryIncompleteDiagnostic{kind: query.Instant, cause: queryIncompleteInflight}, measured.incompleteQuery)
 }
 
-func (s *WindowSuite) TestSparseClassDoesNotHideAnotherClassBreach() {
+func (s *WindowSuite) TestUnqualifiedClassDoesNotHideAnotherClassBreach() {
+	for _, name := range []string{"sparse", "inflight"} {
+		s.Run(name, func() {
+			// Arrange
+			f := newCoreFixture(s.T())
+			f.policy.AllowSparseQueries = true
+			f.emitQueries = false
+			before := f.capture().Observation
+			f.prepare(64*time.Millisecond, 8*time.Millisecond, 0)
+			if name == "inflight" {
+				f.queries.BeginQuery(&parser.EvalStmt{})
+			} else {
+				f.recordQuery(8 * time.Millisecond)
+			}
+			f.queryKind = query.Range
+			f.recordQuery(300 * time.Millisecond)
+			f.recordQuery(300 * time.Millisecond)
+			after := f.capture()
+
+			// Act
+			measured, reason := newWindow(&before, &after.Observation, after.Now, &f.policy)
+
+			// Assert
+			s.Equal(reasonQueryBudget, reason)
+			s.Zero(measured.incompleteQuery)
+		})
+	}
+}
+
+func (s *WindowSuite) TestQueryResetReportsCounterReset() {
+	// Arrange
 	f := s.f
-	f.policy.AllowSparseQueries = true
-	f.emitQueries = false
+	f.recordQuery(time.Millisecond)
 	before := f.capture().Observation
-	f.prepare(64*time.Millisecond, 8*time.Millisecond, 0)
-	f.queryKind = query.Instant
-	f.recordQuery(8 * time.Millisecond)
-	f.queryKind = query.Range
-	f.recordQuery(300 * time.Millisecond)
-	f.recordQuery(300 * time.Millisecond)
-	after := f.capture()
+	f.queries = query.NewObservations(f.append)
+	f.emitQueries = false
+	after := f.prepare(time.Millisecond, 8*time.Millisecond, 0)
 
-	_, reason := newWindow(&before, &after.Observation, after.Now, &f.policy)
+	// Act
+	measured, reason := newWindow(&before, &after.Observation, after.Now, &f.policy)
 
-	s.Equal(reasonQueryBudget, reason)
+	// Assert
+	s.Equal(reasonQueryIncomplete, reason)
+	s.Equal(queryIncompleteDiagnostic{kind: query.Instant, cause: queryIncompleteCounterReset}, measured.incompleteQuery)
 }
 
 func (s *WindowSuite) TestOverlappingQueryReadsCannotQualify() {

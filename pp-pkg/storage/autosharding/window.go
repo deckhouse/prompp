@@ -12,7 +12,75 @@ const (
 	latencyPercentile = 95
 	// queryShapeBoundCount is the number of lower and upper bounds stored per query shape.
 	queryShapeBoundCount = 2
+	// rangeQueryMask identifies range exposure independently of the other query classes.
+	rangeQueryMask = 1 << query.Range
 )
+
+const (
+	// queryShapeEvaluationWindow identifies the requested evaluation span histogram.
+	queryShapeEvaluationWindow = iota
+	// queryShapeResultSeries identifies the result series histogram.
+	queryShapeResultSeries
+	// queryShapeEvaluatedSamples identifies the evaluated samples histogram.
+	queryShapeEvaluatedSamples
+	// queryShapeExposure identifies whether a query type had sufficient observations.
+	queryShapeExposure
+	// queryShapeComponentCount sizes the per-type change flags.
+	queryShapeComponentCount
+	// queryShapeHistogramCount excludes the exposure flag from the histogram bounds.
+	queryShapeHistogramCount = queryShapeExposure
+)
+
+// queryShapeChanges marks differences in exposure and individual histograms by query type.
+type queryShapeChanges [query.TypeCount][queryShapeComponentCount]bool
+
+//
+// queryIncompleteCause
+//
+
+// queryIncompleteCause is a bounded diagnostic for a rejected query window.
+type queryIncompleteCause string
+
+const (
+	// queryIncompleteCounterReset means a cumulative query count moved backwards.
+	queryIncompleteCounterReset queryIncompleteCause = "counter_reset"
+	// queryIncompleteFailed means at least one query failed in the interval.
+	queryIncompleteFailed queryIncompleteCause = "failed"
+	// queryIncompleteCanceled means a query was canceled or timed out in the interval.
+	queryIncompleteCanceled queryIncompleteCause = "canceled"
+	// queryIncompleteInflight means a query was still executing at a boundary.
+	queryIncompleteInflight queryIncompleteCause = "inflight"
+	// queryIncompleteOutcomeMismatch means starts and completions cannot be reconciled.
+	queryIncompleteOutcomeMismatch queryIncompleteCause = "outcome_mismatch"
+	// queryIncompleteLatencyHistogram means the latency distribution does not match the completions.
+	queryIncompleteLatencyHistogram queryIncompleteCause = "latency_histogram"
+	// queryIncompleteShapeHistogram means a shape distribution does not match the completions.
+	queryIncompleteShapeHistogram queryIncompleteCause = "shape_histogram"
+)
+
+//
+// queryAttribution
+//
+
+// queryAttribution selects which calls make up the latency and shape cohort.
+type queryAttribution uint8
+
+const (
+	// queryIdleBoundaries requires every measured query to start and finish inside the window.
+	queryIdleBoundaries queryAttribution = iota
+	// queryByCompletion counts the full execution in the window where it finished.
+	queryByCompletion
+)
+
+//
+// queryIncompleteDiagnostic
+//
+
+// queryIncompleteDiagnostic identifies the class and cause responsible for a query_incomplete decision.
+type queryIncompleteDiagnostic struct {
+	kind  query.Type
+	cause queryIncompleteCause
+}
 
 //
 // windowProfile
@@ -25,13 +93,32 @@ type windowProfile struct {
 	seriesLower  float64
 	seriesUpper  float64
 	queryTypes   uint8
-	queries      [query.TypeCount][6]float64
+	queries      [query.TypeCount][queryShapeHistogramCount][queryShapeBoundCount]float64
 }
 
-// shapeChange classifies differences between the shapes of two qualified windows.
-func (p *windowProfile) shapeChange(previous *windowProfile) Reason {
+// queryChanges reports exposure and shape changes for the query classes included in a reset.
+func (p *windowProfile) queryChanges(previous *windowProfile, ignored uint8) queryShapeChanges {
+	var changes queryShapeChanges
+	changedTypes := p.queryTypes ^ previous.queryTypes
+
+	for _, kind := range [...]query.Type{query.Instant, query.Range} {
+		if ignored&(1<<kind) != 0 {
+			continue
+		}
+
+		changes[kind][queryShapeExposure] = changedTypes&(1<<kind) != 0
+		for component := range queryShapeHistogramCount {
+			changes[kind][component] = p.queries[kind][component] != previous.queries[kind][component]
+		}
+	}
+
+	return changes
+}
+
+// shapeChange classifies append and query shape differences, ignoring the query classes in the supplied mask.
+func (p *windowProfile) shapeChange(previous *windowProfile, ignored uint8) Reason {
 	appendChanged := !appendShapesComparable(previous, p)
-	queryChanged := !queryShapesComparable(previous, p)
+	queryChanged := !p.sameQueryShape(previous, ignored)
 
 	switch {
 	case appendChanged && queryChanged:
@@ -45,27 +132,60 @@ func (p *windowProfile) shapeChange(previous *windowProfile) Reason {
 	}
 }
 
+// sameQueryShape compares qualified types and p95 buckets outside the ignored mask.
+func (p *windowProfile) sameQueryShape(previous *windowProfile, ignored uint8) bool {
+	if ignored == 0 {
+		return queryShapesComparable(previous, p)
+	}
+
+	if (p.queryTypes^previous.queryTypes)&^ignored != 0 {
+		return false
+	}
+
+	for kind := range query.TypeCount {
+		if ignored&(1<<kind) == 0 && p.queries[kind] != previous.queries[kind] {
+			return false
+		}
+	}
+
+	return true
+}
+
 //
 // window
 //
 
 // window contains one non-overlapping, qualified interval and conservative latency bounds.
 type window struct {
-	before       appender.LoadSnapshot
-	current      appender.LoadSnapshot
-	latency      observations.Bounds
-	wait         observations.Bounds
-	queryLatency [query.TypeCount]observations.Bounds
-	profile      windowProfile
-	duration     float64
-	querySparse  bool
+	before          appender.LoadSnapshot
+	current         appender.LoadSnapshot
+	latency         observations.Bounds
+	wait            observations.Bounds
+	queryLatency    [query.TypeCount]observations.Bounds
+	profile         windowProfile
+	duration        float64
+	querySparse     bool
+	incompleteQuery queryIncompleteDiagnostic
+	appendAction    Action
+	queryMode       queryAttribution
 }
 
-// newWindow combines append evidence with independently qualified query evidence.
-// Both observations must be non-nil and are read without modification.
+// newWindow measures a trial window without permitting queries to cross its boundaries.
+func newWindow(previous, current *Observation, now int64, policy *Policy) (window, Reason) {
+	result, reason := measureObservationWindow(previous, current, now, policy)
+	if reason != reasonQualified {
+		return result, reason
+	}
+
+	reason = result.qualifyQueries(previous, current, policy)
+
+	return result, reason
+}
+
+// measureObservationWindow qualifies resource, append and query timestamps before measuring query outcomes.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
-func newWindow(previous, current *Observation, now int64, policy *Policy) (window, Reason) {
+func measureObservationWindow(previous, current *Observation, now int64, policy *Policy) (window, Reason) {
 	if reason := current.Resource.Qualify(&previous.Resource, now, policy.Window); reason != string(reasonQualified) {
 		return window{}, Reason(reason)
 	}
@@ -90,12 +210,7 @@ func newWindow(previous, current *Observation, now int64, policy *Policy) (windo
 		}
 	}
 
-	result, reason := measureAppendWindow(&previous.Resource, &current.Resource)
-	if reason != reasonQualified {
-		return window{}, reason
-	}
-
-	return result, result.qualifyQueries(previous, current, policy)
+	return measureAppendWindow(&previous.Resource, &current.Resource)
 }
 
 // newAppendWindow qualifies input without requiring query exposure or timing.
@@ -172,9 +287,10 @@ func (w *window) pressure(policy *Policy) Action {
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.
 func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) Reason {
 	reason := reasonQualified
+	var incomplete queryIncompleteDiagnostic
 	for kind := range query.TypeCount {
 		before, after := previous.Queries.Profile(kind), current.Queries.Profile(kind)
-		result := w.measureQueryClass(kind, &before, &after, policy)
+		result, cause := w.measureQueryClass(kind, &before, &after, policy)
 		if queryBreach(result) {
 			return result
 		}
@@ -186,12 +302,14 @@ func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) 
 		default:
 			if reason == reasonQualified {
 				reason = result
+				incomplete = queryIncompleteDiagnostic{kind: kind, cause: cause}
 			}
 		}
 	}
 
 	switch {
 	case reason != reasonQualified:
+		w.incompleteQuery = incomplete
 		return reason
 	case policy.AllowSparseQueries:
 		w.querySparse = w.querySparse || w.profile.queryTypes == 0
@@ -204,64 +322,67 @@ func (w *window) qualifyQueries(previous, current *Observation, policy *Policy) 
 	return reasonQualified
 }
 
-// measureQueryClass does not turn a sparse sample into a latency claim.
-func (w *window) measureQueryClass(kind query.Type, before, after *query.Profile, policy *Policy) Reason {
-	completed, reason := queryExposure(kind, before, after)
-	if reason != reasonQualified || completed == 0 {
-		return reason
+// measureQueryClass qualifies the class without turning a sparse sample into a latency claim.
+func (w *window) measureQueryClass(
+	kind query.Type, before, after *query.Profile, policy *Policy,
+) (Reason, queryIncompleteCause) {
+	mode := w.queryMode
+	if kind == query.Unknown {
+		mode = queryIdleBoundaries
+	}
+
+	completed, cause := queryExposure(before, after, mode)
+	if cause != "" {
+		return reasonQueryIncomplete, cause
+	}
+	if completed == 0 {
+		return reasonQualified, ""
+	}
+	if kind == query.Unknown {
+		return reasonQueryProfile, ""
 	}
 
 	sparse := completed < policy.MinQueryCalls
 	bounds, reason := qualifyQueryLatency(before, after, completed, policy)
-	if reason == reasonQueryIncomplete || !sparse && reason != reasonQualified {
-		return reason
+	if reason == reasonQueryIncomplete {
+		return reason, queryIncompleteLatencyHistogram
+	}
+	if !sparse && reason != reasonQualified {
+		return reason, ""
 	}
 
-	if reason := w.profile.measureQueryShape(kind, before, after, completed); reason != reasonQualified {
-		return reason
+	if reason := w.measureQueryShape(kind, before, after, completed); reason != reasonQualified {
+		return reason, queryIncompleteShapeHistogram
 	}
 
 	if sparse {
-		return reasonQueryExposure
+		return reasonQueryExposure, ""
 	}
 
 	w.queryLatency[kind] = bounds
 	w.profile.queryTypes |= 1 << kind
 
-	return reasonQualified
-}
-
-// queryExposure rejects resets, failures and crossed query lifetimes before counting successes.
-func queryExposure(kind query.Type, before, after *query.Profile) (uint64, Reason) {
-	if watchdogCountersReset(before, after) ||
-		before.Inflight() != 0 || after.Inflight() != 0 ||
-		before.Failed() != after.Failed() || before.Canceled() != after.Canceled() {
-		return 0, reasonQueryIncomplete
-	}
-
-	completed := after.Completed() - before.Completed()
-	if after.Started()-before.Started() != completed {
-		return 0, reasonQueryIncomplete
-	}
-
-	if completed != 0 && kind == query.Unknown {
-		return 0, reasonQueryProfile
-	}
-
-	return completed, reasonQualified
+	return reasonQualified, ""
 }
 
 // measureQueryShape stores comparable bounds only for valid query distributions.
-func (p *windowProfile) measureQueryShape(kind query.Type, before, after *query.Profile, completed uint64) Reason {
-	beforeShapes := [...]observations.Histogram{
-		before.EvaluationWindow(),
-		before.ResultSeries(),
-		before.EvaluatedSamples(),
+func (w *window) measureQueryShape(kind query.Type, before, after *query.Profile, completed uint64) Reason {
+	var beforeWindow, afterWindow observations.Histogram
+	if w.queryMode == queryByCompletion {
+		beforeWindow, afterWindow = before.CompletedEvaluationWindow(), after.CompletedEvaluationWindow()
+	} else {
+		beforeWindow, afterWindow = before.EvaluationWindow(), after.EvaluationWindow()
 	}
-	afterShapes := [...]observations.Histogram{
-		after.EvaluationWindow(),
-		after.ResultSeries(),
-		after.EvaluatedSamples(),
+
+	beforeShapes := [queryShapeHistogramCount]observations.Histogram{
+		queryShapeEvaluationWindow: beforeWindow,
+		queryShapeResultSeries:     before.ResultSeries(),
+		queryShapeEvaluatedSamples: before.EvaluatedSamples(),
+	}
+	afterShapes := [queryShapeHistogramCount]observations.Histogram{
+		queryShapeEvaluationWindow: afterWindow,
+		queryShapeResultSeries:     after.ResultSeries(),
+		queryShapeEvaluatedSamples: after.EvaluatedSamples(),
 	}
 	for i := range afterShapes {
 		delta, valid := afterShapes[i].Delta(&beforeShapes[i])
@@ -270,8 +391,7 @@ func (p *windowProfile) measureQueryShape(kind query.Type, before, after *query.
 			return reasonQueryIncomplete
 		}
 
-		p.queries[kind][i*queryShapeBoundCount] = bounds.Lower
-		p.queries[kind][i*queryShapeBoundCount+1] = bounds.Upper
+		w.profile.queries[kind][i] = [queryShapeBoundCount]float64{bounds.Lower, bounds.Upper}
 	}
 
 	return reasonQualified
@@ -288,9 +408,39 @@ func appendShapesComparable(before, after *windowProfile) bool {
 		before.seriesLower == after.seriesLower && before.seriesUpper == after.seriesUpper
 }
 
+// balancedQueryCounts reconciles successful outcomes with outstanding calls without unsigned underflow.
+func balancedQueryCounts(started, completed, before, after uint64) bool {
+	if after >= before {
+		return started >= completed && started-completed == after-before
+	}
+
+	return completed >= started && completed-started == before-after
+}
+
 // queryBreach identifies query outcomes carrying proven harm.
 func queryBreach(reason Reason) bool {
 	return reason == reasonQueryBudget || reason == reasonTrialQueries || reason == reasonTrialQueryRegression
+}
+
+// queryExposure rejects resets, failures and incompatible starts/completions before counting successes.
+func queryExposure(before, after *query.Profile, mode queryAttribution) (uint64, queryIncompleteCause) {
+	switch {
+	case watchdogCountersReset(before, after):
+		return 0, queryIncompleteCounterReset
+	case before.Failed() != after.Failed():
+		return 0, queryIncompleteFailed
+	case before.Canceled() != after.Canceled():
+		return 0, queryIncompleteCanceled
+	case mode == queryIdleBoundaries && (before.Inflight() != 0 || after.Inflight() != 0):
+		return 0, queryIncompleteInflight
+	}
+
+	started, completed := after.Started()-before.Started(), after.Completed()-before.Completed()
+	if !balancedQueryCounts(started, completed, before.Inflight(), after.Inflight()) {
+		return 0, queryIncompleteOutcomeMismatch
+	}
+
+	return completed, ""
 }
 
 // queryShapesComparable checks the qualified query kinds and their p95 shape buckets.

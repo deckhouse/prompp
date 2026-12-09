@@ -18,11 +18,6 @@ const (
 	estimateProfileKey = "auto_sharding_estimate_profile"
 	// maxEstimateProfileBytes bounds startup decoding and the number of rows scanned per sample.
 	maxEstimateProfileBytes = 64 << 10
-
-	// queryShapeResultSeriesOffset is the first result-series bound in the flattened query shape.
-	queryShapeResultSeriesOffset = queryShapeBoundCount
-	// queryShapeEvaluatedSamplesOffset is the first evaluated-sample bound in the flattened query shape.
-	queryShapeEvaluatedSamplesOffset = queryShapeResultSeriesOffset + queryShapeBoundCount
 )
 
 //
@@ -286,16 +281,16 @@ func (i *estimateInterval) load() estimateLoad {
 			calls:     float64(after.Completed()-before.Completed()) / seconds,
 			qualified: w.profile.queryTypes&(1<<kind) != 0,
 			evalWindow: estimateRange{
-				Min: shape[0],
-				Max: shape[1],
+				Min: shape[queryShapeEvaluationWindow][0],
+				Max: shape[queryShapeEvaluationWindow][1],
 			},
 			resultSeries: estimateRange{
-				Min: shape[queryShapeResultSeriesOffset],
-				Max: shape[queryShapeResultSeriesOffset+1],
+				Min: shape[queryShapeResultSeries][0],
+				Max: shape[queryShapeResultSeries][1],
 			},
 			evaluatedSamples: estimateRange{
-				Min: shape[queryShapeEvaluatedSamplesOffset],
-				Max: shape[queryShapeEvaluatedSamplesOffset+1],
+				Min: shape[queryShapeEvaluatedSamples][0],
+				Max: shape[queryShapeEvaluatedSamples][1],
 			},
 		}
 	}

@@ -11,6 +11,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/suite"
+
+	"github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
+	"github.com/prometheus/prometheus/promql/parser"
 )
 
 const (
@@ -151,6 +154,61 @@ prompp_auto_sharding_confirmation_resets_total{direction="down",reason="directio
 prompp_auto_sharding_confirmation_resets_total{direction="down",reason="query_shape_changed"} 1
 prompp_auto_sharding_confirmation_resets_total{direction="up",reason="within_hysteresis"} 1
 `), "prompp_auto_sharding_confirmation_resets_total"))
+	s.NoError(testutil.GatherAndCompare(s.registry, strings.NewReader(`
+# HELP prompp_auto_sharding_query_shape_resets_total PromQL component changes that reset confirmations.
+# TYPE prompp_auto_sharding_query_shape_resets_total counter
+prompp_auto_sharding_query_shape_resets_total{component="result_series",direction="down",query_type="instant"} 2
+`), "prompp_auto_sharding_query_shape_resets_total"))
+}
+
+func (s *ObserverSuite) TestExportsQueryExposureResetWhenShapeBucketsStayTheSame() {
+	// Arrange: the fixture emits two identical instant queries per window.
+	s.f.policy.AllowSparseQueries = true
+	s.f.policy.MinQueryCalls++
+	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: time.Second})
+	s.f.clock.Advance(time.Second)
+	s.completeRead()
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+
+	// Act: the extra query crosses the exposure threshold without changing any p95 bucket.
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.f.recordQuery(8 * time.Millisecond)
+	s.completeRead()
+	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+	s.observer.Close()
+
+	// Assert
+	s.NoError(testutil.GatherAndCompare(s.registry, strings.NewReader(`
+# HELP prompp_auto_sharding_query_shape_resets_total PromQL component changes that reset confirmations.
+# TYPE prompp_auto_sharding_query_shape_resets_total counter
+prompp_auto_sharding_query_shape_resets_total{component="exposure",direction="down",query_type="instant"} 1
+`), "prompp_auto_sharding_query_shape_resets_total"))
+}
+
+func (s *ObserverSuite) TestExportsQueryIncompleteWithBlockingClassAndCause() {
+	// Arrange: upscale still requires an idle PromQL boundary.
+	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: time.Second})
+	s.f.clock.Advance(time.Second)
+	s.completeRead()
+
+	// Act
+	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+	s.f.queries.BeginQuery(&parser.EvalStmt{Interval: time.Second})
+	s.completeRead()
+	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+	s.observer.Close()
+
+	// Assert
+	s.Equal(float64(1), testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", windowTestIncomplete)))
+	const metric = "prompp_auto_sharding_query_incomplete_total"
+	s.Require().NoError(testutil.GatherAndCompare(s.registry, strings.NewReader(strings.ReplaceAll(`
+# HELP @ Observe-only query_incomplete decisions by blocking query class and cause.
+# TYPE @ counter
+@{cause="inflight",query_type="range"} 1
+`, "@", metric)), metric))
 }
 
 func (s *ObserverSuite) TestEstimateReportsCalibratedMinimumAndClearsOutsideProfile() {
@@ -217,6 +275,64 @@ func (s *ObserverSuite) TestScheduledFreshWindowsExportProposalWithoutChangingAc
 	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.actual))
 	actual := s.f.capture()
 	s.Equal(uint16(2), actual.Observation.Resource.Head().Shards)
+}
+
+func (s *ObserverSuite) TestSparseRangeDownscaleExportsRegularProposalUnderPin() {
+	// Arrange
+	s.f.policy.DownWindows, s.f.policy.AllowSparseQueries = 2, true
+	s.f.queryKind = query.Range
+	s.f.input.PinnedShards = s.f.head.Shards
+	cfg := NewConfig(&s.f.policy, time.Second)
+	s.start(&cfg)
+	s.f.clock.Advance(time.Second)
+	s.completeRead()
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+
+	// Act
+	s.f.emitQueries = false
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+	s.observer.Close()
+
+	// Assert
+	s.Equal(float64(1), testutil.ToFloat64(
+		s.observer.metrics.decisions.WithLabelValues("decrease", string(reasonHeadroom)),
+	))
+	s.Equal(float64(1), testutil.ToFloat64(s.observer.metrics.candidate))
+	s.Zero(testutil.ToFloat64(s.observer.metrics.queries))
+	s.Equal(float64(s.f.head.Shards), testutil.ToFloat64(s.observer.metrics.actual))
+}
+
+func (s *ObserverSuite) TestShortCrossingQueryDoesNotHideDownscaleUnderPin() {
+	// Arrange
+	s.f.policy.DownWindows = 2
+	s.f.input.PinnedShards = s.f.head.Shards
+	cfg := NewConfig(&s.f.policy, time.Second)
+	s.start(&cfg)
+	s.f.clock.Advance(time.Second)
+	s.completeRead()
+
+	// Act
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	token := s.f.queries.BeginQuery(&parser.EvalStmt{})
+	s.completeRead()
+	s.f.clock.Advance(8 * time.Millisecond)
+	s.f.finishQuery(token)
+	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+	s.completeRead()
+	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+
+	// Assert
+	s.Equal(float64(1), testutil.ToFloat64(
+		s.observer.metrics.decisions.WithLabelValues("decrease", string(reasonHeadroom)),
+	))
+	s.Equal(float64(1), testutil.ToFloat64(s.observer.metrics.candidate))
+	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.actual))
+	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.pinned))
 }
 
 // await bounds barrier failures without using wall-clock delays for synchronization.

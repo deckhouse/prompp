@@ -6,11 +6,13 @@ import (
 )
 
 // QueryObservation is a value token owned by a [QueryObserver], opaque to the engine.
-// Started uses the observer's monotonic clock. Type and Stripe identify its fixed counters.
+// Started uses the observer's monotonic clock. EvaluationWindow is the requested span in nanoseconds.
+// Type and Stripe identify the observer's counters.
 type QueryObservation struct {
-	Started int64
-	Type    uint8
-	Stripe  uint32
+	Started          int64
+	EvaluationWindow uint64
+	Stripe           uint32
+	Type             uint8
 }
 
 // QueryObserver observes one complete [Query.Exec] independently of storage/head fan-out.
