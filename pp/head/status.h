@@ -36,6 +36,7 @@ struct Status {
   uint32_t num_series{};
   uint32_t chunk_count{};
   uint32_t num_label_pairs{};
+  uint32_t num_lss_series{};
 
   bool operator==(const Status&) const noexcept = default;
 };
@@ -95,7 +96,8 @@ class StatusGetterLSS {
   }
 
   void get(Status& status) {
-    status.num_series = lss_.items_count();
+    status.num_series = lss_.added_series().popcount_atomic();
+    status.num_lss_series = lss_.items_count();
 
     if (limit_ == 0) {
       return;

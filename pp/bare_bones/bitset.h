@@ -265,6 +265,17 @@ class GenericBitset {
     return std::accumulate(data_.begin(), data_.end(), 0U, [](uint32_t count, uint64_t word) { return count + std::popcount(word); });
   }
 
+  // The caller must prevent resizing and non-atomic writes during the count.
+  [[nodiscard]] PROMPP(inline) uint32_t popcount_atomic() const noexcept {
+    uint32_t count = 0;
+    const auto word_count = Bit::to_ceil_units<uint64_t>(size());
+    for (size_t i = 0; i < word_count; ++i) {
+      count += std::popcount(std::atomic_ref<const uint64_t>{data_[i]}.load(std::memory_order_relaxed));
+    }
+
+    return count;
+  }
+
   [[nodiscard]] PROMPP(inline) uint32_t last_significant_bit() const noexcept {
     const auto begin = data_.begin();
     for (auto ptr = begin + data_.size(); ptr-- != begin;) {

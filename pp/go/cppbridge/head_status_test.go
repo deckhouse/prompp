@@ -93,6 +93,7 @@ func (s *HeadStatusSuite) TestFromLSS() {
 		NumSeries:     3,
 		ChunkCount:    0,
 		NumLabelPairs: 8,
+		NumLSSSeries:  3,
 	}, *status)
 }
 
@@ -129,6 +130,26 @@ func (s *HeadStatusSuite) TestFromDataStorage() {
 		ChunkCount:                  3,
 		NumLabelPairs:               0,
 	}, *status)
+}
+
+func (s *HeadStatusSuite) TestFromLSSSeriesCounts() {
+	// Arrange
+	marked := model.NewLabelSetBuilder().Set("job", "marked").Build()
+	unmarked := model.NewLabelSetBuilder().Set("job", "unmarked").Build()
+	s.lssStorage.FindOrEmplace(marked)
+	s.lssStorage.FindOrEmplace(unmarked)
+
+	lssCopy := cppbridge.NewQueryableLssStorage()
+	snapshot := s.lssStorage.CreateLabelSetSnapshot()
+	snapshot.CopyAddedSeries(s.lssStorage.BitsetSeries(), lssCopy)
+	lssCopy.FindOrEmplace(marked)
+
+	// Act
+	status := cppbridge.NewHeadStatus()
+	status.FromLSS(lssCopy, 0)
+
+	// Assert
+	s.Equal(cppbridge.HeadStatus{NumSeries: 1, NumLSSSeries: 2}, *status)
 }
 
 func (s *HeadStatusSuite) TestFull() {
@@ -199,5 +220,6 @@ func (s *HeadStatusSuite) TestFull() {
 		NumSeries:     3,
 		ChunkCount:    3,
 		NumLabelPairs: 8,
+		NumLSSSeries:  3,
 	}, *status)
 }

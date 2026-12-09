@@ -10,9 +10,12 @@ import (
 	"github.com/prometheus/prometheus/pp/go/util"
 )
 
-// HeadStatus holds information about number of series from [Head].
+// HeadStatus provides the marked series and LSS entry counts for an active [Head].
 type HeadStatus interface {
-	// NumSeries returns number of series.
+	// NumLSSSeries returns the number of entries in the main label set storages, including unmarked series.
+	NumLSSSeries() uint64
+
+	// NumSeries returns the number of series marked active.
 	NumSeries() uint64
 }
 
@@ -32,10 +35,11 @@ type MetricsUpdater[
 	queryHeadStatus func(ctx context.Context, head THead, limit int) (THeadStatus, error)
 
 	// [Head] metrics for an active head.
-	memoryInUse *prometheus.GaugeVec
-	series      prometheus.Gauge
-	walSize     *prometheus.GaugeVec
-	queueSize   *prometheus.GaugeVec
+	memoryInUse  *prometheus.GaugeVec
+	activeSeries prometheus.Gauge
+	lssSeries    prometheus.Gauge
+	walSize      *prometheus.GaugeVec
+	queueSize    *prometheus.GaugeVec
 }
 
 // NewMetricsUpdater init new [MetricsUpdater].
@@ -63,9 +67,13 @@ func NewMetricsUpdater[
 			},
 			[]string{"head_id", "allocator", "shard_id"},
 		),
-		series: factory.NewGauge(prometheus.GaugeOpts{
+		activeSeries: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_head_series",
-			Help: "Total number of series in the head block.",
+			Help: "Number of series marked active in the current head.",
+		}),
+		lssSeries: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "prompp_head_lss_series",
+			Help: "Number of series in the label set storage of the current head.",
 		}),
 		walSize: factory.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -109,7 +117,8 @@ func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ct
 		return
 	}
 
-	s.series.Set(float64(status.NumSeries()))
+	s.activeSeries.Set(float64(status.NumSeries()))
+	s.lssSeries.Set(float64(status.NumLSSSeries()))
 
 	for shardID, size := range ahead.RangeQueueSize() {
 		s.queueSize.With(prometheus.Labels{"shard_id": strconv.Itoa(shardID)}).Set(float64(size))
