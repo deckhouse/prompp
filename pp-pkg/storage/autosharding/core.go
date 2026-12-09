@@ -26,6 +26,10 @@ type observationResult struct {
 	estimatedShards uint16
 	reset           confirmationReset
 	incompleteQuery queryIncompleteDiagnostic
+	// skipAction delegates one direction to a different kernel without skipping window qualification.
+	skipAction Action
+	// windowStatus is empty while evidence is pending, qualified on success, or a short-window veto.
+	windowStatus Reason
 }
 
 //
@@ -171,7 +175,11 @@ func (c *Core) trialObserve(
 		observed.estimatedShards = observed.estimateProfile.estimate(&c.policy, observed.estimateAt, &interval)
 	}
 
-	decision := c.consumeWindow(input, &measured, qualifyTiming, observed)
+	decision := c.consumeWindow(input, &measured, observed)
+	if decision.Action != Hold {
+		decision = c.qualifyProposal(input, decision, qualifyTiming, observed)
+	}
+
 	if onProposal != nil && decision.Action != Hold {
 		onProposal(&c.previous, &decision)
 	}
@@ -181,9 +189,7 @@ func (c *Core) trialObserve(
 }
 
 // consumeWindow updates confirmations for a qualified window before checking proposal timing and backoff.
-func (c *Core) consumeWindow(
-	input *Input, measured *window, qualifyTiming func(*Input) Reason, observed *observationResult,
-) Decision {
+func (c *Core) consumeWindow(input *Input, measured *window, observed *observationResult) Decision {
 	resourceReason := c.qualifyResources(input, measured)
 	action := measured.appendAction
 	if resourceReason != reasonQualified {
@@ -193,6 +199,10 @@ func (c *Core) consumeWindow(
 	var reset *confirmationReset
 	if observed != nil {
 		reset = &observed.reset
+		observed.windowStatus = resourceReason
+		if action == Increase {
+			observed.windowStatus = reasonPressure
+		}
 	}
 
 	if c.haveProfile {
@@ -207,11 +217,19 @@ func (c *Core) consumeWindow(
 		return c.hold(input, resourceReason)
 	}
 
-	decision := c.candidate(input, measured, action, reset)
-	if decision.Action == Hold {
-		return decision
+	if observed != nil && action != Hold && action == observed.skipAction {
+		c.discardConfirmations(reset, reasonDirectionChanged)
+
+		return c.hold(input, reasonStable)
 	}
 
+	return c.candidate(input, measured, action, reset)
+}
+
+// qualifyProposal checks timing and backoff without consuming a streak on a transient hold.
+func (c *Core) qualifyProposal(
+	input *Input, decision Decision, qualifyTiming func(*Input) Reason, observed *observationResult,
+) Decision {
 	if reason := qualifyTiming(input); reason != reasonQualified {
 		return c.hold(input, reason)
 	}
@@ -223,6 +241,12 @@ func (c *Core) consumeWindow(
 
 		return decision
 	case reasonClock:
+		var reset *confirmationReset
+		if observed != nil {
+			observed.windowStatus = reasonClock
+			reset = &observed.reset
+		}
+
 		c.haveProfile = false
 		c.discardConfirmations(reset, reason)
 
@@ -510,6 +534,7 @@ func (c *Core) resetAndHold(input *Input, reason Reason, observed *observationRe
 	var reset *confirmationReset
 	if observed != nil {
 		reset = &observed.reset
+		observed.windowStatus = reason
 	}
 
 	c.discardConfirmations(reset, reason)

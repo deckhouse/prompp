@@ -33,6 +33,8 @@ const (
 	autoShardingLastProposalTime = "prompp_auto_sharding_last_proposal_timestamp_seconds"
 	// autoShardingRotationPending is the decision reason exposed when rotation is pending.
 	autoShardingRotationPending = "rotation_pending"
+	// autoShardingTestDownscaleTicks covers the 25-second window at the fixture's one-second cadence.
+	autoShardingTestDownscaleTicks = 25
 )
 
 // AdapterAutoShardingSuite exercises the real Adapter sampler inside deterministic scheduling bubbles.
@@ -137,10 +139,9 @@ func (s *AdapterAutoShardingSuite) TestPinnedHeadStillGetsDownscaleProposals() {
 		require.Zero(t, count)
 
 		// Act
-		_, err = f.adapter.AppendTimeSeries(f.ctx, f.batch(1), f.state, false)
-		require.NoError(t, err)
-		f.clock.Advance(time.Second)
-		synctest.Wait()
+		autoShardingWriteTicks(t, f, autoShardingTestDownscaleTicks-1)
+		require.Zero(t, autoShardingMetric(t, f, autoShardingCandidate, ""))
+		autoShardingWriteTicks(t, f, 1)
 		firstProposalAt := float64(f.clock.Now().Unix())
 
 		// Assert
@@ -160,10 +161,7 @@ func (s *AdapterAutoShardingSuite) TestPinnedHeadStillGetsDownscaleProposals() {
 		require.Equal(t, firstProposalAt, autoShardingMetric(t, f, autoShardingLastProposalTime, ""))
 
 		// Repeating the same proposal refreshes its timestamp.
-		_, err = f.adapter.AppendTimeSeries(f.ctx, f.batch(1), f.state, false)
-		require.NoError(t, err)
-		f.clock.Advance(time.Second)
-		synctest.Wait()
+		autoShardingWriteTicks(t, f, autoShardingTestDownscaleTicks-1)
 		require.Equal(t, float64(2), autoShardingMetric(t, f, autoShardingDecisions, "downscale_headroom"))
 		require.Equal(t, float64(f.clock.Now().Unix()), autoShardingMetric(t, f, autoShardingLastProposalTime, ""))
 
@@ -203,10 +201,7 @@ func (s *AdapterAutoShardingSuite) TestHeadProbeFailureRemainsUnknownAndClearsTh
 		}, log.NewNopLogger(), f.registry)
 		f.clock.Advance(time.Second)
 		synctest.Wait()
-		_, err = f.adapter.AppendTimeSeries(f.ctx, f.batch(1), f.state, false)
-		require.NoError(t, err)
-		f.clock.Advance(time.Second)
-		synctest.Wait()
+		autoShardingWriteTicks(t, f, autoShardingTestDownscaleTicks)
 		require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingCandidate, ""))
 
 		// Act
@@ -253,10 +248,8 @@ func (s *AdapterAutoShardingSuite) TestReloadAndCompletedRotationResetConfirmati
 				}, log.NewNopLogger(), f.registry)
 				f.clock.Advance(time.Second)
 				synctest.Wait()
-				_, err = f.adapter.AppendTimeSeries(f.ctx, f.batch(1), f.state, false)
-				require.NoError(t, err)
-				f.clock.Advance(time.Second)
-				synctest.Wait()
+				autoShardingWriteTicks(t, f, autoShardingTestDownscaleTicks)
+				require.Equal(t, float64(1), autoShardingMetric(t, f, autoShardingDecisions, "confirming_down"))
 
 				// Act
 				tc.change(f, &state)
@@ -270,6 +263,17 @@ func (s *AdapterAutoShardingSuite) TestReloadAndCompletedRotationResetConfirmati
 				require.Zero(t, autoShardingMetric(t, f, autoShardingCandidate, ""))
 			})
 		})
+	}
+}
+
+// autoShardingWriteTicks keeps the sampler exposed to fresh appends as the fixture clock advances.
+func autoShardingWriteTicks(t *testing.T, f *AdapterAppendSuite, ticks int) {
+	t.Helper()
+	for range ticks {
+		_, err := f.adapter.AppendTimeSeries(f.ctx, f.batch(1), f.state, false)
+		require.NoError(t, err)
+		f.clock.Advance(time.Second)
+		synctest.Wait()
 	}
 }
 

@@ -30,6 +30,8 @@ const (
 	reasonTelemetry Reason = "telemetry_unavailable"
 	// reasonExposure retains the baseline while accumulating a short or lightly exposed window.
 	reasonExposure Reason = "insufficient_exposure"
+	// reasonShortWindow blocks a downscale proposal without a fresh qualified short window.
+	reasonShortWindow Reason = "short_window_unqualified"
 	// reasonBaseline requests an initial observation before forming a window.
 	reasonBaseline Reason = "baseline"
 	// reasonPinned preserves the explicit manual shard count.

@@ -34,13 +34,14 @@ type Source struct {
 // Observer owns one serial observe-only loop and joins it before its sources are released.
 // Configuration is immutable for its lifetime; a blocked or disabled observer never reads its source.
 type Observer struct {
-	core    *Core
-	source  Source
-	config  Config
-	metrics *observerMetrics
-	cancel  context.CancelFunc
-	done    chan struct{}
-	stop    sync.Once
+	core      *Core
+	downscale *Core
+	source    Source
+	config    Config
+	metrics   *observerMetrics
+	cancel    context.CancelFunc
+	done      chan struct{}
+	stop      sync.Once
 }
 
 // NewObserver starts sampling only when the entire explicit configuration is valid.
@@ -76,9 +77,7 @@ func NewObserver(ctx context.Context, cfg *Config, source Source, registerer pro
 		return o
 	}
 
-	var err error
-	o.core, err = newCore(&o.config.Policy, source.Now(), confirmationObserveOnly)
-	if err != nil {
+	if err := o.initCores(source.Now()); err != nil {
 		o.metrics.state.WithLabelValues("blocked_config").Set(1)
 		cancel()
 		close(o.done)
@@ -102,9 +101,13 @@ func (o *Observer) Close() {
 	<-o.done
 }
 
-// observe uses one qualified window for both the adjacent decision and the optional calibration lookup.
+// observe uses the short window for calibration and combines decisions without publishing either one.
 func (o *Observer) observe(input *Input) (Decision, confirmationReset) {
 	observed := observationResult{estimateProfile: o.config.estimate}
+	if o.downscale != nil && input.Observation.Resource.Head().Shards == observeDownscaleSourceShards {
+		observed.skipAction = Decrease
+	}
+
 	if observed.estimateProfile != nil {
 		observed.estimateAt = o.source.Clock.Now()
 	}
@@ -114,12 +117,81 @@ func (o *Observer) observe(input *Input) (Decision, confirmationReset) {
 		o.metrics.recordEstimate(observed.estimatedShards)
 	}
 
+	if o.downscale != nil {
+		decision = o.observeDownscale(input, decision, &observed)
+	}
+
 	if observed.incompleteQuery.cause != "" {
 		issue := observed.incompleteQuery
 		o.metrics.queryIncomplete.WithLabelValues(issue.kind.String(), string(issue.cause)).Inc()
 	}
 
 	return decision, observed.reset
+}
+
+// initCores adds a separate downscale kernel only when a two-to-one recommendation needs a longer window.
+func (o *Observer) initCores(startedAt int64) error {
+	policy := &o.config.Policy
+	var err error
+	o.core, err = newCore(policy, startedAt, confirmationObserveOnly)
+	if err != nil {
+		return err
+	}
+
+	if policy.MinShards >= observeDownscaleSourceShards || policy.MaxShards < observeDownscaleSourceShards ||
+		policy.Window.MinDuration >= observeDownscaleWindowMinDur {
+		return nil
+	}
+
+	wide := *policy
+	wide.Window.MinDuration = observeDownscaleWindowMinDur
+	wide.Window.MaxDuration = max(wide.Window.MaxDuration, observeDownscaleWindowMaxDur)
+	o.downscale, err = newCore(&wide, startedAt, confirmationObserveOnly)
+
+	return err
+}
+
+// observeDownscale gives the current short-window veto priority over any accumulated long-window evidence.
+func (o *Observer) observeDownscale(input *Input, short Decision, observed *observationResult) Decision {
+	wide := o.downscale
+	if short.CurrentShards != observeDownscaleSourceShards {
+		if wide.havePrevious {
+			wide.havePrevious, wide.haveProfile = false, false
+			wide.discardConfirmations(&observed.reset, short.Reason)
+		}
+
+		return short
+	}
+
+	wide.queryScope, wide.queryScopeStart = o.core.queryScope, o.core.queryScopeStart
+	wide.lastReshard, wide.publicationKnown = o.core.lastReshard, o.core.publicationKnown
+	status := observed.windowStatus
+	if status != "" && status != reasonQualified {
+		wide.resetAndHold(input, status, observed)
+
+		return short
+	}
+
+	evidence := observationResult{skipAction: Increase, reset: observed.reset}
+	timing := wide.qualifyTiming
+	if status != reasonQualified {
+		timing = func(input *Input) Reason {
+			if reason := wide.qualifyTiming(input); reason != reasonQualified {
+				return reason
+			}
+
+			return reasonShortWindow
+		}
+	}
+
+	decision := wide.trialObserve(input, timing, nil, &evidence)
+	if decision.Reason == reasonShortWindow {
+		decision = wide.resetAndHold(input, reasonShortWindow, &evidence)
+	}
+
+	observed.reset, observed.incompleteQuery = evidence.reset, evidence.incompleteQuery
+
+	return decision
 }
 
 // run serializes collection and decisions without a queue of overdue samples.

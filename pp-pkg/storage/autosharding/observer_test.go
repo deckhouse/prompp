@@ -25,6 +25,8 @@ const (
 	observerTestTimeout = 5 * time.Second
 	// estimatedShardsMetric is the gauge name clients use for an estimate.
 	estimatedShardsMetric = "prompp_auto_sharding_estimated_shards"
+	// observerTestDownscaleTicks covers 25 seconds at the default five-second cadence.
+	observerTestDownscaleTicks = 5
 )
 
 // ObserverSuite drives the actual scheduler with real observers and explicit read barriers.
@@ -111,6 +113,7 @@ func (s *ObserverSuite) TestDisabledAndBlockedConfigurationsNeverReadSources() {
 
 func (s *ObserverSuite) TestExportsConfirmationDirectionAndLostEvidence() {
 	// Arrange
+	s.f.head.Shards = 3 // Other downscale steps keep the short window.
 	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: time.Second})
 	s.f.clock.Advance(time.Second)
 	s.completeRead()
@@ -144,7 +147,7 @@ func (s *ObserverSuite) TestExportsConfirmationDirectionAndLostEvidence() {
 	// Reaching the final proposal consumes confirmations without counting as a reset.
 	s.Equal(float64(4), testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", coreTestConfirmingDown)))
 	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", coreTestConfirmingUp)))
-	s.Equal(float64(3), testutil.ToFloat64(s.observer.metrics.candidate))
+	s.Equal(float64(4), testutil.ToFloat64(s.observer.metrics.candidate))
 	s.NoError(testutil.GatherAndCompare(s.registry, strings.NewReader(`
 # HELP prompp_auto_sharding_confirmation_resets_total Lost confirmation streaks by direction and reason.
 # TYPE prompp_auto_sharding_confirmation_resets_total counter
@@ -163,6 +166,7 @@ prompp_auto_sharding_query_shape_resets_total{component="result_series",directio
 
 func (s *ObserverSuite) TestExportsQueryExposureResetWhenShapeBucketsStayTheSame() {
 	// Arrange: the fixture emits two identical instant queries per window.
+	s.f.head.Shards = 3
 	s.f.policy.AllowSparseQueries = true
 	s.f.policy.MinQueryCalls++
 	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: time.Second})
@@ -282,18 +286,13 @@ func (s *ObserverSuite) TestSparseRangeDownscaleExportsRegularProposalUnderPin()
 	s.f.policy.DownWindows, s.f.policy.AllowSparseQueries = 2, true
 	s.f.queryKind = query.Range
 	s.f.input.PinnedShards = s.f.head.Shards
-	cfg := NewConfig(&s.f.policy, time.Second)
-	s.start(&cfg)
-	s.f.clock.Advance(time.Second)
-	s.completeRead()
-	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
-	s.completeRead()
+	s.startDownscale()
+	s.stableDownscaleReads(observerTestDownscaleTicks)
 
 	// Act
 	s.f.emitQueries = false
-	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
-	s.completeRead()
-	s.f.clock.Advance(time.Second)
+	s.stableDownscaleReads(observerTestDownscaleTicks)
+	s.f.clock.Advance(defaultObserveInterval)
 	s.await(s.started)
 	s.observer.Close()
 
@@ -306,24 +305,43 @@ func (s *ObserverSuite) TestSparseRangeDownscaleExportsRegularProposalUnderPin()
 	s.Equal(float64(s.f.head.Shards), testutil.ToFloat64(s.observer.metrics.actual))
 }
 
+func (s *ObserverSuite) TestDownscaleFromThreeShardsKeepsShortWindows() {
+	// Arrange
+	s.f.head.Shards = 3
+	s.f.policy.DownWindows = 2
+	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: s.f.interval})
+	s.f.clock.Advance(s.f.interval)
+	s.completeRead()
+
+	// Act
+	s.stableDownscaleReads(2)
+	s.f.clock.Advance(s.f.interval)
+	s.await(s.started)
+
+	// Assert: two short windows are enough for the recommendation from three shards.
+	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.candidate))
+}
+
 func (s *ObserverSuite) TestShortCrossingQueryDoesNotHideDownscaleUnderPin() {
 	// Arrange
 	s.f.policy.DownWindows = 2
 	s.f.input.PinnedShards = s.f.head.Shards
-	cfg := NewConfig(&s.f.policy, time.Second)
-	s.start(&cfg)
-	s.f.clock.Advance(time.Second)
-	s.completeRead()
+	s.startDownscale()
 
 	// Act
+	s.stableDownscaleReads(observerTestDownscaleTicks - 1)
 	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
 	token := s.f.queries.BeginQuery(&parser.EvalStmt{})
 	s.completeRead()
 	s.f.clock.Advance(8 * time.Millisecond)
 	s.f.finishQuery(token)
+	s.stableDownscaleReads(observerTestDownscaleTicks - 1)
 	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
-	s.completeRead()
-	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+	s.Zero(testutil.ToFloat64(s.observer.metrics.candidate), "one full window is not a recommendation")
+	s.release <- struct{}{}
+	s.await(s.captured)
+	s.f.clock.Advance(defaultObserveInterval)
 	s.await(s.started)
 
 	// Assert
@@ -333,6 +351,82 @@ func (s *ObserverSuite) TestShortCrossingQueryDoesNotHideDownscaleUnderPin() {
 	s.Equal(float64(1), testutil.ToFloat64(s.observer.metrics.candidate))
 	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.actual))
 	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.pinned))
+}
+
+func (s *ObserverSuite) TestDownscaleShortVetoDiscardsTheFirstLongConfirmation() {
+	for _, tc := range []struct {
+		name        string
+		wait, query time.Duration
+		reason      Reason
+	}{
+		{"append pressure", 64 * time.Millisecond, 8 * time.Millisecond, reasonPressure},
+		{"query budget", time.Millisecond, 300 * time.Millisecond, reasonQueryBudget},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			s.SetupTest()
+			s.f.policy.DownWindows = 2
+			s.startDownscale()
+			s.stableDownscaleReads(observerTestDownscaleTicks)
+
+			// Act
+			s.f.prepare(tc.wait, 7*time.Millisecond, tc.query)
+			s.completeRead()
+			s.stableDownscaleReads(2*observerTestDownscaleTicks - 1)
+			s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+			s.await(s.started)
+			proposals := s.observer.metrics.decisions.WithLabelValues("decrease", string(reasonHeadroom))
+			s.Zero(testutil.ToFloat64(proposals), "the pre-veto window must not count")
+			s.release <- struct{}{}
+			s.await(s.captured)
+			s.f.clock.Advance(defaultObserveInterval)
+			s.await(s.started)
+
+			// Assert: two fresh windows can recommend, and the short veto recorded one lost confirmation.
+			s.Equal(float64(1), testutil.ToFloat64(proposals))
+			reset := s.observer.metrics.confirmationResets.WithLabelValues("down", string(tc.reason))
+			s.Equal(float64(1), testutil.ToFloat64(reset))
+		})
+	}
+}
+
+func (s *ObserverSuite) TestDownscaleRequiresFreshShortExposureAtProposal() {
+	// Arrange: the next tick closes the second long window, even if it completes no append.
+	s.f.policy.DownWindows = 2
+	s.startDownscale()
+	s.stableDownscaleReads(2*observerTestDownscaleTicks - 1)
+
+	// Act
+	s.f.clock.Advance(defaultObserveInterval)
+	s.completeRead()
+	s.f.clock.Advance(defaultObserveInterval)
+	s.await(s.started)
+
+	// Assert
+	hold := s.observer.metrics.decisions.WithLabelValues("hold", string(reasonShortWindow))
+	s.Equal(float64(1), testutil.ToFloat64(hold))
+	s.Zero(testutil.ToFloat64(s.observer.metrics.candidate))
+	reset := s.observer.metrics.confirmationResets.WithLabelValues("down", string(reasonShortWindow))
+	s.Equal(float64(1), testutil.ToFloat64(reset))
+}
+
+// startDownscale keeps the original short-policy thresholds but drives the production cadence.
+func (s *ObserverSuite) startDownscale() {
+	s.T().Helper()
+	s.f.interval, s.f.policy.Window.MaxDuration = defaultObserveInterval, defaultObserveWindowMaxDuration
+	cfg := NewConfig(&s.f.policy, s.f.interval)
+	s.start(&cfg)
+	s.f.clock.Advance(s.f.interval)
+	s.completeRead()
+}
+
+// stableDownscaleReads emits low-pressure write and query traffic at each sample.
+func (s *ObserverSuite) stableDownscaleReads(ticks int) {
+	s.T().Helper()
+	for range ticks {
+		s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+		s.completeRead()
+	}
 }
 
 // await bounds barrier failures without using wall-clock delays for synchronization.

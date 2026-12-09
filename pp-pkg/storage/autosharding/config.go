@@ -39,6 +39,10 @@ const (
 	defaultObserveWindowMinDuration = 4900 * time.Millisecond
 	// defaultObserveWindowMaxDuration lets sparse appends accumulate across sampling ticks.
 	defaultObserveWindowMaxDuration = 30 * time.Second
+	// observeDownscaleWindowMinDur limits only the observe-only recommendation from two shards to one.
+	observeDownscaleWindowMinDur = 25 * time.Second
+	// observeDownscaleWindowMaxDur leaves time to acquire a valid sample after the downscale minimum.
+	observeDownscaleWindowMaxDur = 35 * time.Second
 	// defaultObserveWindowMaxStaleness bounds the age of a resource snapshot.
 	defaultObserveWindowMaxStaleness = time.Second
 	// defaultObserveWindowMinCalls is the minimum append call count per window.
