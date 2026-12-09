@@ -104,7 +104,7 @@ func (o *Observer) Close() {
 // observe uses the short window for calibration and combines decisions without publishing either one.
 func (o *Observer) observe(input *Input) (Decision, confirmationReset) {
 	observed := observationResult{estimateProfile: o.config.estimate}
-	if o.downscale != nil && input.Observation.Resource.Head().Shards == observeDownscaleSourceShards {
+	if o.downscale != nil && o.core.policy.hasDownscaleNeighbor(input.Observation.Resource.Head().Shards) {
 		observed.skipAction = Decrease
 	}
 
@@ -114,7 +114,7 @@ func (o *Observer) observe(input *Input) (Decision, confirmationReset) {
 
 	decision := o.core.trialObserve(input, o.core.qualifyTiming, nil, &observed)
 	if observed.estimateProfile != nil {
-		o.metrics.recordEstimate(observed.estimatedShards)
+		o.metrics.recordEstimate(observed.estimatedShards, observed.estimateAt)
 	}
 
 	if o.downscale != nil {
@@ -129,7 +129,7 @@ func (o *Observer) observe(input *Input) (Decision, confirmationReset) {
 	return decision, observed.reset
 }
 
-// initCores adds a separate downscale kernel only when a two-to-one recommendation needs a longer window.
+// initCores adds a separate kernel when a neighboring downscale needs a longer window.
 func (o *Observer) initCores(startedAt int64) error {
 	policy := &o.config.Policy
 	var err error
@@ -138,8 +138,7 @@ func (o *Observer) initCores(startedAt int64) error {
 		return err
 	}
 
-	if policy.MinShards >= observeDownscaleSourceShards || policy.MaxShards < observeDownscaleSourceShards ||
-		policy.Window.MinDuration >= observeDownscaleWindowMinDur {
+	if policy.MinShards == policy.MaxShards || policy.Window.MinDuration >= observeDownscaleWindowMinDur {
 		return nil
 	}
 
@@ -154,7 +153,7 @@ func (o *Observer) initCores(startedAt int64) error {
 // observeDownscale gives the current short-window veto priority over any accumulated long-window evidence.
 func (o *Observer) observeDownscale(input *Input, short Decision, observed *observationResult) Decision {
 	wide := o.downscale
-	if short.CurrentShards != observeDownscaleSourceShards {
+	if !wide.policy.hasDownscaleNeighbor(short.CurrentShards) {
 		if wide.havePrevious {
 			wide.havePrevious, wide.haveProfile = false, false
 			wide.discardConfirmations(&observed.reset, short.Reason)

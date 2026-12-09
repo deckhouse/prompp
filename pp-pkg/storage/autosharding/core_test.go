@@ -355,6 +355,7 @@ func (s *CoreSuite) TestSparseRangeDownscaleDoesNotChangePlainCore() {
 func (s *CoreSuite) TestCompletionDownscaleRejectsOldActiveQueryBeforeAppendExposure() {
 	// Arrange
 	f := s.f
+	f.head.Shards = 4
 	f.policy.DownWindows = 2
 	f.restartInMode(confirmationObserveOnly)
 	s.Require().Equal(reasonConfirmingDown, f.low().Reason)
@@ -494,8 +495,8 @@ func (s *CoreSuite) TestSparseRangeDownscaleKeepsOtherGuards() {
 			resetReason: reasonQueryBudget,
 		},
 		{
-			name:        "other shard count",
-			setup:       func(f *coreFixture) { f.head.Shards++ },
+			name:        "at lower bound",
+			setup:       func(f *coreFixture) { f.policy.MinShards = f.head.Shards },
 			change:      func(f *coreFixture) { f.emitQueries = false },
 			resetReason: reasonQueryShapeChanged,
 			rangeReset:  true,

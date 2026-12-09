@@ -48,6 +48,11 @@ type Policy struct {
 	MaxRetainedHeads   int
 }
 
+// hasDownscaleNeighbor requires both the current shard count and its predecessor to be in bounds.
+func (p *Policy) hasDownscaleNeighbor(shards uint16) bool {
+	return p.MinShards < shards && shards <= p.MaxShards
+}
+
 // validate checks policy once at the construction boundary.
 //
 //revive:disable-next-line:cyclomatic // this is a complex algorithm.

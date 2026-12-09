@@ -25,6 +25,10 @@ const (
 	observerTestTimeout = 5 * time.Second
 	// estimatedShardsMetric is the gauge name clients use for an estimate.
 	estimatedShardsMetric = "prompp_auto_sharding_estimated_shards"
+	// lastEstimatedShardsMetric is the last matching estimate, even if the current window does not match.
+	lastEstimatedShardsMetric = "prompp_auto_sharding_last_estimated_shards"
+	// lastEstimateTimeMetric is the wall-clock time of the last matching window.
+	lastEstimateTimeMetric = "prompp_auto_sharding_last_estimate_timestamp_seconds"
 	// observerTestDownscaleTicks covers 25 seconds at the default five-second cadence.
 	observerTestDownscaleTicks = 5
 )
@@ -113,10 +117,9 @@ func (s *ObserverSuite) TestDisabledAndBlockedConfigurationsNeverReadSources() {
 
 func (s *ObserverSuite) TestExportsConfirmationDirectionAndLostEvidence() {
 	// Arrange
-	s.f.head.Shards = 3 // Other downscale steps keep the short window.
-	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: time.Second})
-	s.f.clock.Advance(time.Second)
-	s.completeRead()
+	s.f.head.Shards = 3
+	s.f.policy.Window.MinDuration = observeDownscaleWindowMinDur
+	s.startDownscale(observeDownscaleWindowMinDur)
 	initialSamples, initialQuerySeries := s.f.inputSamples, s.f.querySeries
 
 	// Act
@@ -139,7 +142,7 @@ func (s *ObserverSuite) TestExportsConfirmationDirectionAndLostEvidence() {
 		s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 		s.completeRead()
 	}
-	s.f.clock.Advance(time.Second)
+	s.f.clock.Advance(s.f.interval)
 	s.await(s.started)
 	s.observer.Close()
 
@@ -169,9 +172,8 @@ func (s *ObserverSuite) TestExportsQueryExposureResetWhenShapeBucketsStayTheSame
 	s.f.head.Shards = 3
 	s.f.policy.AllowSparseQueries = true
 	s.f.policy.MinQueryCalls++
-	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: time.Second})
-	s.f.clock.Advance(time.Second)
-	s.completeRead()
+	s.f.policy.Window.MinDuration = observeDownscaleWindowMinDur
+	s.startDownscale(observeDownscaleWindowMinDur)
 	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
 	s.completeRead()
 
@@ -179,7 +181,7 @@ func (s *ObserverSuite) TestExportsQueryExposureResetWhenShapeBucketsStayTheSame
 	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
 	s.f.recordQuery(8 * time.Millisecond)
 	s.completeRead()
-	s.f.clock.Advance(time.Second)
+	s.f.clock.Advance(s.f.interval)
 	s.await(s.started)
 	s.observer.Close()
 
@@ -215,13 +217,17 @@ func (s *ObserverSuite) TestExportsQueryIncompleteWithBlockingClassAndCause() {
 `, "@", metric)), metric))
 }
 
-func (s *ObserverSuite) TestEstimateReportsCalibratedMinimumAndClearsOutsideProfile() {
+func (s *ObserverSuite) TestEstimateReportsCalibratedMinimumAndRetainsLastMatch() {
+	// Arrange
 	cfg := NewConfig(&s.f.policy, time.Second)
 	profile := observerTestEstimateProfile(s.f)
 	cfg.estimate = &profile
 	s.f.input.PinnedShards = s.f.head.Shards
 	s.start(&cfg)
+	s.Empty(s.estimateMetrics())
+	calibratedInput := s.f.inputSamples
 
+	// Act
 	s.f.clock.Advance(time.Second)
 	s.completeRead()
 	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
@@ -231,18 +237,19 @@ func (s *ObserverSuite) TestEstimateReportsCalibratedMinimumAndClearsOutsideProf
 	s.f.clock.Advance(time.Second)
 	s.await(s.started)
 
-	families, err := s.registry.Gather()
-	s.Require().NoError(err)
-	var estimate float64
-	for _, family := range families {
-		if family.GetName() == estimatedShardsMetric {
-			estimate = family.GetMetric()[0].GetGauge().GetValue()
-		}
-	}
-	s.Equal(float64(4), estimate)
+	// Assert: the current estimate and history agree, independently of the adjacent proposal.
+	estimates := s.estimateMetrics()
+	s.Require().Len(estimates, 3)
+	s.Equal(float64(4), estimates[estimatedShardsMetric])
+	s.Equal(float64(4), estimates[lastEstimatedShardsMetric])
+	lastMatch := estimates[lastEstimateTimeMetric]
+	s.InDelta(float64(s.f.clock.Now().Unix()), lastMatch, time.Second.Seconds())
 	s.Equal(float64(3), testutil.ToFloat64(s.observer.metrics.candidate))
 	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.actual))
 
+	// Act: the next window does not match.
+	// The tick has already advanced the clock, so only the request durations pass before the read.
+	s.f.interval = 0
 	s.f.inputSamples = 256
 	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
 	s.release <- struct{}{}
@@ -250,9 +257,25 @@ func (s *ObserverSuite) TestEstimateReportsCalibratedMinimumAndClearsOutsideProf
 	s.f.clock.Advance(time.Second)
 	s.await(s.started)
 
-	count, err := testutil.GatherAndCount(s.registry, estimatedShardsMetric)
-	s.Require().NoError(err)
-	s.Zero(count)
+	// Assert: only the current estimate disappears.
+	s.Equal(map[string]float64{
+		lastEstimatedShardsMetric: 4,
+		lastEstimateTimeMetric:    lastMatch,
+	}, s.estimateMetrics())
+
+	// Act: another matching window produces the same estimate.
+	s.f.inputSamples = calibratedInput
+	s.f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+	s.release <- struct{}{}
+	s.await(s.captured)
+	s.f.clock.Advance(time.Second)
+	s.await(s.started)
+
+	// Assert: a fresh match advances the timestamp even if the shard count does not change.
+	estimates = s.estimateMetrics()
+	s.Equal(float64(4), estimates[estimatedShardsMetric])
+	s.Equal(float64(4), estimates[lastEstimatedShardsMetric])
+	s.Greater(estimates[lastEstimateTimeMetric], lastMatch)
 }
 
 func (s *ObserverSuite) TestScheduledFreshWindowsExportProposalWithoutChangingActual() {
@@ -283,10 +306,11 @@ func (s *ObserverSuite) TestScheduledFreshWindowsExportProposalWithoutChangingAc
 
 func (s *ObserverSuite) TestSparseRangeDownscaleExportsRegularProposalUnderPin() {
 	// Arrange
+	s.f.head.Shards = 3
 	s.f.policy.DownWindows, s.f.policy.AllowSparseQueries = 2, true
 	s.f.queryKind = query.Range
 	s.f.input.PinnedShards = s.f.head.Shards
-	s.startDownscale()
+	s.startDownscale(defaultObserveInterval)
 	s.stableDownscaleReads(observerTestDownscaleTicks)
 
 	// Act
@@ -300,57 +324,83 @@ func (s *ObserverSuite) TestSparseRangeDownscaleExportsRegularProposalUnderPin()
 	s.Equal(float64(1), testutil.ToFloat64(
 		s.observer.metrics.decisions.WithLabelValues("decrease", string(reasonHeadroom)),
 	))
-	s.Equal(float64(1), testutil.ToFloat64(s.observer.metrics.candidate))
+	s.Equal(float64(s.f.head.Shards-1), testutil.ToFloat64(s.observer.metrics.candidate))
 	s.Zero(testutil.ToFloat64(s.observer.metrics.queries))
 	s.Equal(float64(s.f.head.Shards), testutil.ToFloat64(s.observer.metrics.actual))
 }
 
-func (s *ObserverSuite) TestDownscaleFromThreeShardsKeepsShortWindows() {
-	// Arrange
-	s.f.head.Shards = 3
-	s.f.policy.DownWindows = 2
-	s.start(&Config{Observe: true, Policy: s.f.policy, Interval: s.f.interval})
-	s.f.clock.Advance(s.f.interval)
-	s.completeRead()
+func (s *ObserverSuite) TestAdjacentDownscaleWaitsForTwoWindowsDespiteCrossingQuery() {
+	for _, tc := range []struct {
+		name                string
+		from, minimum, want uint16
+	}{
+		{"2_to_1", 2, 1, 1},
+		{"3_to_2", 3, 1, 2},
+		{"4_to_3", 4, 3, 3},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			s.SetupTest()
+			s.f.head.Shards, s.f.input.PinnedShards = tc.from, tc.from
+			s.f.policy.MinShards, s.f.policy.MaxShards = tc.minimum, tc.from
+			s.f.policy.DownWindows = 2
+			s.startDownscale(defaultObserveInterval)
 
-	// Act
-	s.stableDownscaleReads(2)
-	s.f.clock.Advance(s.f.interval)
-	s.await(s.started)
+			// Act
+			s.stableDownscaleReads(observerTestDownscaleTicks - 1)
+			s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+			token := s.f.queries.BeginQuery(&parser.EvalStmt{})
+			s.completeRead()
+			s.f.clock.Advance(8 * time.Millisecond)
+			s.f.finishQuery(token)
+			s.stableDownscaleReads(observerTestDownscaleTicks - 1)
+			s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
+			s.await(s.started)
+			s.Zero(testutil.ToFloat64(s.observer.metrics.candidate), "one full window is not a recommendation")
+			s.release <- struct{}{}
+			s.await(s.captured)
+			s.f.clock.Advance(defaultObserveInterval)
+			s.await(s.started)
 
-	// Assert: two short windows are enough for the recommendation from three shards.
-	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.candidate))
+			// Assert
+			s.Equal(float64(1), testutil.ToFloat64(
+				s.observer.metrics.decisions.WithLabelValues("decrease", string(reasonHeadroom)),
+			))
+			s.Equal(float64(tc.want), testutil.ToFloat64(s.observer.metrics.candidate))
+			s.Equal(float64(tc.from), testutil.ToFloat64(s.observer.metrics.actual))
+			s.Equal(float64(tc.from), testutil.ToFloat64(s.observer.metrics.pinned))
+		})
+	}
 }
 
-func (s *ObserverSuite) TestShortCrossingQueryDoesNotHideDownscaleUnderPin() {
-	// Arrange
-	s.f.policy.DownWindows = 2
-	s.f.input.PinnedShards = s.f.head.Shards
-	s.startDownscale()
+func (s *ObserverSuite) TestDownscaleDoesNotCrossConfiguredBounds() {
+	for _, tc := range []struct {
+		name   string
+		shards uint16
+		reason Reason
+	}{
+		{"below_minimum", 2, reasonBounds},
+		{"at_minimum", 3, reasonLower},
+		{"above_maximum", 5, reasonBounds},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			s.SetupTest()
+			s.f.head.Shards = tc.shards
+			s.f.policy.MinShards, s.f.policy.MaxShards = 3, 4
+			s.f.policy.DownWindows = 2
+			s.startDownscale(defaultObserveInterval)
 
-	// Act
-	s.stableDownscaleReads(observerTestDownscaleTicks - 1)
-	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
-	token := s.f.queries.BeginQuery(&parser.EvalStmt{})
-	s.completeRead()
-	s.f.clock.Advance(8 * time.Millisecond)
-	s.f.finishQuery(token)
-	s.stableDownscaleReads(observerTestDownscaleTicks - 1)
-	s.f.prepare(time.Millisecond, 7*time.Millisecond, 8*time.Millisecond)
-	s.await(s.started)
-	s.Zero(testutil.ToFloat64(s.observer.metrics.candidate), "one full window is not a recommendation")
-	s.release <- struct{}{}
-	s.await(s.captured)
-	s.f.clock.Advance(defaultObserveInterval)
-	s.await(s.started)
+			// Act
+			s.stableDownscaleReads(2 * observerTestDownscaleTicks)
+			s.f.clock.Advance(defaultObserveInterval)
+			s.await(s.started)
 
-	// Assert
-	s.Equal(float64(1), testutil.ToFloat64(
-		s.observer.metrics.decisions.WithLabelValues("decrease", string(reasonHeadroom)),
-	))
-	s.Equal(float64(1), testutil.ToFloat64(s.observer.metrics.candidate))
-	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.actual))
-	s.Equal(float64(2), testutil.ToFloat64(s.observer.metrics.pinned))
+			// Assert
+			s.Zero(testutil.ToFloat64(s.observer.metrics.candidate))
+			s.Positive(testutil.ToFloat64(s.observer.metrics.decisions.WithLabelValues("hold", string(tc.reason))))
+		})
+	}
 }
 
 func (s *ObserverSuite) TestDownscaleShortVetoDiscardsTheFirstLongConfirmation() {
@@ -365,8 +415,9 @@ func (s *ObserverSuite) TestDownscaleShortVetoDiscardsTheFirstLongConfirmation()
 		s.Run(tc.name, func() {
 			// Arrange
 			s.SetupTest()
+			s.f.head.Shards = 4
 			s.f.policy.DownWindows = 2
-			s.startDownscale()
+			s.startDownscale(defaultObserveInterval)
 			s.stableDownscaleReads(observerTestDownscaleTicks)
 
 			// Act
@@ -392,8 +443,9 @@ func (s *ObserverSuite) TestDownscaleShortVetoDiscardsTheFirstLongConfirmation()
 
 func (s *ObserverSuite) TestDownscaleRequiresFreshShortExposureAtProposal() {
 	// Arrange: the next tick closes the second long window, even if it completes no append.
+	s.f.head.Shards = 3
 	s.f.policy.DownWindows = 2
-	s.startDownscale()
+	s.startDownscale(defaultObserveInterval)
 	s.stableDownscaleReads(2*observerTestDownscaleTicks - 1)
 
 	// Act
@@ -410,10 +462,10 @@ func (s *ObserverSuite) TestDownscaleRequiresFreshShortExposureAtProposal() {
 	s.Equal(float64(1), testutil.ToFloat64(reset))
 }
 
-// startDownscale keeps the original short-policy thresholds but drives the production cadence.
-func (s *ObserverSuite) startDownscale() {
+// startDownscale starts the observer at the test cadence and establishes the baseline.
+func (s *ObserverSuite) startDownscale(interval time.Duration) {
 	s.T().Helper()
-	s.f.interval, s.f.policy.Window.MaxDuration = defaultObserveInterval, defaultObserveWindowMaxDuration
+	s.f.interval, s.f.policy.Window.MaxDuration = interval, observeDownscaleWindowMaxDur
 	cfg := NewConfig(&s.f.policy, s.f.interval)
 	s.start(&cfg)
 	s.f.clock.Advance(s.f.interval)
@@ -439,6 +491,22 @@ func (s *ObserverSuite) await(ch <-chan struct{}) {
 	case <-ctx.Done():
 		s.FailNow("observation barrier was not reached")
 	}
+}
+
+// estimateMetrics reads the public estimate series without creating absent gauges.
+func (s *ObserverSuite) estimateMetrics() map[string]float64 {
+	s.T().Helper()
+	families, err := s.registry.Gather()
+	s.Require().NoError(err)
+	estimates := make(map[string]float64)
+	for _, family := range families {
+		switch name := family.GetName(); name {
+		case estimatedShardsMetric, lastEstimatedShardsMetric, lastEstimateTimeMetric:
+			estimates[name] = family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+
+	return estimates
 }
 
 // completeRead releases collection after the fake-clock and workload changes are complete.

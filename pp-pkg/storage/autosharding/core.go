@@ -11,7 +11,7 @@ type confirmationMode uint8
 const (
 	// confirmationExact compares every query class and its exposure exactly.
 	confirmationExact confirmationMode = iota
-	// confirmationObserveOnly permits the read-only query exceptions for two-to-one recommendations.
+	// confirmationObserveOnly permits the read-only query exceptions for adjacent downscale recommendations.
 	confirmationObserveOnly
 )
 
@@ -256,7 +256,7 @@ func (c *Core) qualifyProposal(
 	}
 }
 
-// measureWindow lets only an observe-only two-to-one window use query completions across boundaries.
+// measureWindow lets only observe-only downscale windows use query completions across boundaries.
 func (c *Core) measureWindow(input *Input) (window, Reason) {
 	point := &input.Observation
 	measured, reason := measureObservationWindow(&c.previous, point, input.Now, &c.policy)
@@ -312,7 +312,7 @@ func (c *Core) trackCompletionScope(input *Input) {
 
 	point := &input.Observation
 	head := point.Resource.Head()
-	eligible := point.Resource.Err() == nil && head.Shards == observeDownscaleSourceShards &&
+	eligible := point.Resource.Err() == nil && c.policy.hasDownscaleNeighbor(head.Shards) &&
 		point.Epoch != 0 && point.Profile != 0
 	if input.RotationPending || !eligible || !freshQueryBoundary(point, input.Now, &c.policy) {
 		c.queryScope = completionScope{}
@@ -542,10 +542,10 @@ func (c *Core) resetAndHold(input *Input, reason Reason, observed *observationRe
 	return c.hold(input, reason)
 }
 
-// ignoredQueryTypes excludes sparse range evidence only during an observe-only two-to-one confirmation.
+// ignoredQueryTypes excludes sparse range evidence only during observe-only downscale confirmation.
 func (c *Core) ignoredQueryTypes(profile *windowProfile, shards uint16, action Action) uint8 {
 	if c.mode == confirmationObserveOnly && c.down != 0 && action == Decrease &&
-		shards == observeDownscaleSourceShards && profile.queryTypes&c.lastProfile.queryTypes&rangeQueryMask == 0 {
+		c.policy.hasDownscaleNeighbor(shards) && profile.queryTypes&c.lastProfile.queryTypes&rangeQueryMask == 0 {
 		return rangeQueryMask
 	}
 

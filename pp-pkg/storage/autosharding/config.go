@@ -27,8 +27,6 @@ const (
 	obsoleteObserveKey = "enable_auto_sharding_observe"
 	// enableActuationKey is reserved and never authorizes production rotation.
 	enableActuationKey = "enable_auto_sharding"
-	// observeDownscaleSourceShards limits the observe-only query exceptions to the two-to-one step.
-	observeDownscaleSourceShards = 2
 	// defaultObserveInterval matches the frozen observe-only cost experiment.
 	defaultObserveInterval = 5 * time.Second
 )
@@ -39,7 +37,7 @@ const (
 	defaultObserveWindowMinDuration = 4900 * time.Millisecond
 	// defaultObserveWindowMaxDuration lets sparse appends accumulate across sampling ticks.
 	defaultObserveWindowMaxDuration = 30 * time.Second
-	// observeDownscaleWindowMinDur limits only the observe-only recommendation from two shards to one.
+	// observeDownscaleWindowMinDur limits only observe-only recommendations to decrease the shard count.
 	observeDownscaleWindowMinDur = 25 * time.Second
 	// observeDownscaleWindowMaxDur leaves time to acquire a valid sample after the downscale minimum.
 	observeDownscaleWindowMaxDur = 35 * time.Second

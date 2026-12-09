@@ -22,6 +22,8 @@ type observerMetrics struct {
 	lastCandidate      *prometheus.GaugeVec
 	lastProposalTime   *prometheus.GaugeVec
 	estimated          *prometheus.GaugeVec
+	lastEstimate       *prometheus.GaugeVec
+	lastEstimateTime   *prometheus.GaugeVec
 	queries            prometheus.Gauge
 	duration           prometheus.Summary
 }
@@ -72,6 +74,14 @@ func newObserverMetrics(registerer prometheus.Registerer) *observerMetrics {
 		estimated: factory.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "prompp_auto_sharding_estimated_shards",
 			Help: "Smallest calibrated shard count for the observed workload; absent without a matching profile.",
+		}, nil),
+		lastEstimate: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "prompp_auto_sharding_last_estimated_shards",
+			Help: "Shard count of the last matching estimate, absent before the first matching window.",
+		}, nil),
+		lastEstimateTime: factory.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "prompp_auto_sharding_last_estimate_timestamp_seconds",
+			Help: "Unix time in seconds of the last matching estimate, absent before the first matching window.",
 		}, nil),
 		queries: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prompp_auto_sharding_queries_observed",
@@ -127,8 +137,8 @@ func (m *observerMetrics) recordConfirmationReset(reset confirmationReset) {
 	}
 }
 
-// recordEstimate removes the series rather than reporting zero when no calibration applies.
-func (m *observerMetrics) recordEstimate(shards uint16) {
+// recordEstimate clears only the current estimate when no calibration applies.
+func (m *observerMetrics) recordEstimate(shards uint16, at time.Time) {
 	if shards == 0 {
 		m.estimated.Reset()
 
@@ -136,6 +146,8 @@ func (m *observerMetrics) recordEstimate(shards uint16) {
 	}
 
 	m.estimated.WithLabelValues().Set(float64(shards))
+	m.lastEstimate.WithLabelValues().Set(float64(shards))
+	m.lastEstimateTime.WithLabelValues().Set(float64(at.UnixNano()) / float64(time.Second))
 }
 
 // recordProposal retains the last non-Hold target and its wall-clock time across samples.
