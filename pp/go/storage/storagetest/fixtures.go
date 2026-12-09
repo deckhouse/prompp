@@ -259,6 +259,7 @@ func IterateSeriesSet(seriesSet promstorage.SeriesSet, iterator chunkenc.Iterato
 	return iterator
 }
 
+// InstantQuery queries and materializes an instant series result without retaining the native label query.
 func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueNotFoundTimestampValue int64, matchers ...model.LabelMatcher) (*querier.InstantSeriesSet, error) {
 	selector, snapshot, err := lss.QuerySelector(0, matchers)
 	if err != nil {
@@ -269,19 +270,25 @@ func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueN
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.InstantSeriesSet{}, nil
 	}
 
 	instantSeries := querier.NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
-	dsQueryResult := ds.InstantQuery(targetTimestamp, lssQueryResult.IDs(), uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))))
+	dsQueryResult := ds.InstantQuery(
+		snapshot, targetTimestamp, lssQueryResult.IDs(),
+		uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 -- native sample slots.
+	)
 	if dsQueryResult.Status != cppbridge.DataStorageQueryStatusSuccess {
 		return nil, fmt.Errorf("invalid data storage query result status")
 	}
 
-	runtime.KeepAlive(lssQueryResult)
-	return querier.NewInstantSeriesSet(snapshot, valueNotFoundTimestampValue, instantSeries), nil
+	labelSets := snapshot.SerializeSizedLabelSets(lssQueryResult.IDs(), dsQueryResult.LabelBytes)
+
+	return querier.NewInstantSeriesSet(instantSeries, labelSets, valueNotFoundTimestampValue), nil
 }
 
 const (
@@ -333,16 +340,21 @@ func StaleNaNQuery(
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.StaleNaNSeriesSet{}, nil
 	}
 
 	series := querier.NewStaleNaNSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
-	ds.QueryStaleNaNSeries(
+	labelBytes := ds.QueryStaleNaNSeries(
+		snapshot,
 		lssQueryResult.IDs(),
 		uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 // it's meant to be that way
 	)
 
-	return querier.NewStaleNaNSeriesSet(series, snapshot, valueNotFoundTimestampValue), nil
+	labelSets := snapshot.SerializeSizedLabelSets(lssQueryResult.IDs(), labelBytes)
+
+	return querier.NewStaleNaNSeriesSet(series, labelSets, valueNotFoundTimestampValue), nil
 }

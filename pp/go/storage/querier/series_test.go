@@ -88,6 +88,8 @@ func (s *SeriesSetTestSuite) query(
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.SeriesSet{}
 	}
@@ -116,6 +118,8 @@ func (s *SeriesSetTestSuite) queryAggr(
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.AggrSeriesSet{}
 	}

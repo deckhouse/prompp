@@ -48,19 +48,25 @@ func (s *StaleNaNSeriesSetTestSuite) SetupTest() {
 		},
 		{
 			Labels:  labels.FromStrings("__name__", "metric", "job", "test_2"),
-			Samples: []cppbridge.Sample{{Timestamp: 10, Value: 0}},
+			Samples: []cppbridge.Sample{{Timestamp: 13, Value: 0}},
 		},
 		{
 			Labels:  labels.FromStrings("__name__", "metric", "job", "test_2"),
-			Samples: []cppbridge.Sample{{Timestamp: 11, Value: 1}},
+			Samples: []cppbridge.Sample{{Timestamp: 14, Value: 1}},
 		},
 		{
 			Labels:  labels.FromStrings("__name__", "metric", "job", "test_2"),
-			Samples: []cppbridge.Sample{{Timestamp: 12, Value: 2}},
+			Samples: []cppbridge.Sample{{Timestamp: 15, Value: 2}},
 		},
 	}
 
 	storagetest.MustAppendTimeSeriesToLSSAndDataStorage(s.lss, s.ds, s.data...)
+	for _, job := range []string{"before", "test_1"} {
+		s.lss.Target().FindOrEmplace(model.NewLabelSetBuilder().
+			Set(labels.MetricName, "metric").
+			Set("job", job).
+			Build())
+	}
 }
 
 func (s *StaleNaNSeriesSetTestSuite) TestSuccess() {

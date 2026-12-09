@@ -34,23 +34,20 @@ func NewStaleNaNSeriesSlice(size int, defaultTimestamp int64) []StaleNaNSeries {
 // StaleNaNSeriesSet contains a set of series that always return the staleNaN value for the specified timestamps.
 type StaleNaNSeriesSet struct {
 	series                      []StaleNaNSeries
-	labelSetSnapshot            *cppbridge.LabelSetSnapshot
+	labelSets                   cppbridge.SerializedLabelSets
 	valueNotFoundTimestampValue int64
 	nextSeriesIndex             int
 }
 
-// NewStaleNaNSeriesSet creates a new [StaleNaNSeriesSet].
-// The seriesID is filled inline in each series by the C++ stalenan query (next to the
-// timestamp), so the query result buffer is not referenced here and can be released right
-// after the data storage query (see [cppbridge.LSSQueryResult.Close]).
+// NewStaleNaNSeriesSet pairs the native series slots with label sets in the same order.
 func NewStaleNaNSeriesSet(
 	series []StaleNaNSeries,
-	labelSetSnapshot *cppbridge.LabelSetSnapshot,
+	labelSets cppbridge.SerializedLabelSets,
 	valueNotFoundTimestampValue int64,
 ) *StaleNaNSeriesSet {
 	return &StaleNaNSeriesSet{
 		series:                      series,
-		labelSetSnapshot:            labelSetSnapshot,
+		labelSets:                   labelSets,
 		valueNotFoundTimestampValue: valueNotFoundTimestampValue,
 	}
 }
@@ -70,22 +67,20 @@ func (*StaleNaNSeriesSet) Err() error {
 // Next advances the iterator by one and returns false if there are no more values.
 // [storage.SeriesSet] interface implementation.
 func (ss *StaleNaNSeriesSet) Next() bool {
-	for {
-		if ss.nextSeriesIndex >= len(ss.series) {
-			return false
+	for index := ss.nextSeriesIndex; index < len(ss.series); index++ {
+		ss.nextSeriesIndex = index + 1
+		series := &ss.series[index]
+
+		if series.timestamp == ss.valueNotFoundTimestampValue {
+			continue
 		}
 
-		if ss.series[ss.nextSeriesIndex].timestamp != ss.valueNotFoundTimestampValue {
-			break
-		}
+		series.labelSet = labels.FromSerialized(ss.labelSets.At(index))
 
-		ss.nextSeriesIndex++
+		return true
 	}
 
-	ss.series[ss.nextSeriesIndex].labelSet = labels.NewLabelsWithLSS(ss.labelSetSnapshot, ss.series[ss.nextSeriesIndex].seriesID)
-	ss.nextSeriesIndex++
-
-	return true
+	return false
 }
 
 // Warnings a collection of warnings for the whole set - always nil.

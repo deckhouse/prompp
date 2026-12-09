@@ -1,6 +1,7 @@
 package cppbridge
 
 import (
+	"math"
 	"runtime"
 	"unsafe"
 
@@ -71,23 +72,20 @@ func (lss *LabelSetSnapshot) RangeLabelSet(lsID uint32, do func(l Label) error) 
 	return nil
 }
 
-func (lss *LabelSetSnapshot) Serialize(lsID uint32) string {
-	length := labelSetSerializeFromSnapshotLength(lss.pointer, lsID)
-	if length == 0 {
-		return ""
+// Query returns only the matching series IDs, ordered by label set when sortSeries
+// is true or by ascending series ID otherwise.
+func (lss *LabelSetSnapshot) Query(selector uintptr, sortSeries bool) *LSSQueryResult {
+	result := primitivesSnapshotQuery(lss.pointer, selector, sortSeries)
+	runtime.KeepAlive(lss)
+
+	if result.status != LSSQueryStatusMatch {
+		result.Close()
+
+		return result
 	}
 
-	buf := make([]byte, length)
-	labelSetSerializeFromSnapshotToBuffer(lss.pointer, lsID, buf)
-	runtime.KeepAlive(lss)
-	return unsafe.String(unsafe.SliceData(buf), length)
-}
+	runtime.SetFinalizer(result, (*LSSQueryResult).Close)
 
-// Query returns a LSSQueryResult that matches the given selector.
-// With sortSeries the ids are ordered by label sets; otherwise they stay in ascending series id order.
-func (lss *LabelSetSnapshot) Query(selector uintptr, sortSeries bool) *LSSQueryResult {
-	result := newLSSQueryResult(primitivesSnapshotQuery(lss.pointer, selector, sortSeries))
-	runtime.KeepAlive(lss)
 	return result
 }
 
@@ -136,54 +134,83 @@ func (lss *LabelSetSnapshot) CopyAddedSeries(bitsetSeries *BitsetSeries, destina
 	return idsMapping
 }
 
+// SerializeSizedLabelSets writes label sets in the order of ids using their exact packed byte size.
+// The size must have been calculated for those IDs on this snapshot, and the IDs must remain valid during the call.
+// The returned batch is Go-owned and does not retain the IDs or snapshot.
+// SerializeSizedLabelSets panics if the total encoded size does not fit in an int.
+func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) SerializedLabelSets {
+	if len(ids) == 0 {
+		return SerializedLabelSets{}
+	}
+
+	data, offsets := allocateSerializedLabelSetBuffers(size, len(ids))
+	primitivesSnapshotSerializeLabelSets(lss.pointer, ids, data, offsets)
+	runtime.KeepAlive(lss)
+	runtime.KeepAlive(ids)
+	runtime.KeepAlive(data)
+	runtime.KeepAlive(offsets)
+
+	return freezeSerializedLabelSets(data, offsets)
+}
+
+// serializeSeriesRefLabels writes label sets in the order of the [SeriesRef] values, without copying their IDs.
+// The size must be the exact encoded size of those label sets on this snapshot, and refs must remain valid during the call.
+// The returned batch is Go-owned and does not retain the refs or snapshot.
+func (lss *LabelSetSnapshot) serializeSeriesRefLabels(refs []SeriesRef, size uint64) SerializedLabelSets {
+	if len(refs) == 0 {
+		return SerializedLabelSets{}
+	}
+
+	data, offsets := allocateSerializedLabelSetBuffers(size, len(refs))
+	seriesDataSerializeSeriesRefLabels(lss.pointer, refs, data, offsets)
+	runtime.KeepAlive(lss)
+	runtime.KeepAlive(refs)
+	runtime.KeepAlive(data)
+	runtime.KeepAlive(offsets)
+
+	return freezeSerializedLabelSets(data, offsets)
+}
+
+// SerializedLabelSets holds an immutable, Go-owned batch of encoded label sets.
+// Its zero value is an empty batch.
+type SerializedLabelSets struct {
+	data    string
+	offsets []uint64
+}
+
+// At returns the encoded label set at index. An empty label set returns an empty string.
+func (s SerializedLabelSets) At(index int) string {
+	return s.data[s.offsets[index]:s.offsets[index+1]]
+}
+
+// Len returns the number of encoded label sets in the batch.
+func (s SerializedLabelSets) Len() int {
+	return max(0, len(s.offsets)-1)
+}
+
 //
 // LSSQueryResult
 //
 
-// LSSQueryResult query execution result in lss with copy.
+// LSSQueryResult owns the native array of matched series IDs.
+// Its layout is shared with the snapshot query and result-free C entrypoints.
 type LSSQueryResult struct {
-	matches         []uint32 // c allocated
-	labelSetLengths []uint16 // c allocated
-	status          uint32
+	matches []uint32
+	status  uint32
 }
 
-// newLSSQueryResult init new LSSQueryResult.
-func newLSSQueryResult(
-	matches []uint32,
-	labelSetLengths []uint16,
-	status uint32,
-) *LSSQueryResult {
-	lqr := &LSSQueryResult{
-		matches:         matches,
-		labelSetLengths: labelSetLengths,
-		status:          status,
-	}
-
-	if status != LSSQueryStatusMatch {
-		lqr.Close()
-
-		return lqr
-	}
-
-	runtime.SetFinalizer(lqr, func(result *LSSQueryResult) {
-		result.Close()
-	})
-
-	return lqr
-}
-
-// Close frees the C-allocated result buffers and cancels the finalizer.
+// Close frees the C-allocated matches and cancels the finalizer.
+//
 // It is idempotent: subsequent calls (and the finalizer) are no-ops.
 // After Close the result must not be read anymore.
 func (r *LSSQueryResult) Close() {
-	if r.matches == nil && r.labelSetLengths == nil {
+	if r.matches == nil {
 		return
 	}
 
 	runtime.SetFinalizer(r, nil)
 	primitivesLabelSetMatchesFree(r)
 	r.matches = nil
-	r.labelSetLengths = nil
 }
 
 func (r *LSSQueryResult) IndexOf(seriesID uint32) int {
@@ -195,33 +222,9 @@ func (r *LSSQueryResult) IndexOf(seriesID uint32) int {
 	return -1
 }
 
-func (r *LSSQueryResult) LengthBySeriesID(seriesID uint32, searchFrom int) (length uint16, index int) {
-	for {
-		if searchFrom > len(r.matches)-1 {
-			return 0, -1
-		}
-
-		if r.matches[searchFrom] == seriesID {
-			return r.labelSetLengths[searchFrom], searchFrom
-		}
-
-		searchFrom++
-	}
-}
-
-// GetByIndex return ls id and length for ls id by index.
-func (r *LSSQueryResult) GetByIndex(i int) (uint32, uint16) {
-	return r.matches[i], r.labelSetLengths[i]
-}
-
-// IDs return labels sets ids.
+// IDs returns the read-only series IDs, valid until [LSSQueryResult.Close].
 func (r *LSSQueryResult) IDs() []uint32 {
 	return r.matches
-}
-
-// LabelSetLengths return labels sets lengths.
-func (r *LSSQueryResult) LabelSetLengths() []uint16 {
-	return r.labelSetLengths
 }
 
 // Len of result.
@@ -232,4 +235,23 @@ func (r *LSSQueryResult) Len() int {
 // Status query execution.
 func (r *LSSQueryResult) Status() uint32 {
 	return r.status
+}
+
+// allocateSerializedLabelSetBuffers allocates size bytes and seriesCount+1 offsets for a packed label batch.
+// The extra offset holds the end of the last set. The function panics if size does not fit in an int.
+func allocateSerializedLabelSetBuffers(size uint64, seriesCount int) (data []byte, offsets []uint64) {
+	if size > math.MaxInt {
+		panic("cppbridge: serialized label sets exceed maximum Go buffer size")
+	}
+
+	return make([]byte, int(size)), make([]uint64, seriesCount+1)
+}
+
+// freezeSerializedLabelSets wraps the filled buffers as an immutable [SerializedLabelSets] without copying.
+// The caller must not modify either buffer after this call.
+func freezeSerializedLabelSets(data []byte, offsets []uint64) SerializedLabelSets {
+	return SerializedLabelSets{
+		data:    unsafe.String(unsafe.SliceData(data), len(data)), // #nosec G103 // it's meant to be that way
+		offsets: offsets,
+	}
 }

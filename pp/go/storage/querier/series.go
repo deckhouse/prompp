@@ -161,13 +161,14 @@ func (s *Series) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
 type SeriesSet struct {
 	mint, maxt       int64
 	labelSetSnapshot *cppbridge.LabelSetSnapshot
+	labelSets        cppbridge.SerializedLabelSets
 	serializedData   *cppbridge.DataStorageSerializedData
 	refs             []cppbridge.SeriesRef
 
 	series []Series
 }
 
-// NewSeriesSet creates a set that reads serialized series references on first use.
+// NewSeriesSet creates a set that loads references and labels on its first [SeriesSet.Next].
 func NewSeriesSet(
 	mint, maxt int64,
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
@@ -187,7 +188,8 @@ func (s *SeriesSet) Next() bool {
 	}
 
 	if s.series == nil {
-		s.refs = s.serializedData.SeriesRefs()
+		s.refs, s.labelSets = s.serializedData.SeriesRefsWithLabels(s.labelSetSnapshot)
+		s.labelSetSnapshot = nil
 		s.series = make([]Series, 0, len(s.refs))
 	}
 
@@ -200,7 +202,7 @@ func (s *SeriesSet) Next() bool {
 	s.series = append(s.series, NewSeries(
 		s.mint,
 		s.maxt,
-		labels.NewLabelsWithLSS(s.labelSetSnapshot, ref.SeriesID),
+		labels.FromSerialized(s.labelSets.At(index)),
 		s.serializedData,
 		ref.ChunkRef,
 	))

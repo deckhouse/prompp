@@ -17,6 +17,7 @@ import (
 // [storage.SeriesSet] interface implementation.
 type AggrSeriesSet struct {
 	labelSetSnapshot *cppbridge.LabelSetSnapshot
+	labelSets        cppbridge.SerializedLabelSets
 	serializedData   *cppbridge.DataStorageSerializedData
 	mint             int64
 	maxt             int64
@@ -25,7 +26,7 @@ type AggrSeriesSet struct {
 	series []AggrSeries
 }
 
-// NewAggrSeriesSet creates a set that reads serialized series references on first use.
+// NewAggrSeriesSet creates a set that loads references and labels on its first [AggrSeriesSet.Next].
 func NewAggrSeriesSet(
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
 	serializedData *cppbridge.DataStorageSerializedData,
@@ -59,7 +60,8 @@ func (ss *AggrSeriesSet) Next() bool {
 	}
 
 	if ss.series == nil {
-		ss.refs = ss.serializedData.SeriesRefs()
+		ss.refs, ss.labelSets = ss.serializedData.SeriesRefsWithLabels(ss.labelSetSnapshot)
+		ss.labelSetSnapshot = nil
 		ss.series = make([]AggrSeries, 0, len(ss.refs))
 	}
 
@@ -70,7 +72,7 @@ func (ss *AggrSeriesSet) Next() bool {
 
 	ref := ss.refs[index]
 	ss.series = append(ss.series, NewAggrSeries(
-		labels.NewLabelsWithLSS(ss.labelSetSnapshot, ref.SeriesID),
+		labels.FromSerialized(ss.labelSets.At(index)),
 		ss.serializedData,
 		ss.mint,
 		ss.maxt,

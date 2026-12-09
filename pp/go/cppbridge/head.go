@@ -94,8 +94,21 @@ func NewChunkRecoder(
 	)
 }
 
-func NewSerializedChunkRecoder(serializedData *DataStorageSerializedData, timeInterval TimeInterval) *ChunkRecoder {
-	return initializeChunkRecoder(nil, nil, serializedData, seriesDataSerializedChunkRecoderCtor(serializedData, timeInterval))
+// NewSerializedChunkRecoder returns the recoder, its ordered series references, and their Go-owned packed labels.
+// The snapshot must be the one used to select the result's series. Keep the recoder alive while accessing the refs.
+func NewSerializedChunkRecoder(
+	serializedData *DataStorageSerializedData, snapshot *LabelSetSnapshot, timeInterval TimeInterval,
+) (*ChunkRecoder, []SeriesRef, SerializedLabelSets) {
+	pointer, refs, size := seriesDataSerializedChunkRecoderCtor(
+		serializedData.serializedData,
+		snapshot.pointer,
+		timeInterval,
+	)
+	runtime.KeepAlive(snapshot)
+	recoder := initializeChunkRecoder(nil, nil, serializedData, pointer)
+	batch := snapshot.serializeSeriesRefLabels(refs, size)
+
+	return recoder, refs, batch
 }
 
 func initializeChunkRecoder(
@@ -120,6 +133,8 @@ func initializeChunkRecoder(
 
 func (recoder *ChunkRecoder) RecodeNextChunk() RecodedChunk {
 	seriesDataChunkRecoderRecodeNextChunk(recoder.recoder, &recoder.recodedChunk)
+	runtime.KeepAlive(recoder)
+
 	return recoder.recodedChunk
 }
 
@@ -216,10 +231,24 @@ func NewDataStorageSerializedData(ds *DataStorage) *DataStorageSerializedData {
 
 // SeriesRefs returns a read-only native slice owned by sd. Keep sd alive until the last use of the slice.
 func (sd *DataStorageSerializedData) SeriesRefs() []SeriesRef {
-	refs := seriesDataSerializedDataSeriesRefs(sd.serializedData)
+	refs, _ := seriesDataSerializedDataSeriesRefs(sd.serializedData, 0)
 	runtime.KeepAlive(sd)
 
 	return refs
+}
+
+// SeriesRefsWithLabels returns [DataStorageSerializedData.SeriesRefs] and Go-owned labels in that order.
+// The snapshot must be the one used to select the result's series.
+func (sd *DataStorageSerializedData) SeriesRefsWithLabels(snapshot *LabelSetSnapshot) (
+	[]SeriesRef,
+	SerializedLabelSets,
+) {
+	refs, size := seriesDataSerializedDataSeriesRefs(sd.serializedData, snapshot.pointer)
+	batch := snapshot.serializeSeriesRefLabels(refs, size)
+	runtime.KeepAlive(snapshot)
+	runtime.KeepAlive(sd)
+
+	return refs, batch
 }
 
 // SeriesRef identifies a series and the first chunk of that series in the serialized result.

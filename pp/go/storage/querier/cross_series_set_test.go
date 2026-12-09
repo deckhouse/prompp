@@ -2,7 +2,6 @@ package querier_test
 
 import (
 	"math"
-	"runtime"
 	"testing"
 	"unsafe"
 
@@ -82,20 +81,23 @@ func (s *CrossSeriesSetSuite) query(
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.CrossSeriesSet{}
 	}
 
 	valueNotFoundTimestampValue := int64(0)
 	staleNaNSeries := querier.NewStaleNaNSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
-	ds.QueryStaleNaNSeries(
+	labelBytes := ds.QueryStaleNaNSeries(
+		snapshot,
 		lssQueryResult.IDs(),
 		uintptr(unsafe.Pointer(unsafe.SliceData(staleNaNSeries))), // #nosec G103 // it's meant to be that way
 	)
 
 	sNaNSS := querier.NewStaleNaNSeriesSet(
 		staleNaNSeries,
-		snapshot,
+		snapshot.SerializeSizedLabelSets(lssQueryResult.IDs(), labelBytes),
 		valueNotFoundTimestampValue,
 	)
 
@@ -108,9 +110,6 @@ func (s *CrossSeriesSetSuite) query(
 	nameIDs := make([]uint32, len(hints.Grouping))
 	lss.LabelNameToIDs(hints.Grouping, nameIDs)
 	seriesGroups := lss.GroupSeriesByLabelNames(lssQueryResult.IDs(), nameIDs)
-	// the ids are C-allocated and freed by the finalizer, keep the result alive across the cgo call
-	runtime.KeepAlive(lssQueryResult)
-
 	s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, dsQueryResult.Status)
 
 	aggSS := querier.NewCrossSeriesSet(

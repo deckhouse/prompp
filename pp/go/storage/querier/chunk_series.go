@@ -15,8 +15,10 @@ import (
 
 // ChunkSeriesSet contains a set of chunked series.
 type ChunkSeriesSet struct {
-	labelSetSnapshot *cppbridge.LabelSetSnapshot
-	chunkRecoder     *cppbridge.ChunkRecoder
+	labelSets    cppbridge.SerializedLabelSets
+	chunkRecoder *cppbridge.ChunkRecoder
+	seriesRefs   []cppbridge.SeriesRef
+	nextSeries   int
 
 	lastRecodedChunk *cppbridge.RecodedChunk
 	chunkSeries      *ChunkSeries
@@ -24,16 +26,18 @@ type ChunkSeriesSet struct {
 	recoderIsExhausted bool
 }
 
-// NewChunkSeriesSet init new [ChunkSeriesSet].
-// The series id is taken directly from the recoded chunks during iteration, so the
-// query result buffer does not need to be retained (see [cppbridge.LSSQueryResult.Close]).
+// NewChunkSeriesSet packs labels in the order of the serialized series, before the recoder trims chunks.
 func NewChunkSeriesSet(
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
-	chunkRecoder *cppbridge.ChunkRecoder,
+	serializedData *cppbridge.DataStorageSerializedData,
+	interval cppbridge.TimeInterval,
 ) *ChunkSeriesSet {
+	recoder, refs, batch := cppbridge.NewSerializedChunkRecoder(serializedData, labelSetSnapshot, interval)
+
 	return &ChunkSeriesSet{
-		labelSetSnapshot: labelSetSnapshot,
-		chunkRecoder:     chunkRecoder,
+		labelSets:    batch,
+		chunkRecoder: recoder,
+		seriesRefs:   refs,
 	}
 }
 
@@ -71,7 +75,7 @@ func (css *ChunkSeriesSet) Next() bool {
 	}
 
 	css.chunkSeries = &ChunkSeries{
-		labelSet: labels.NewLabelsWithLSS(css.labelSetSnapshot, seriesID),
+		labelSet: css.nextLabels(seriesID),
 		chunks:   seriesChunks,
 	}
 
@@ -101,6 +105,17 @@ func (css *ChunkSeriesSet) nextChunk() bool {
 	css.lastRecodedChunk = &lastRecodedChunk
 
 	return true
+}
+
+func (css *ChunkSeriesSet) nextLabels(id uint32) labels.Labels {
+	// The recoder may skip whole series, but preserves the serialized order.
+	index := css.nextSeries
+	for css.seriesRefs[index].SeriesID != id {
+		index++
+	}
+	css.nextSeries = index + 1
+
+	return labels.FromSerialized(css.labelSets.At(index))
 }
 
 //

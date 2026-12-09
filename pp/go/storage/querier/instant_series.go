@@ -22,25 +22,22 @@ func NewInstantSeriesSlice(size int, defaultTimestamp int64) []InstantSeries {
 	return seriesSlice
 }
 
-// InstantSeriesSet contains a instant set of series, allows to iterate over sorted, populated series.
+// InstantSeriesSet iterates over the populated slots of a shard's instant query.
 type InstantSeriesSet struct {
-	labelSetSnapshot            *cppbridge.LabelSetSnapshot
+	labelSets                   cppbridge.SerializedLabelSets
 	valueNotFoundTimestampValue int64
 	nextSeriesIndex             int
 	instantSeries               []InstantSeries
 }
 
-// NewInstantSeriesSet init new [InstantSeriesSet].
-// The series id is filled inline in each instantSeries by the C++ instant query (next to the
-// sample), so the query result buffer is not referenced here and can be released right after
-// the data storage query (see [cppbridge.LSSQueryResult.Close]).
+// NewInstantSeriesSet pairs the native sample slots with label sets in the same order.
 func NewInstantSeriesSet(
-	labelSetSnapshot *cppbridge.LabelSetSnapshot,
-	valueNotFoundTimestampValue int64,
 	instantSeries []InstantSeries,
+	labelSets cppbridge.SerializedLabelSets,
+	valueNotFoundTimestampValue int64,
 ) *InstantSeriesSet {
 	return &InstantSeriesSet{
-		labelSetSnapshot:            labelSetSnapshot,
+		labelSets:                   labelSets,
 		valueNotFoundTimestampValue: valueNotFoundTimestampValue,
 		instantSeries:               instantSeries,
 	}
@@ -58,23 +55,20 @@ func (*InstantSeriesSet) Err() error {
 
 // Next return true if exist there is a next series and false otherwise.
 func (ss *InstantSeriesSet) Next() bool {
-	for {
-		if ss.nextSeriesIndex >= len(ss.instantSeries) {
-			return false
+	for index := ss.nextSeriesIndex; index < len(ss.instantSeries); index++ {
+		ss.nextSeriesIndex = index + 1
+		series := &ss.instantSeries[index]
+
+		if series.Timestamp == ss.valueNotFoundTimestampValue {
+			continue
 		}
 
-		if ss.instantSeries[ss.nextSeriesIndex].Timestamp != ss.valueNotFoundTimestampValue {
-			break
-		}
+		series.LabelSet = labels.FromSerialized(ss.labelSets.At(index))
 
-		ss.nextSeriesIndex++
+		return true
 	}
 
-	series := &ss.instantSeries[ss.nextSeriesIndex]
-	series.LabelSet = labels.NewLabelsWithLSS(ss.labelSetSnapshot, series.SeriesID)
-
-	ss.nextSeriesIndex++
-	return true
+	return false
 }
 
 // Warnings a collection of warnings for the whole set.

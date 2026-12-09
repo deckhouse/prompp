@@ -384,12 +384,15 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 				return nil
 			}
 
+			snapshot := snapshots[shardID]
+			ids := lssQueryResult.IDs()
 			instantSeries := NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
 			start := slots.Start()
 			result := s.DataStorage().InstantQuery(
+				snapshot,
 				maxt,
-				lssQueryResult.IDs(),
+				ids,
 				uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 // it's meant to be that way
 			)
 			slots.Since(shardID, slotDataStorageQuery, start)
@@ -399,9 +402,9 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 			}
 
 			seriesSets[shardID] = NewInstantSeriesSet(
-				snapshots[shardID],
-				valueNotFoundTimestampValue,
 				instantSeries,
+				snapshot.SerializeSizedLabelSets(ids, result.LabelBytes),
+				valueNotFoundTimestampValue,
 			)
 
 			return nil
@@ -567,13 +570,16 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	sortSeries bool,
 	mint, maxt int64,
 ) storage.SeriesSet {
-	staleNaNSeries := make([][]StaleNaNSeries, len(lssQueryResults))
-	for i := range staleNaNSeries {
+	staleNaNResults := make([]struct {
+		series     []StaleNaNSeries
+		labelBytes uint64
+	}, len(lssQueryResults))
+	for i := range staleNaNResults {
 		if lssQueryResults[i] == nil {
 			continue
 		}
 
-		staleNaNSeries[i] = NewStaleNaNSeriesSlice(lssQueryResults[i].Len(), DefaultNotFoundTimestampValue)
+		staleNaNResults[i].series = NewStaleNaNSeriesSlice(lssQueryResults[i].Len(), DefaultNotFoundTimestampValue)
 	}
 
 	tds := q.head.CreateTask(
@@ -585,9 +591,11 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 				return nil
 			}
 
-			shard.DataStorage().QueryStaleNaNSeries(
+			result := &staleNaNResults[shardID]
+			result.labelBytes = shard.DataStorage().QueryStaleNaNSeries(
+				snapshots[shardID],
 				res.IDs(),
-				uintptr(unsafe.Pointer(unsafe.SliceData(staleNaNSeries[shardID]))), // #nosec G103 // it's safe to use
+				uintptr(unsafe.Pointer(unsafe.SliceData(result.series))), // #nosec G103 -- native series slots.
 			)
 
 			return nil
@@ -630,9 +638,11 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 			continue
 		}
 
+		result := staleNaNResults[shardID]
+		labelSets := snapshots[shardID].SerializeSizedLabelSets(lssQueryResults[shardID].IDs(), result.labelBytes)
 		sNaNSeriesSets[shardID] = NewStaleNaNSeriesSet(
-			staleNaNSeries[shardID],
-			snapshots[shardID],
+			result.series,
+			labelSets,
 			DefaultNotFoundTimestampValue,
 		)
 
@@ -1079,8 +1089,8 @@ func closeLSSQueryResults(lssQueryResults []*cppbridge.LSSQueryResult) {
 	}
 }
 
-// queryLss fills snapshots and LSS results and registers every buffer and task before using them.
-// With sortSeries the matched ids of every shard are ordered by labels; otherwise the C++ sort is skipped.
+// queryLss fills snapshots and LSS results, including the total serialized label size for each shard.
+// With sortSeries the matched IDs of every shard are ordered by labels; otherwise the C++ sort is skipped.
 //
 //revive:disable-next-line:cyclomatic but readable.
 //revive:disable-next-line:function-length long but readable.
@@ -1142,6 +1152,7 @@ func queryLss[
 		}
 
 		lssQueryResult := snapshots[shardID].Query(selector, sortSeries)
+
 		switch lssQueryResult.Status() {
 		case cppbridge.LSSQueryStatusMatch:
 			resources.lssQueryResults[shardID] = lssQueryResult

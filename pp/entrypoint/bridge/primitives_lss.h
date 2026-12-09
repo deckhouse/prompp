@@ -93,17 +93,29 @@ void prompp_primitives_lss_query_selector(void* args, void* res);
  * @brief query selector from lss for label matchers
  *
  * @param args {
- *     snapshot uintptr // pointer to snapshot
- *     selector uintptr // pointer to constructed selector
+ *     snapshot     uintptr // pointer to snapshot
+ *     selector     uintptr // pointer to constructed selector
+ *     sort_series  bool    // order matches by label set instead of series id
  * }
  *
  * @param res {
- *     matches           []uint32 // matched series ids
- *     label_set_lengths []uint16 // slice of series label set length
- *     status            uint32   // query status
+ *     matches []uint32 // matched series ids
+ *     status  uint32   // query status
  * }
  */
 void prompp_primitives_snapshot_query(void* args, void* res);
+
+/**
+ * @brief serialize matched label sets into caller-owned buffers in id order
+ *
+ * @param args {
+ *     snapshot uintptr  // snapshot used to calculate the serialized size
+ *     ids      []uint32 // matched series ids in query order
+ *     data     []byte   // exact serialized size for ids
+ *     offsets  []uint64 // len(ids) + 1 byte offsets; last offset is len(data)
+ * }
+ */
+void prompp_primitives_snapshot_serialize_label_sets(void* args);
 
 /**
  * @brief group series by label name ids
@@ -133,9 +145,9 @@ void prompp_primitives_group_series_by_label_names_result_free(void* args);
  * @brief free label set matches returned by prompp_primitives_snapshot_query
  *
  * @param args {
- *     matches           []uint32 // matched series ids
- *     label_set_lengths []uint16 // slice of series label set length
- *     status            uint32   // query status
+ *     matches     []uint32 // matched series ids
+ *     label_bytes uint64   // total serialized size in bytes
+ *     status      uint32   // query status
  * }
  */
 void prompp_primitives_lss_query_result_free(void* args);

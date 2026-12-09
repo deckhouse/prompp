@@ -1,6 +1,8 @@
 #include "primitives_lss.h"
 
+#include <algorithm>
 #include <limits>
+#include <string_view>
 
 #include "bare_bones/bitset.h"
 #include "bare_bones/vector.h"
@@ -11,6 +13,7 @@
 #include "series_index/querier/label_values_querier.h"
 #include "series_index/querier/series_operations.h"
 #include "series_index/queryable_encoding_bimap.h"
+#include "snapshot_label_serialization.hpp"
 
 using GoLabelMatchers = PromPP::Primitives::Go::SliceView<PromPP::Prometheus::LabelMatcherTrait<PromPP::Primitives::Go::String>>;
 using GoSliceOfString = PromPP::Primitives::Go::Slice<PromPP::Primitives::Go::String>;
@@ -105,7 +108,6 @@ extern "C" void prompp_primitives_lss_find_or_emplace_builder(void* args, void* 
 
 struct LssQueryResult {
   PromPP::Primitives::Go::Slice<uint32_t> matches;
-  PromPP::Primitives::Go::Slice<uint16_t> label_set_lengths;
   uint32_t status;
 };
 
@@ -142,11 +144,6 @@ extern "C" void prompp_primitives_snapshot_query(void* args, void* res) {
     SelectorPtr selector;
     bool sort_series;
   };
-  struct Result {
-    PromPP::Primitives::Go::Slice<uint32_t> matches;
-    PromPP::Primitives::Go::Slice<uint16_t> label_set_lengths{};
-    uint32_t status;
-  };
 
   const auto in = static_cast<Arguments*>(args);
   auto& snapshot_variant = *in->snapshot;
@@ -156,17 +153,28 @@ extern "C" void prompp_primitives_snapshot_query(void* args, void* res) {
     std::visit([&query_result](const auto& snapshot) { snapshot.sorting_index().sort(query_result.series_ids); }, snapshot_variant);
   }
 
-  const auto out = new (res) Result{
+  new (res) LssQueryResult{
       .matches = std::move(query_result.series_ids),
       .status = static_cast<uint32_t>(query_result.status),
   };
-  out->label_set_lengths.reserve(out->matches.size());
+}
+
+extern "C" void prompp_primitives_snapshot_serialize_label_sets(void* args) {
+  using PromPP::Primitives::Go::SliceView;
+
+  struct Arguments {
+    SnapshotLSSVariantPtr snapshot;
+    SliceView<const uint32_t> ids;
+    SliceView<uint8_t> data;
+    SliceView<uint64_t> offsets;
+  };
+
+  auto* in = static_cast<Arguments*>(args);
   std::visit(
-      [&out](const auto& snapshot) {
-        std::ranges::transform(out->matches, std::back_inserter(out->label_set_lengths),
-                               [&snapshot](const auto ls_id) PROMPP(lambda_inline) { return static_cast<uint16_t>(snapshot[ls_id].size()); });
+      [in](const auto& snapshot) {
+        entrypoint::snapshot_label_serialization::write(snapshot, in->ids, {in->data.data(), in->data.size()}, {in->offsets.data(), in->offsets.size()});
       },
-      snapshot_variant);
+      *in->snapshot);
 }
 
 struct GroupSeriesByLabelNamesResult {

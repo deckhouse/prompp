@@ -68,26 +68,34 @@ func BenchmarkChunkSeriesLifecycle(b *testing.B) {
 	for _, count := range []int{1, 2, 16, 128} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {
 			lss := cppbridge.NewQueryableLssStorage()
-			lss.FindOrEmplace(model.NewLabelSetBuilder().Set(labels.MetricName, "chunk_series_benchmark").Build())
+			const metric = "chunk_series_benchmark"
+			id := lss.FindOrEmplace(model.NewLabelSetBuilder().Set(labels.MetricName, metric).Build()).LabelSetID
 			dataStorage := cppbridge.NewDataStorage(false, false)
 			sampleCount := count * cppbridge.MaxPointsInChunk
 
 			for i := range sampleCount {
-				dataStorage.Encode(0, int64(i)*15_000, float64(i%17))
+				dataStorage.Encode(id, int64(i)*15_000, float64(i%17))
 			}
 
+			selector, status := lss.QuerySelector([]model.LabelMatcher{
+				{Name: labels.MetricName, Value: metric, MatcherType: model.MatcherTypeExactMatch},
+			})
+			require.Equal(b, cppbridge.LSSQueryStatusMatch, status)
+
 			snapshot := lss.CreateLabelSetSnapshot()
+			labelQuery := snapshot.Query(selector, true)
+			defer labelQuery.Close()
+			require.Equal(b, cppbridge.LSSQueryStatusMatch, labelQuery.Status())
+
 			interval := cppbridge.TimeInterval{MinT: 0, MaxT: int64(sampleCount) * 15_000}
 			query := dataStorage.Query(cppbridge.DataStorageQuery{
 				StartTimestampMs: interval.MinT,
 				EndTimestampMs:   interval.MaxT,
-				LabelSetIDs:      []uint32{0},
+				LabelSetIDs:      labelQuery.IDs(),
 			}, cppbridge.NoDownsampling, unsafe.Pointer(&storage.SelectHints{}))
 			require.Equal(b, cppbridge.DataStorageQueryStatusSuccess, query.Status)
 			newSet := func() *ChunkSeriesSet {
-				recoder := cppbridge.NewSerializedChunkRecoder(query.SerializedData, interval)
-
-				return NewChunkSeriesSet(snapshot, recoder)
+				return NewChunkSeriesSet(snapshot, query.SerializedData, interval)
 			}
 			set := newSet()
 			require.True(b, set.Next())

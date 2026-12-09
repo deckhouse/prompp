@@ -3,9 +3,11 @@
 package cppbridge_test
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
+	commonmodel "github.com/prometheus/common/model"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -13,6 +15,10 @@ import (
 	"github.com/prometheus/prometheus/pp/go/model"
 )
 
+// serializationMetricName is the metric selected by the batch serialization tests.
+const serializationMetricName = "metric"
+
+// LabelSetSnapshotSerializeSuite checks native batches against the Prometheus label encoder.
 type LabelSetSnapshotSerializeSuite struct {
 	suite.Suite
 	lss *cppbridge.LabelSetStorage
@@ -26,70 +32,104 @@ func (s *LabelSetSnapshotSerializeSuite) SetupTest() {
 	s.lss = cppbridge.NewQueryableLssStorage()
 }
 
-func labelsFromRangeLabelSet(snapshot *cppbridge.LabelSetSnapshot, lsID uint32) labels.Labels {
-	builder := labels.NewScratchBuilder(10)
-	_ = snapshot.RangeLabelSet(lsID, func(l cppbridge.Label) error {
-		builder.Add(l.Name, l.Value)
-		return nil
+func (s *LabelSetSnapshotSerializeSuite) TestNoMatches() {
+	// Arrange
+	s.lss.FindOrEmplace(model.LabelSetFromMap(map[string]string{labels.MetricName: serializationMetricName}))
+	s.lss.FindOrEmplace(model.LabelSetFromMap(map[string]string{commonmodel.JobLabel: "other"}))
+	selector, status := s.lss.QuerySelector([]model.LabelMatcher{
+		{Name: labels.MetricName, Value: serializationMetricName, MatcherType: model.MatcherTypeExactMatch},
+		{Name: commonmodel.JobLabel, Value: "other", MatcherType: model.MatcherTypeExactMatch},
 	})
-	return builder.Labels()
+	s.Require().Equal(cppbridge.LSSQueryStatusMatch, status)
+	snapshot := s.lss.CreateLabelSetSnapshot()
+
+	// Act
+	result := snapshot.Query(selector, false)
+	defer result.Close()
+
+	batch := snapshot.SerializeSizedLabelSets(result.IDs(), 0)
+
+	// Assert
+	s.Equal(cppbridge.LSSQueryStatusNoMatch, result.Status())
+	s.Zero(batch.Len())
 }
 
-func (s *LabelSetSnapshotSerializeSuite) TestMatchesScratchBuilder() {
+func (s *LabelSetSnapshotSerializeSuite) TestSeriesOrder() {
 	// Arrange
-	lsMap := map[string]string{
-		"__name__": "metric",
-		"job":      "prometheus",
-		"instance": "localhost:9090",
+	labelSets := []map[string]string{
+		{labels.MetricName: serializationMetricName, commonmodel.InstanceLabel: "z"},
+		{labels.MetricName: serializationMetricName, commonmodel.InstanceLabel: "a", "value": strings.Repeat("x", 1<<16)},
+		{labels.MetricName: serializationMetricName, commonmodel.InstanceLabel: "m", "value": strings.Repeat("y", 200)},
+	}
+	ids := make([]uint32, len(labelSets))
+	expected := make(map[uint32]string, len(labelSets))
+	var size uint64
+
+	for i, labelSet := range labelSets {
+		id := s.lss.FindOrEmplace(model.LabelSetFromMap(labelSet)).LabelSetID
+		ids[i] = id
+		expected[id] = string(labels.FromMap(labelSet).Bytes(nil))
+		size += uint64(len(expected[id]))
 	}
 
-	lsID := s.lss.FindOrEmplace(model.LabelSetFromMap(lsMap)).LabelSetID
 	snapshot := s.lss.CreateLabelSetSnapshot()
 
-	expected := labelsFromRangeLabelSet(snapshot, lsID)
+	for _, tc := range []struct {
+		name        string
+		sortSeries  bool
+		expectedIDs []uint32
+	}{
+		{name: "series id order", expectedIDs: ids},
+		{name: "label order", sortSeries: true, expectedIDs: []uint32{ids[1], ids[2], ids[0]}},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			selector, status := s.lss.QuerySelector([]model.LabelMatcher{
+				{Name: labels.MetricName, Value: serializationMetricName, MatcherType: model.MatcherTypeExactMatch},
+			})
+			s.Require().Equal(cppbridge.LSSQueryStatusMatch, status)
 
-	// Act
-	serialized := snapshot.Serialize(lsID)
+			// Act
+			result := snapshot.Query(selector, tc.sortSeries)
+			defer result.Close()
 
-	// Assert
-	s.Equal(expected.Bytes(nil), []byte(serialized))
+			batch := snapshot.SerializeSizedLabelSets(result.IDs(), size)
+
+			// Assert
+			s.Require().Equal(cppbridge.LSSQueryStatusMatch, result.Status())
+			s.Require().Equal(tc.expectedIDs, result.IDs())
+			s.Require().Equal(len(tc.expectedIDs), batch.Len())
+
+			for i, id := range tc.expectedIDs {
+				s.Equal(expected[id], batch.At(i))
+			}
+		})
+	}
 }
 
-func (s *LabelSetSnapshotSerializeSuite) TestLongLabelValueUsesMultiByteVarint() {
+func (s *LabelSetSnapshotSerializeSuite) TestSingleMatchSurvivesQueryClose() {
 	// Arrange
-	longValue := strings.Repeat("x", 200)
-	lsID := s.lss.FindOrEmplace(
-		model.NewLabelSetBuilder().Set("__name__", "metric").Set("key", longValue).Build(),
-	).LabelSetID
+	labelSet := map[string]string{
+		labels.MetricName:         serializationMetricName,
+		commonmodel.InstanceLabel: "東京",
+		commonmodel.JobLabel:      "",
+	}
+	s.lss.FindOrEmplace(model.LabelSetFromMap(labelSet))
+	selector, status := s.lss.QuerySelector([]model.LabelMatcher{
+		{Name: labels.MetricName, Value: serializationMetricName, MatcherType: model.MatcherTypeExactMatch},
+	})
+	s.Require().Equal(cppbridge.LSSQueryStatusMatch, status)
 	snapshot := s.lss.CreateLabelSetSnapshot()
 
-	expected := labelsFromRangeLabelSet(snapshot, lsID)
-
 	// Act
-	serialized := snapshot.Serialize(lsID)
+	expected := string(labels.FromMap(labelSet).Bytes(nil))
+	result := snapshot.Query(selector, false)
+	batch := snapshot.SerializeSizedLabelSets(result.IDs(), uint64(len(expected)))
+	result.Close()
+	s.Require().Equal(1, batch.Len())
+	got := batch.At(0)
+	runtime.GC()
 
 	// Assert
-	s.Equal(expected.Bytes(nil), []byte(serialized))
-}
-
-func (s *LabelSetSnapshotSerializeSuite) TestMultipleLabelSets() {
-	// Arrange
-	lsId1 := s.lss.FindOrEmplace(
-		model.NewLabelSetBuilder().Set("__name__", "first").Set("env", "prod").Build(),
-	).LabelSetID
-	lsId2 := s.lss.FindOrEmplace(
-		model.NewLabelSetBuilder().Set("__name__", "second").Set("env", "dev").Build(),
-	).LabelSetID
-	snapshot := s.lss.CreateLabelSetSnapshot()
-
-	expected1 := labelsFromRangeLabelSet(snapshot, lsId1)
-	expected2 := labelsFromRangeLabelSet(snapshot, lsId2)
-
-	// Act
-	serialized1 := snapshot.Serialize(lsId1)
-	serialized2 := snapshot.Serialize(lsId2)
-
-	// Assert
-	s.Equal(expected1.Bytes(nil), []byte(serialized1))
-	s.Equal(expected2.Bytes(nil), []byte(serialized2))
+	s.Equal(expected, got)
 }

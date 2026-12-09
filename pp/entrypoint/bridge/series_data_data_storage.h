@@ -139,6 +139,7 @@ void prompp_series_data_data_storage_query_v2(void* args, void* res);
  *
  * @param args {
  *     serializedData uintptr // pointer to serialized data.
+ *     snapshot       uintptr // optional snapshot for calculating packed label size
  * }
  *
  * @param res {
@@ -147,9 +148,22 @@ void prompp_series_data_data_storage_query_v2(void* args, void* res);
  *         chunk_ref uint32 // index of the first serialized chunk
  *     } // read-only native array, valid until serializedData is destroyed; nil if empty
  *     size uintptr // number of entries
+ *     label_bytes uint64 // exact packed size for refs, or zero without a snapshot
  * }
  */
 void prompp_series_data_serialized_data_series_refs(void* args, void* res);
+
+/**
+ * @brief Write packed labels in series reference order into caller-owned buffers.
+ *
+ * @param args {
+ *     snapshot uintptr     // snapshot used to size the packed labels
+ *     refs     []SeriesRef // references returned by the serialized data query
+ *     data     []byte      // len(data) is the previously calculated byte size
+ *     offsets  []uint64    // len(refs) + 1 offsets; last offset is len(data)
+ * }
+ */
+void prompp_series_data_serialize_series_ref_labels(void* args);
 
 /**
  * @brief Destroy serialized data object.
@@ -162,32 +176,36 @@ void prompp_series_data_serialized_data_series_refs(void* args, void* res);
 void prompp_series_data_serialized_data_dtor(void* args);
 
 /**
- * @brief return instant series at given timestamp for label sets.
+ * @brief Query instant samples and calculate the packed label size in input ID order.
  *
  * @param args {
  *        dataStorage uintptr      // pointer to constructed data storage
  *        labelSetIDs []uint32     // series ids
  *        timestamp   int64        // timestamp
  *        samples     uintptr      // pointer to samples data
+ *        snapshot    uintptr      // snapshot associated with labelSetIDs
  * }
  * @param res {
  *     InstantQuerier uintptr // pointer to constructed Querier if data loading is needed
  *     Status uint8           // status of a query (0 - Success, 1 - Data loading is needed)
+ *     labelBytes uint64      // exact packed size for all labelSetIDs, including deferred slots
  * }
  */
 void prompp_series_data_data_storage_instant_query(void* args, void* res);
 
 /**
- * @brief Fill stalenan series (first sample timestamp + series id) per series id.
+ * @brief Fill stalenan series in input ID order and calculate the packed label size.
  *
  * @param args {
  *        dataStorage uintptr  // pointer to constructed data storage
  *        seriesIds   []uint32 // series ids
  *        series      uintptr  // pointer to []querier.StaleNaNSeries (same length as seriesIds);
  *                             // timestamp and seriesID fields are filled from storage
+ *        snapshot    uintptr  // snapshot associated with seriesIds
  * }
+ * @param res uint64 // exact packed size for all seriesIds, including slots without samples
  */
-void prompp_series_data_data_storage_query_stalenan_series(void* args);
+void prompp_series_data_data_storage_query_stalenan_series(void* args, void* res);
 
 /**
  * @brief finishes all Queriers after data load.
@@ -227,17 +245,21 @@ void prompp_series_data_data_storage_dtor(void* args);
 void prompp_series_data_chunk_recoder_ctor(void* args, void* res);
 
 /**
- * @brief Construct a new ChunkRecoder object to recode all serialized chunks (new model)
+ * @brief Construct a recoder for serialized chunks and size their packed labels.
  *
  * @param args {
- *     serializedData *uintptr // pointer to serialized data
+ *     serializedData uintptr // pointer to serialized data
  *     time_interval struct { // closed interval [min, max]
  *        min int64
  *        max int64
  *     }
+ *     snapshot uintptr // snapshot associated with the serialized series
  * }
  * @param res {
  *     chunk_recoder uintptr // pointer to chunk recoder
+ *     refs          *SeriesRef // read-only native array owned by serializedData
+ *     size          uintptr    // number of refs
+ *     label_bytes   uint64     // exact packed size for refs
  * }
  */
 void prompp_series_data_serialized_chunk_recoder_ctor(void* args, void* res);
