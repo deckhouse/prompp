@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 )
 
@@ -207,18 +208,39 @@ func (noopFlagConfig) DisableBlockManagerStorage() {}
 // EnableNewUI implements FlagConfig.
 func (noopFlagConfig) EnableNewUI() {}
 
+// SetAutoSharding implements [FlagConfig].
+func (noopFlagConfig) SetAutoSharding(autosharding.Config) {}
+
+// SetHeadInitialShards implements [FlagConfig].
+func (noopFlagConfig) SetHeadInitialShards(uint16) {}
+
+// SetHeadShardPin implements [FlagConfig].
+func (noopFlagConfig) SetHeadShardPin(uint16) {}
+
 // SetLabelReplaceCacheSize implements FlagConfig.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}
 
 // SetLabelReplaceRegexCacheSize implements FlagConfig.
 func (noopFlagConfig) SetLabelReplaceRegexCacheSize(int) {}
 
-// recordingFlagConfig implements [FlagConfig] and records applied cache sizes.
+// recordingFlagConfig implements [FlagConfig] and records applied server settings.
 type recordingFlagConfig struct {
 	noopFlagConfig
 
 	labelReplaceCacheSize      int
 	labelReplaceRegexCacheSize int
+	headInitialShards          uint16
+	headShardPin               uint16
+}
+
+// SetHeadInitialShards implements [FlagConfig].
+func (c *recordingFlagConfig) SetHeadInitialShards(shards uint16) {
+	c.headInitialShards = shards
+}
+
+// SetHeadShardPin implements [FlagConfig].
+func (c *recordingFlagConfig) SetHeadShardPin(shards uint16) {
+	c.headShardPin = shards
 }
 
 // SetLabelReplaceCacheSize implements FlagConfig.
@@ -229,6 +251,37 @@ func (c *recordingFlagConfig) SetLabelReplaceCacheSize(size int) {
 // SetLabelReplaceRegexCacheSize implements FlagConfig.
 func (c *recordingFlagConfig) SetLabelReplaceRegexCacheSize(size int) {
 	c.labelReplaceRegexCacheSize = size
+}
+
+func TestHeadShardFeatures(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		pin     uint16
+		initial uint16
+	}{
+		{name: "both absent"},
+		{name: "legacy pin", raw: headShardPinKey + "=+1", pin: 1},
+		{name: "initial only", raw: headInitialShardsKey + "=3", initial: 3},
+		{name: "both valid", raw: headShardPinKey + "=1," + headInitialShardsKey + "=3", pin: 1, initial: 3},
+		{name: "invalid pin does not drop seed", raw: headShardPinKey + "=0," + headInitialShardsKey + "=3", initial: 3},
+		{name: "invalid seed does not drop pin", raw: headShardPinKey + "=1," + headInitialShardsKey + "=65536", pin: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			t.Setenv(featuresEnv, tc.raw)
+			cfg := new(recordingFlagConfig)
+
+			// Act
+			ReadPromPPFeatures(log.NewNopLogger(), cfg, nil)
+
+			// Assert
+			require.Equal(t, tc.pin, cfg.headShardPin)
+			require.Equal(t, tc.initial, cfg.headInitialShards)
+		})
+	}
 }
 
 type LabelReplaceCacheSizeSuite struct {

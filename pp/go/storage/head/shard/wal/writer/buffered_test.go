@@ -40,7 +40,8 @@ func (s *BufferedSuite) TestWriteFlushSync() {
 	shardID := uint16(1)
 	wrBuf, err := writer.NewBuffered(shardID, sfile, writer.WriteSegment[*mock.EncodedSegmentV2Mock], swn, sm)
 	s.Require().NoError(err)
-	s.Equal(int64(0), wrBuf.CurrentSize())
+	size := wrBuf.SizeCounter()
+	s.Zero(size.Bytes())
 
 	segment, expectedSegment := s.genSegment()
 
@@ -50,7 +51,7 @@ func (s *BufferedSuite) TestWriteFlushSync() {
 
 	err = wrBuf.Flush()
 	s.Require().NoError(err)
-	s.Equal(int64(len(expectedSegment)), wrBuf.CurrentSize())
+	s.Equal(int64(len(expectedSegment)), size.Bytes())
 	s.Equal(expectedSegment, actual.Bytes())
 
 	err = wrBuf.Sync()
@@ -89,7 +90,7 @@ func (s *BufferedSuite) TestDoubleWriteAndFlush() {
 	shardID := uint16(1)
 	wrBuf, err := writer.NewBuffered(shardID, sfile, writer.WriteSegment[*mock.EncodedSegmentV2Mock], swn, sm)
 	s.Require().NoError(err)
-	s.Equal(int64(0), wrBuf.CurrentSize())
+	s.Zero(wrBuf.SizeCounter().Bytes())
 
 	segment, expectedSegment := s.genSegment()
 	expectedLen := len(expectedSegment)
@@ -100,7 +101,7 @@ func (s *BufferedSuite) TestDoubleWriteAndFlush() {
 
 	err = wrBuf.Flush()
 	s.Require().NoError(err)
-	s.Equal(int64(expectedLen), wrBuf.CurrentSize())
+	s.Equal(int64(expectedLen), wrBuf.SizeCounter().Bytes())
 	s.Equal(expectedSegment, actual.Bytes())
 
 	actual.Reset()
@@ -111,7 +112,7 @@ func (s *BufferedSuite) TestDoubleWriteAndFlush() {
 
 	err = wrBuf.Flush()
 	s.Require().NoError(err)
-	s.Equal(int64(len(expectedSegment)+expectedLen), wrBuf.CurrentSize())
+	s.Equal(int64(len(expectedSegment)+expectedLen), wrBuf.SizeCounter().Bytes())
 	s.Equal(expectedSegment, actual.Bytes())
 
 	err = wrBuf.Sync()
@@ -155,7 +156,7 @@ func (s *BufferedSuite) TestBuffered() {
 	shardID := uint16(1)
 	wrBuf, err := writer.NewBuffered(shardID, sfile, writer.WriteSegment[*mock.EncodedSegmentV2Mock], swn, sm)
 	s.Require().NoError(err)
-	s.Equal(int64(0), wrBuf.CurrentSize())
+	s.Zero(wrBuf.SizeCounter().Bytes())
 
 	expectedSegments := []byte{}
 	expectedSize := 0
@@ -170,7 +171,7 @@ func (s *BufferedSuite) TestBuffered() {
 
 	err = wrBuf.Flush()
 	s.Require().NoError(err)
-	s.Equal(int64(expectedSize), wrBuf.CurrentSize())
+	s.Equal(int64(expectedSize), wrBuf.SizeCounter().Bytes())
 	s.Equal(expectedSegments, actual.Bytes())
 	s.Empty(swn.NotifySegmentIsWrittenCalls())
 	s.Len(swn.NotifySegmentWriteCalls(), 10)
@@ -233,7 +234,7 @@ func (s *BufferedSuite) TestSyncError() {
 	shardID := uint16(0)
 	wrBuf, err := writer.NewBuffered(shardID, sfile, writer.WriteSegment[*mock.EncodedSegmentV2Mock], swn, sm)
 	s.Require().NoError(err)
-	s.Equal(int64(0), wrBuf.CurrentSize())
+	s.Zero(wrBuf.SizeCounter().Bytes())
 
 	segment, expectedSegment := s.genSegment()
 
@@ -243,7 +244,7 @@ func (s *BufferedSuite) TestSyncError() {
 
 	err = wrBuf.Flush()
 	s.Require().NoError(err)
-	s.Equal(int64(len(expectedSegment)), wrBuf.CurrentSize())
+	s.Equal(int64(len(expectedSegment)), wrBuf.SizeCounter().Bytes())
 	s.Equal(expectedSegment, actual.Bytes())
 
 	err = wrBuf.Sync()
@@ -287,7 +288,7 @@ func (s *BufferedSuite) TestWriteToBufferWithError() {
 	shardID := uint16(1)
 	wrBuf, err := writer.NewBuffered(shardID, sfile, writeSegment, swn, sm)
 	s.Require().NoError(err)
-	s.Equal(int64(0), wrBuf.CurrentSize())
+	s.Zero(wrBuf.SizeCounter().Bytes())
 
 	expectedSegments := []byte{}
 	expectedSize := 0
@@ -305,7 +306,7 @@ func (s *BufferedSuite) TestWriteToBufferWithError() {
 
 	err = wrBuf.Flush()
 	s.Require().NoError(err)
-	s.Equal(int64(expectedSize), wrBuf.CurrentSize())
+	s.Equal(int64(expectedSize), wrBuf.SizeCounter().Bytes())
 	s.Equal(expectedSegments, actual.Bytes())
 	s.Empty(swn.NotifySegmentIsWrittenCalls())
 
@@ -336,12 +337,16 @@ func (s *BufferedSuite) TestFlushWithError() {
 
 	scount := 0
 	sfile.WriteFunc = func(p []byte) (int, error) {
-		if scount == 4 || scount == 5 {
-			scount++
-			return 0, errors.New("some error")
+		defer func() { scount++ }()
+		if scount == 4 {
+			// Write a prefix before failing; the retry must count only the remaining bytes.
+			n, err := actual.Write(p[:1])
+			return n, errors.Join(err, errors.New("partial write"))
 		}
 
-		scount++
+		if scount == 5 {
+			return 0, errors.New("retry failed")
+		}
 
 		return actual.Write(p)
 	}
@@ -360,7 +365,7 @@ func (s *BufferedSuite) TestFlushWithError() {
 	shardID := uint16(1)
 	wrBuf, err := writer.NewBuffered(shardID, sfile, writer.WriteSegment[*mock.EncodedSegmentV2Mock], swn, sm)
 	s.Require().NoError(err)
-	s.Equal(int64(0), wrBuf.CurrentSize())
+	s.Zero(wrBuf.SizeCounter().Bytes())
 
 	expectedSegments := []byte{}
 	expectedSize := 0
@@ -375,13 +380,14 @@ func (s *BufferedSuite) TestFlushWithError() {
 
 	err = wrBuf.Flush()
 	s.Require().Error(err)
+	s.Equal(int64(actual.Len()), wrBuf.SizeCounter().Bytes())
 
 	err = wrBuf.Flush()
 	s.Require().Error(err)
 
 	err = wrBuf.Flush()
 	s.Require().NoError(err)
-	s.Equal(int64(expectedSize), wrBuf.CurrentSize())
+	s.Equal(int64(expectedSize), wrBuf.SizeCounter().Bytes())
 	s.Equal(expectedSegments, actual.Bytes())
 	s.Empty(swn.NotifySegmentIsWrittenCalls())
 

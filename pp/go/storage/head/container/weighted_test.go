@@ -36,7 +36,7 @@ func (s *WeightedSuite) TestReplace() {
 	newHead := &testHead{c: 3}
 	c := container.NewWeighted(expectedHead, 0)
 
-	err := c.Replace(baseCtx, newHead)
+	err := c.ReplaceWith(baseCtx, newHead, commitReplacement)
 	s.Require().NoError(err)
 
 	actualHead := c.Get()
@@ -54,7 +54,7 @@ func (s *WeightedSuite) TestReplaceError() {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := c.Replace(ctx, newHead)
+	err := c.ReplaceWith(ctx, newHead, commitReplacement)
 	s.Error(err)
 }
 
@@ -79,7 +79,7 @@ func (s *WeightedSuite) TestWithError() {
 	expectedHead := &testHead{c: 1}
 	c := container.NewWeighted(expectedHead, 1)
 
-	synctest.Test(s.T(), func(t *testing.T) {
+	synctest.Test(s.T(), func(*testing.T) {
 		ctx, cancel := context.WithCancel(baseCtx)
 
 		blockForever := make(chan struct{})
@@ -119,7 +119,7 @@ func (s *WeightedSuite) TestClose() {
 	s.Require().NotNil(actualHead)
 	s.Equal(expectedHead.c, actualHead.c)
 
-	err = c.Replace(baseCtx, &testHead{c: 3})
+	err = c.ReplaceWith(baseCtx, &testHead{c: 3}, commitReplacement)
 	s.Require().ErrorIs(err, locker.ErrSemaphoreClosed)
 
 	err = c.With(baseCtx, func(h *testHead) error {
@@ -144,4 +144,11 @@ type testHead struct {
 // Concurrency implementation [container.Head].
 func (h *testHead) Concurrency() int64 {
 	return h.c
+}
+
+// commitReplacement publishes under the admission lock without an additional guard.
+func commitReplacement(_ *testHead, replace func()) error {
+	replace()
+
+	return nil
 }

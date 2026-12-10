@@ -67,6 +67,29 @@ extern "C" void prompp_wal_hashdex_dtor(void* args) {
   delete in->hashdex;
 }
 
+extern "C" void prompp_wal_hashdex_input_size(void* args, void* res) {
+  struct Arguments {
+    const HashdexVariant* hashdex;
+  };
+  struct Result {
+    uint32_t series;
+    uint32_t samples;
+  };
+
+  const auto in = static_cast<const Arguments*>(args);
+  const auto size = std::visit(
+      [](const auto& hashdex) -> Result {
+        const auto series = static_cast<uint32_t>(hashdex.floats().size());
+        if constexpr (requires { hashdex.samples_count(); }) {
+          return {.series = series, .samples = hashdex.samples_count()};
+        } else {
+          return {.series = series, .samples = series};
+        }
+      },
+      *in->hashdex);
+  new (res) Result(size);
+}
+
 extern "C" void prompp_wal_protobuf_hashdex_snappy_presharding(void* args, void* res) {
   struct Arguments {
     HashdexVariant* hashdex_variant;

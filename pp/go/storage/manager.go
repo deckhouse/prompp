@@ -1,12 +1,14 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +30,6 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/mediator"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/pp/go/storage/ready"
-	"github.com/prometheus/prometheus/pp/go/util"
 )
 
 const (
@@ -52,16 +53,14 @@ const (
 
 	// defaultStartPersistnerInterval the default interval for start [Persistener] timer.
 	defaultStartPersistnerInterval = 15 * time.Second
-)
 
-var (
-	// DefaultNumberOfShards default number of shards.
+	// DefaultNumberOfShards is the built-in seed when neither a head nor a configured count is available.
 	DefaultNumberOfShards uint16 = 2
-
-	// ShrinkShardCopier flags for shrinking the shard copier.
-	// Enabled by default; disable via PROMPP_FEATURES=disable_shrink_shard_copier.
-	ShrinkShardCopier = true
 )
+
+// ShrinkShardCopier enables the shrinking shard copier.
+// Disable it with PROMPP_FEATURES=disable_shrink_shard_copier.
+var ShrinkShardCopier = true
 
 //
 // Options
@@ -77,47 +76,13 @@ type Options struct {
 	KeeperCapacity      int
 	DataDir             string
 	MaxSegmentSize      uint32
-	NumberOfShards      uint16
-}
 
-//
-// Config
-//
-
-// Config config for [Manager].
-type Config struct {
-	numberOfShards uint32
-}
-
-// NewConfig init new [Config].
-func NewConfig(numberOfShards uint16) *Config {
-	if numberOfShards == 0 {
-		numberOfShards = DefaultNumberOfShards
-	}
-
-	return &Config{
-		numberOfShards: uint32(numberOfShards),
-	}
-}
-
-// NumberOfShards returns current number of shards.
-func (c *Config) NumberOfShards() uint16 {
-	return uint16(atomic.LoadUint32(&c.numberOfShards)) // #nosec G115 // no overflow
-}
-
-// SetNumberOfShards set new number of shards.
-func (c *Config) SetNumberOfShards(numberOfShards uint16) bool {
-	if numberOfShards == 0 {
-		numberOfShards = DefaultNumberOfShards
-	}
-
-	if c.NumberOfShards() == numberOfShards {
-		return false
-	}
-
-	atomic.StoreUint32(&c.numberOfShards, uint32(numberOfShards))
-
-	return true
+	// NumberOfShards is the startup seed when no catalog head can be resumed; zero uses the default.
+	NumberOfShards uint16
+	// PinnedShards is the explicit YAML pin at startup. Zero means no YAML pin.
+	PinnedShards uint16
+	// FallbackShardPin is the startup feature pin used whenever YAML does not specify a pin.
+	FallbackShardPin uint16
 }
 
 //
@@ -126,15 +91,33 @@ func (c *Config) SetNumberOfShards(numberOfShards uint16) bool {
 
 // Manager manages services for the work of the heads.
 type Manager struct {
-	g               run.Group
-	closer          *util.Closer
-	builder         *Builder
-	proxy           *Proxy
-	cgogc           *cppbridge.CGOGC
-	cfg             *Config
-	rotatorMediator *mediator.Mediator
-	mergerMediator  *mediator.Mediator
-	isRunning       uint32
+	g             run.Group
+	stop          context.CancelFunc
+	stopMediators func()
+	runDone       chan struct{}
+	shutdownDone  chan struct{}
+	shutdownOnce  sync.Once
+	shutdownErr   error
+	// runClaimed is set by Run or Shutdown, whichever claims the group first.
+	runClaimed atomic.Bool
+
+	builder          *Builder
+	proxy            *Proxy
+	cgogc            *cppbridge.CGOGC
+	cfg              *Config
+	rotatorMediator  *mediator.Mediator
+	nextRotation     func() time.Time
+	rotationRequests *services.RotationRequests[*keeper.SlotReservation]
+	mergerMediator   *mediator.Mediator
+	rotationEpoch    func() uint64
+	fallbackShardPin uint16
+}
+
+// ShardingState is the desired shard count, manual pin, and rotation lifecycle snapshot.
+type ShardingState struct {
+	PinnedShards  uint16
+	DesiredShards uint16
+	RotationEpoch uint64
 }
 
 // NewManager init new [Manager].
@@ -172,8 +155,8 @@ func NewManager(
 
 	builder := NewBuilder(hcatalog, o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
 	loader := NewLoader(o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)
-	cfg := NewConfig(o.NumberOfShards)
-	h, err := UploadOrBuildHead(clock, hcatalog, builder, loader, o.BlockDuration, cfg.NumberOfShards())
+	pin := cmp.Or(o.PinnedShards, o.FallbackShardPin)
+	h, err := UploadOrBuildHead(clock, hcatalog, builder, loader, o.BlockDuration, cmp.Or(pin, o.NumberOfShards))
 	if err != nil {
 		return nil, err
 	}
@@ -182,24 +165,44 @@ func NewManager(
 		return nil, errors.Join(fmt.Errorf("failed to set active status: %w", err), h.Close())
 	}
 
+	cfg := NewConfig(h.NumberOfShards())
 	hKeeper := keeper.NewKeeper[Head](
 		o.KeeperCapacity,
 		removedHeadNotifier,
 	)
 
+	proxy := NewProxy(container.NewWeighted(h, container.DefaultBackPressure), hKeeper, services.CFSViaRange)
+	capacity := NewRotationCapacityReader(o.DataDir, func() int {
+		return hcatalog.PersistenceBacklog(proxy.Get().ID())
+	})
+
+	rotateTimer := mediator.NewRotateTimerWithSeed(clock, o.BlockDuration, o.Seed)
+	nextRotation := rotateTimer.ArmedAt
+	requests := services.NewScheduledRotationRequests[*keeper.SlotReservation](
+		cfg,
+		capacity,
+		clock,
+		nextRotation,
+	)
+	if pin != 0 {
+		requests.Reconfigure(pin, h.NumberOfShards)
+	}
+
 	m := &Manager{
-		g:       run.Group{},
-		closer:  util.NewCloser(),
-		builder: builder,
-		proxy:   NewProxy(container.NewWeighted(h, container.DefaultBackPressure), hKeeper, services.CFSViaRange),
-		cgogc:   cppbridge.NewCGOGC(r),
-		cfg:     cfg,
-		rotatorMediator: mediator.NewMediator(
-			mediator.NewRotateTimerWithSeed(clock, o.BlockDuration, o.Seed),
-		),
+		g:                run.Group{},
+		runDone:          make(chan struct{}),
+		shutdownDone:     make(chan struct{}),
+		builder:          builder,
+		proxy:            proxy,
+		cgogc:            cppbridge.NewCGOGC(r),
+		cfg:              cfg,
+		nextRotation:     nextRotation,
+		rotationRequests: requests,
+		rotatorMediator:  mediator.NewMediator(rotateTimer),
 		mergerMediator: mediator.NewMediator(
 			mediator.NewConstantIntervalTimer(clock, DefaultMergeDuration, DefaultMergeDuration),
 		),
+		fallbackShardPin: o.FallbackShardPin,
 	}
 
 	m.initServices(o, hcatalog, builder, loader, reloadBlocksNotifier, readyNotifier, clock, r)
@@ -208,14 +211,15 @@ func NewManager(
 	return m, nil
 }
 
-// ApplyConfig update config.
+// ApplyConfig uses the YAML pin, the feature pin, or the active count, in that order.
 func (m *Manager) ApplyConfig(cfg *config.Config) error {
 	logger.Infof("reconfiguration start")
 	defer logger.Infof("reconfiguration completed")
 
-	if m.cfg.SetNumberOfShards(cfg.PPNumberOfShards()) || m.proxy.Get().NumberOfShards() != m.cfg.NumberOfShards() {
-		m.rotatorMediator.Trigger()
-	}
+	m.rotationRequests.Reconfigure(
+		cmp.Or(cfg.ReceiverConfig.PinnedNumberOfShards(), m.fallbackShardPin),
+		func() uint16 { return m.proxy.Get().NumberOfShards() },
+	)
 
 	return nil
 }
@@ -223,6 +227,13 @@ func (m *Manager) ApplyConfig(cfg *config.Config) error {
 // Builder returns builder for [Head].
 func (m *Manager) Builder() *Builder {
 	return m.builder
+}
+
+// ExperimentalRotation exposes the existing rotation owner and its armed periodic deadline for explicit trials.
+// The deadline and automatic publication receipts use the clock supplied to [NewManager].
+// It does not start a controller or change the policy used by periodic and manual rotations.
+func (m *Manager) ExperimentalRotation() (*services.RotationRequests[*keeper.SlotReservation], func() time.Time) {
+	return m.rotationRequests, m.nextRotation
 }
 
 // MergeOutOfOrderChunks send signal to merge chunks with out of order data chunks.
@@ -235,18 +246,28 @@ func (m *Manager) Proxy() *Proxy {
 	return m.proxy
 }
 
-// Run launches the [Manager]'s services.
+// Run launches the [Manager]'s services at most once, unless [Manager.Shutdown] has already started.
 func (m *Manager) Run() error {
-	defer m.closer.Done()
+	if !m.runClaimed.CompareAndSwap(false, true) {
+		return nil
+	}
+	defer close(m.runDone)
 
 	return m.g.Run()
 }
 
-// Shutdown safe shutdown [Manager]: stop services and close [Head]'s.
-func (m *Manager) Shutdown(ctx context.Context) error {
-	m.close()
+// ShardingState returns a coherent count and pin with the current rotation epoch.
+func (m *Manager) ShardingState() ShardingState {
+	state := atomic.LoadUint32(&m.cfg.numberOfShards)
+	sharding := ShardingState{
+		DesiredShards: uint16(state), // #nosec G115 // upper bits contain the pin flag
+		RotationEpoch: m.rotationEpoch(),
+	}
+	if state&shardCountPinned != 0 {
+		sharding.PinnedShards = sharding.DesiredShards
+	}
 
-	return errors.Join(m.proxy.Close(), m.cgogc.Shutdown(ctx))
+	return sharding
 }
 
 // initServices initializes services for startup.
@@ -262,26 +283,42 @@ func (m *Manager) initServices(
 	clock clockwork.Clock,
 	r prometheus.Registerer,
 ) {
-	baseCtx := context.Background()
+	ctx, stop := context.WithCancel(context.Background())
+	m.stop = stop
+
+	persistenerMediator := mediator.NewMediator(
+		mediator.NewConstantIntervalTimer(clock, defaultStartPersistnerInterval, DefaultPersistDuration),
+	)
+	committerMediator := mediator.NewMediator(
+		mediator.NewConstantIntervalTimer(clock, o.CommitInterval, o.CommitInterval),
+	)
+	metricsUpdaterMediator := mediator.NewMediator(
+		mediator.NewConstantIntervalTimer(clock, defaultStartMetricWriteInterval, DefaultMetricWriteInterval),
+	)
+
+	m.stopMediators = sync.OnceFunc(func() {
+		persistenerMediator.Close()
+		m.rotatorMediator.Close()
+		committerMediator.Close()
+		m.mergerMediator.Close()
+		metricsUpdaterMediator.Close()
+	})
+	stopMediators := func(error) { m.stopMediators() }
 
 	// Termination handler.
 	m.g.Add(
 		func() error {
 			readyNotifier.NotifyReady()
-			atomic.AddUint32(&m.isRunning, 1)
-			<-m.closer.Signal()
+			<-ctx.Done()
 
 			return nil
 		},
 		func(error) {
-			m.close()
+			stop()
 		},
 	)
 
 	// Persistener
-	persistenerMediator := mediator.NewMediator(
-		mediator.NewConstantIntervalTimer(clock, defaultStartPersistnerInterval, DefaultPersistDuration),
-	)
 	m.g.Add(
 		func() error {
 			services.NewPersistenerService(
@@ -307,72 +344,54 @@ func (m *Manager) initServices(
 
 			return nil
 		},
-		func(error) {
-			persistenerMediator.Close()
-		},
+		stopMediators,
 	)
 
 	// Rotator
-	rotatorCtx, rotatorCancel := context.WithCancel(baseCtx)
+	rotator := services.NewRotator(
+		m.proxy,
+		builder.PrepareRotation,
+		m.rotatorMediator,
+		m.cfg,
+		&headInformer{catalog: hcatalog},
+		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](m.shardCopier()),
+		persistenerMediator.TriggerWithResetTimer,
+		r,
+		m.rotationRequests,
+	)
+	m.rotationEpoch = rotator.RotationEpoch
 	m.g.Add(
 		func() error {
-			return services.NewRotator(
-				m.proxy,
-				builder,
-				m.rotatorMediator,
-				m.cfg,
-				&headInformer{catalog: hcatalog},
-				head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](m.shardCopier()),
-				persistenerMediator.TriggerWithResetTimer,
-				r,
-			).Execute(rotatorCtx)
+			return rotator.Execute(ctx)
 		},
-		func(error) {
-			m.rotatorMediator.Close()
-			rotatorCancel()
-		},
+		stopMediators,
 	)
 
 	// Committer
-	committerMediator := mediator.NewMediator(
-		mediator.NewConstantIntervalTimer(clock, o.CommitInterval, o.CommitInterval),
-	)
-	committerCtx, committerCancel := context.WithCancel(baseCtx)
 	m.g.Add(
 		func() error {
 			return services.NewCommitter(
 				m.proxy,
 				committerMediator,
 				isNewHead(clock, hcatalog, o.CommitInterval),
-			).Execute(committerCtx)
+			).Execute(ctx)
 		},
-		func(error) {
-			committerMediator.Close()
-			committerCancel()
-		},
+		stopMediators,
 	)
 
 	// Merger
-	mergerCtx, mergerCancel := context.WithCancel(baseCtx)
 	m.g.Add(
 		func() error {
 			return services.NewMerger(
 				m.proxy,
 				m.mergerMediator,
 				isNewHead(clock, hcatalog, DefaultMergeDuration),
-			).Execute(mergerCtx)
+			).Execute(ctx)
 		},
-		func(error) {
-			m.mergerMediator.Close()
-			mergerCancel()
-		},
+		stopMediators,
 	)
 
 	// MetricsUpdater
-	metricsUpdaterMediator := mediator.NewMediator(
-		mediator.NewConstantIntervalTimer(clock, defaultStartMetricWriteInterval, DefaultMetricWriteInterval),
-	)
-	metricsUpdaterCtx, metricsUpdaterCancel := context.WithCancel(baseCtx)
 	m.g.Add(
 		func() error {
 			return services.NewMetricsUpdater(
@@ -380,27 +399,12 @@ func (m *Manager) initServices(
 				metricsUpdaterMediator,
 				querier.QueryHeadStatus,
 				r,
-			).Execute(metricsUpdaterCtx)
+			).Execute(ctx)
 		},
-		func(error) {
-			metricsUpdaterMediator.Close()
-			metricsUpdaterCancel()
-		},
+		stopMediators,
 	)
 
 	cppbridge.NewCppMetricsCollector(r)
-}
-
-func (m *Manager) close() {
-	if atomic.LoadUint32(&m.isRunning) == 0 {
-		m.closer.Done()
-	}
-
-	select {
-	case <-m.closer.Signal():
-	default:
-		_ = m.closer.Close()
-	}
 }
 
 // shardCopier returns the shard copier function.
@@ -412,9 +416,32 @@ func (m *Manager) shardCopier() func(source, destination *shard.Shard) {
 	return shard.CopyAddedSeries
 }
 
-//
-// headInformer
-//
+// Shutdown stops the manager and releases its resources once all services have exited.
+// Canceling ctx stops the caller's wait but does not interrupt cleanup.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.shutdownOnce.Do(func() {
+		unstarted := m.runClaimed.CompareAndSwap(false, true)
+		m.stop()
+		go func() {
+			defer close(m.shutdownDone)
+
+			if unstarted {
+				m.stopMediators()
+			} else {
+				<-m.runDone
+			}
+
+			m.shutdownErr = errors.Join(m.proxy.Close(), m.cgogc.Shutdown(context.Background()))
+		}()
+	})
+
+	select {
+	case <-m.shutdownDone:
+		return m.shutdownErr
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
 
 // headInformer wrapper over [catalog.Catalog] for set statuses and get info.
 type headInformer struct {

@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 	"github.com/prometheus/prometheus/pp/go/storage/head/task"
 	"github.com/prometheus/prometheus/pp/go/storage/storagetest"
 	prom_storage "github.com/prometheus/prometheus/storage"
@@ -87,9 +88,10 @@ func (s *AppenderSuite) newHeadWithWalVersion(walVersion uint8) (*storage.Head, 
 	shards := make([]*shard.Shard, numberOfShards)
 	for shardID := range numberOfShards {
 		segmentWriters[shardID] = &mock.SegmentWriterMock{
-			WriteFunc: func(*cppbridge.HeadEncodedSegment) error { return nil },
-			FlushFunc: func() error { return nil },
-			CloseFunc: func() error { return nil },
+			WriteFunc:       func(*cppbridge.HeadEncodedSegment) error { return nil },
+			FlushFunc:       func() error { return nil },
+			CloseFunc:       func() error { return nil },
+			SizeCounterFunc: func() *size.Counter { return nil },
 		}
 
 		lss := shard.NewLSS()
@@ -249,7 +251,7 @@ func (s *AppenderSuite) TestAppendMultipleSamplesInOneSeries() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0, SeriesAccepted: 2}, stats)
 
 	data := s.getHeadData([]uint32{0})
 	s.Equal([]storageData{
@@ -298,7 +300,7 @@ func (s *AppenderSuite) TestSeriesPerShardTransfer() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 2, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 2, SeriesDrop: 0, SeriesAccepted: 2}, stats)
 
 	data := s.getHeadData([]uint32{0})
 	s.Equal([]storageData{
@@ -357,7 +359,7 @@ func (s *AppenderSuite) TestShardedRelabeledSeriesFullNotEmpty() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 4, SeriesAdded: 4, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 4, SeriesAdded: 4, SeriesDrop: 0, SeriesAccepted: 4}, stats)
 
 	data := s.getHeadData([]uint32{0, 1, 2, 3})
 	s.Equal([]storageData{
@@ -417,7 +419,7 @@ func (s *AppenderSuite) TestTrackStaleness() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0, SeriesAccepted: 2}, stats)
 
 	data := s.getHeadData([]uint32{0})
 	s.Equal([]storageData{
@@ -465,7 +467,7 @@ func (s *AppenderSuite) TestTrackStalenessWithoutHonorTimestamps() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0, SeriesAccepted: 2}, stats)
 
 	data := s.getHeadData([]uint32{0})
 	s.Equal([]storageData{

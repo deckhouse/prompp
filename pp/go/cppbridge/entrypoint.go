@@ -555,6 +555,24 @@ func walHashdexDtor(hashdex uintptr) {
 	)
 }
 
+// walHashdexInputSize returns the decoded input entry and sample counts in one native read.
+// The caller must keep the hashdex alive until the call returns.
+func walHashdexInputSize(hashdex uintptr) HashdexSize {
+	args := struct {
+		hashdex uintptr
+	}{hashdex}
+	var res HashdexSize
+
+	testGC()
+	fastcgo.UnsafeCall2(
+		C.prompp_wal_hashdex_input_size,
+		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(&res)),
+	)
+
+	return res
+}
+
 func walProtobufHashdexSnappyPresharding(
 	hashdex uintptr,
 	compressedProtobuf []byte,

@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 )
 
 type FunctionsSuite struct {
@@ -26,12 +27,13 @@ func TestFunctionsSuite(t *testing.T) {
 	suite.Run(t, new(FunctionsSuite))
 }
 
-func (s *FunctionsSuite) newShard(
+func (*FunctionsSuite) newShard(
 	segmentWriter *mock.SegmentWriterMock,
 	shardID uint16,
 ) *shard.Shard {
 	lss := shard.NewLSS()
 	shardWalEncoder := cppbridge.NewHeadWalEncoder(shardID, 0, lss.Target())
+	segmentWriter.SizeCounterFunc = func() *size.Counter { return nil }
 
 	return shard.NewShard(
 		lss,

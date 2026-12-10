@@ -570,6 +570,7 @@ class PerGoroutineRelabeler {
         }
       }
 
+      ++stats.series_accepted;
       stats.samples_added += timeseries_buf_.samples().size();
 
       if (options.metric_limits != nullptr) {
@@ -660,6 +661,9 @@ class PerGoroutineRelabeler {
         }
       }
 
+      if (check_result.status != Cache::CheckResult::kDrop) {
+        ++stats.series_accepted;
+      }
       stats.samples_added += timeseries_buf_.samples().size();
 
       if (options.metric_limits != nullptr) {
@@ -857,6 +861,7 @@ class PerGoroutineRelabeler {
       if (target_lss.items_count() > previous_size) {
         ++stats.series_added;
       }
+      ++stats.series_accepted;
       stats.samples_added += timeseries_buf_.samples().size();
       return true;
     });
@@ -878,6 +883,7 @@ class PerGoroutineRelabeler {
           target_lss.mark_active_atomic(*ls_id);
         }
 
+        ++stats.series_accepted;
         stats.samples_added += timeseries_buf_.samples().size();
         return true;
       }

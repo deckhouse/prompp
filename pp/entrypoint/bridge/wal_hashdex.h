@@ -12,6 +12,20 @@ extern "C" {
 void prompp_wal_hashdex_dtor(void* args);
 
 /**
+ * @brief Get decoded input series entries and samples before relabeling.
+ * Series counts entries, not unique label sets, including decoded empty entries.
+ *
+ * @param args {
+ *     hashdex uintptr
+ * }
+ * @param res {
+ *     series uint64
+ *     samples uint64
+ * }
+ */
+void prompp_wal_hashdex_input_size(void* args, void* res);
+
+/**
  * @brief Construct a new WAL Hashdex
  *
  * @param args { // limits for incoming data

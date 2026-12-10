@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 )
 
 // ErrWalClosed is returned by data-handling methods of [ClosedWal]
@@ -19,7 +20,7 @@ import (
 var ErrWalClosed = errors.New("wal is closed")
 
 // ClosedWal marks a WAL that has been deliberately closed. Close is an
-// idempotent no-op (io.Closer convention) and CurrentSize returns 0, but
+// idempotent no-op (io.Closer convention) and [ClosedWal.SizeCounter] returns nil, but
 // Write/Commit/Flush/Sync return [ErrWalClosed] so accidental use-after-close
 // is noisy rather than silent.
 type ClosedWal struct{}
@@ -39,9 +40,9 @@ func (ClosedWal) LongCommit() error {
 	return ErrWalClosed
 }
 
-// CurrentSize implementation of [ClosedWal], always returns 0.
-func (ClosedWal) CurrentSize() int64 {
-	return 0
+// SizeCounter returns nil because [ClosedWal] holds no WAL file.
+func (ClosedWal) SizeCounter() *size.Counter {
+	return nil
 }
 
 // WrittenSeriesIDSentinel implementation of [ClosedWal], always returns 0.

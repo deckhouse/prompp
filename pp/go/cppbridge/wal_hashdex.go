@@ -11,11 +11,28 @@ import (
 	"github.com/prometheus/prometheus/pp/go/model"
 )
 
+// HashdexSize stores 32-bit decoded input counts shared with the C ABI.
+// Counts include injected metrics and partial parses. Series counts retained input entries,
+// including empty entries, rather than unique label sets. Samples counts their samples.
+type HashdexSize struct {
+	Series  uint32
+	Samples uint32
+}
+
 // ShardedData - array of structures with (*LabelSet, timestamp, value, LSHash).
 type ShardedData interface {
+	// Cluster returns the HA cluster label value, or an empty string if none is available.
 	Cluster() string
+
+	// Replica returns the HA replica label value, or an empty string if none is available.
 	Replica() string
 
+	// InputSize returns the decoded input entry and sample counts in one native read.
+	InputSize() HashdexSize
+
+	// RangeMetadata calls f sequentially for each available metadata entry.
+	// Iteration stops when f returns false.
+	// Implementations that do not support metadata traversal may panic.
 	RangeMetadata(f func(metadata WALScraperHashdexMetadata) bool)
 }
 
@@ -108,6 +125,14 @@ func (h *WALProtobufHashdex) Cluster() string {
 	return strings.Clone(h.cluster)
 }
 
+// InputSize returns the decoded input size before relabeling.
+func (h *WALProtobufHashdex) InputSize() HashdexSize {
+	size := walHashdexInputSize(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return size
+}
+
 // Replica - get Replica name.
 func (h *WALProtobufHashdex) Replica() string {
 	return strings.Clone(h.replica)
@@ -149,6 +174,14 @@ func (h *WALGoModelHashdex) cptr() uintptr {
 // Cluster - get Cluster name.
 func (h *WALGoModelHashdex) Cluster() string {
 	return strings.Clone(h.cluster)
+}
+
+// InputSize returns the decoded input size before relabeling.
+func (h *WALGoModelHashdex) InputSize() HashdexSize {
+	size := walHashdexInputSize(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return size
 }
 
 // Replica - get Replica name.
@@ -228,6 +261,14 @@ func NewWALBasicDecoderHashdex(decoder *WALDecoder, hashdex uintptr, meta *MetaI
 // Cluster get Cluster name.
 func (h *WALBasicDecoderHashdex) Cluster() string {
 	return strings.Clone(h.cluster)
+}
+
+// InputSize returns the decoded input size, including injected metrics.
+func (h *WALBasicDecoderHashdex) InputSize() HashdexSize {
+	size := walHashdexInputSize(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return size
 }
 
 // Replica get Replica name.
@@ -352,6 +393,14 @@ func (*WALPrometheusScraperHashdex) Cluster() string {
 	return ""
 }
 
+// InputSize returns the most recent decoded input size, including a partial parse on error.
+func (h *WALPrometheusScraperHashdex) InputSize() HashdexSize {
+	size := walHashdexInputSize(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return size
+}
+
 // Replica get Replica name.
 func (*WALPrometheusScraperHashdex) Replica() string {
 	return ""
@@ -410,6 +459,14 @@ func (*WALOpenMetricsScraperHashdex) Cluster() string {
 	return ""
 }
 
+// InputSize returns the most recent decoded input size, including a partial parse on error.
+func (h *WALOpenMetricsScraperHashdex) InputSize() HashdexSize {
+	size := walHashdexInputSize(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return size
+}
+
 // Replica get Replica name.
 func (*WALOpenMetricsScraperHashdex) Replica() string {
 	return ""
@@ -429,6 +486,14 @@ type WALGoHeadHashdex struct {
 // Cluster get Cluster name.
 func (*WALGoHeadHashdex) Cluster() string {
 	return ""
+}
+
+// InputSize returns the decoded input size captured at presharding, before relabeling.
+func (h *WALGoHeadHashdex) InputSize() HashdexSize {
+	size := walHashdexInputSize(h.hashdex)
+	runtime.KeepAlive(h)
+
+	return size
 }
 
 // Replica get Replica name.

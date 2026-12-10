@@ -238,14 +238,20 @@ func (q *query) Close() {
 }
 
 // Exec implements the Query interface.
-func (q *query) Exec(ctx context.Context) *Result {
+func (q *query) Exec(ctx context.Context) (result *Result) {
+	// PP_CHANGES.md: Observe a whole Exec, not each storage Select or head.
+	if q.ng.queryObserver != nil {
+		observation := q.ng.queryObserver.BeginQuery(q.stmt)
+		defer func() { q.ng.queryObserver.EndQuery(observation, result, q.sampleStats) }()
+	}
+
 	if span := trace.SpanFromContext(ctx); span != nil {
 		span.SetAttributes(attribute.String(queryTag, q.stmt.String()))
 	}
 
 	// Exec query.
 	res, warnings, err := q.ng.exec(ctx, q)
-	result := &Result{Err: err, Value: res, Warnings: warnings}
+	result = &Result{Err: err, Value: res, Warnings: warnings}
 
 	// PP_CHANGES.md: Diagnose query cost after execution timers have finished.
 	if q.ng.expensiveQueryLogging != nil {
@@ -297,6 +303,9 @@ type QueryTracker interface {
 
 // EngineOpts contains configuration options used when creating a new Engine.
 type EngineOpts struct {
+	// QueryObserver observes Exec lifecycle and results. Nil disables observation.
+	// PP_CHANGES.md: Bounded in-process query profile.
+	QueryObserver      QueryObserver
 	Logger             log.Logger
 	Reg                prometheus.Registerer
 	MaxSamples         int
@@ -352,6 +361,8 @@ type EngineOpts struct {
 // Engine handles the lifetime of queries from beginning to end.
 // It is connected to a querier.
 type Engine struct {
+	// PP_CHANGES.md: Whole-Exec observation is independent of optional head stage metrics.
+	queryObserver            QueryObserver
 	logger                   log.Logger
 	metrics                  *engineMetrics
 	timeout                  time.Duration
@@ -451,6 +462,7 @@ func NewEngine(opts EngineOpts) *Engine {
 	}
 
 	ng := &Engine{
+		queryObserver:            opts.QueryObserver,
 		timeout:                  opts.Timeout,
 		logger:                   opts.Logger,
 		metrics:                  metrics,

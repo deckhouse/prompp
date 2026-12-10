@@ -5,11 +5,16 @@ import (
 	"math"
 	"sync/atomic"
 
+	"github.com/go-kit/log"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/pp-pkg/model"
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
+	aobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
+	qobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
+	robservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/resource"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/hatracker"
 	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
@@ -17,8 +22,28 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/pp/go/util"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 )
+
+const (
+	// shardingUpdateBit marks an in-progress rotation or observation config update in its counter.
+	shardingUpdateBit = 1
+	// initialObservationProfile is the first stable, nonzero observation config version.
+	initialObservationProfile = 2
+)
+
+//
+// appendRequest
+//
+
+// appendRequest carries decoded data and its observation into the common active-head append path.
+type appendRequest struct {
+	incoming    *appender.IncomingData
+	state       *cppbridge.StateV2
+	commitToWal bool
+	observation aobservations.Observation
+}
 
 //
 // Adapter
@@ -26,13 +51,13 @@ import (
 
 var _ storage.Storage = (*Adapter)(nil)
 
-// Adapter for implementing the [Queryable] interface and append data.
+// Adapter implements [storage.Queryable] and appends data to the active head.
 type Adapter struct {
 	proxy                 *pp_storage.Proxy
 	builder               *pp_storage.Builder
 	haTracker             *hatracker.HighAvailabilityTracker
 	hashdexFactory        cppbridge.HashdexFactory
-	hashdexLimits         atomic.Value // stores cppbridge.WALHashdexLimits
+	hashdexLimits         atomic.Value // stores [cppbridge.WALHashdexLimits]
 	transparentState      *cppbridge.StateV2
 	mergeOutOfOrderChunks func()
 	scrapeInterval        atomic.Int64
@@ -43,6 +68,13 @@ type Adapter struct {
 	appendDuration        prometheus.Histogram
 	samplesAppended       prometheus.Counter
 	appendRecorders       appender.Recorders
+	appendObservations    *aobservations.Observations
+	queryObservations     *qobservations.Observations
+	resourceObservations  *robservations.Observations
+
+	clock              clockwork.Clock
+	autoSharding       *autosharding.Observer
+	observationProfile atomic.Uint64
 }
 
 // NewAdapter init new [Adapter].
@@ -55,6 +87,7 @@ func NewAdapter(
 ) *Adapter {
 	factory := util.NewUnconflictRegisterer(registerer)
 	ar := &Adapter{
+		clock:                 clock,
 		proxy:                 proxy,
 		builder:               builder,
 		haTracker:             hatracker.NewHighAvailabilityTracker(clock, registerer),
@@ -67,12 +100,14 @@ func NewAdapter(
 			prometheus.HistogramOpts{
 				Name: "prompp_adapter_append_duration",
 				Help: "Append to head duration in microseconds",
+				//revive:disable:add-constant // this is Buckets
 				Buckets: []float64{
 					50, 100, 250, 500, 750,
 					1000, 2500, 5000, 7500,
 					10000, 25000, 50000, 75000,
 					100000, 500000,
 				},
+				//revive:enable
 			},
 		),
 		samplesAppended: factory.NewCounter(prometheus.CounterOpts{
@@ -80,150 +115,124 @@ func NewAdapter(
 			Help:        "Total number of appended samples.",
 			ConstLabels: prometheus.Labels{"type": "float"},
 		}),
-		appendRecorders: appender.NewRecorders(registerer),
+		appendRecorders:    appender.NewRecorders(registerer),
+		appendObservations: util.MustRegisterOrGet(registerer, aobservations.NewObservations(clock)),
 	}
 	ar.hashdexLimits.Store(cppbridge.DefaultWALHashdexLimits())
+	ar.observationProfile.Store(initialObservationProfile)
+	ar.queryObservations = util.MustRegisterOrGet(registerer, qobservations.NewObservations(ar.appendObservations))
+	ar.resourceObservations = util.MustRegisterOrGet(
+		registerer, robservations.NewObservations(
+			clock, ar.appendObservations, ar.resourceSnapshot, robservations.ReadProcess,
+		),
+	)
+
 	return ar
 }
 
-// AppendHashdex append incoming [cppbridge.HashdexContent] to [Head].
-func (ar *Adapter) AppendHashdex(
-	ctx context.Context,
-	hashdex cppbridge.ShardedData,
-	state *cppbridge.StateV2,
-	commitToWal bool,
-) (stats cppbridge.RelabelerStats, err error) {
-	if ar.haTracker.IsDrop(hashdex.Cluster(), hashdex.Replica()) {
-		return cppbridge.RelabelerStats{}, nil
-	}
-
-	lap := ar.appendRecorders.Stages.Start()
-	err = ar.proxy.With(ctx, func(h *pp_storage.Head) error {
-		lap.Mark(appender.StageSemaphoreWait)
-		var appendError error
-		stats, appendError = appender.New(
-			h,
-			services.CFViaRangeByMask,
-			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-		).Append(
-			ctx,
-			&appender.IncomingData{Hashdex: hashdex},
-			state,
-			commitToWal,
-		)
-
-		return appendError
-	})
-
-	ar.appendDuration.Observe(lap.SinceMicroseconds())
-	ar.samplesAppended.Add(float64(stats.SamplesAdded))
-
-	return stats, err
-}
-
-// AppendGoHeadHashdex append GoHeadHashdex data to [Head].
+// AppendGoHeadHashdex appends a rule transaction to tlfdfhe active head, accounting only this final append.
 func (ar *Adapter) AppendGoHeadHashdex(
 	ctx context.Context,
 	hashdex *cppbridge.WALGoHeadHashdex,
 	state *cppbridge.StateV2,
 	commitToWal bool,
-) (stats cppbridge.RelabelerStats, err error) {
+) (cppbridge.RelabelerStats, error) {
 	return ar.AppendHashdex(ctx, hashdex, state, commitToWal)
 }
 
-// AppendSnappyProtobuf append compressed via snappy Protobuf data to [Head].
+// AppendHashdex appends already decoded scrape or WAL input to the active head.
+func (ar *Adapter) AppendHashdex(
+	ctx context.Context,
+	hashdex cppbridge.ShardedData,
+	state *cppbridge.StateV2,
+	commitToWal bool,
+) (cppbridge.RelabelerStats, error) {
+	observation := ar.appendObservations.Begin()
+	size := hashdex.InputSize()
+	observation.SetInput(uint64(size.Samples), uint64(size.Series))
+
+	return ar.append(ctx, appendRequest{
+		incoming: &appender.IncomingData{Hashdex: hashdex}, state: state,
+		commitToWal: commitToWal, observation: observation,
+	})
+}
+
+// AppendSnappyProtobuf appends remote-write input, counting invalid payloads separately from completion.
 func (ar *Adapter) AppendSnappyProtobuf(
 	ctx context.Context,
 	compressedData model.ProtobufData,
 	state *cppbridge.StateV2,
 	commitToWal bool,
 ) error {
+	observation := ar.appendObservations.Begin()
 	hx, err := cppbridge.NewWALSnappyProtobufHashdex(
-		compressedData.Bytes(),
-		ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits),
+		compressedData.Bytes(), ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits),
 	)
 	compressedData.Destroy()
+
 	if err != nil {
+		observation.Reject()
+
 		return err
 	}
 
-	if ar.haTracker.IsDrop(hx.Cluster(), hx.Replica()) {
-		return nil
-	}
-
-	var floatsAppended float64
-	lap := ar.appendRecorders.Stages.Start()
-	errAppend := ar.proxy.With(ctx, func(h *pp_storage.Head) error {
-		lap.Mark(appender.StageSemaphoreWait)
-		stats, err := appender.New(
-			h,
-			services.CFViaRangeByMask,
-			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-		).Append(
-			ctx,
-			&appender.IncomingData{Hashdex: hx},
-			state,
-			commitToWal,
-		)
-		floatsAppended = float64(stats.SamplesAdded)
-
-		return err
+	size := hx.InputSize()
+	observation.SetInput(uint64(size.Samples), uint64(size.Series))
+	_, err = ar.append(ctx, appendRequest{
+		incoming: &appender.IncomingData{Hashdex: hx}, state: state,
+		commitToWal: commitToWal, observation: observation,
 	})
 
-	ar.appendDuration.Observe(lap.SinceMicroseconds())
-	ar.samplesAppended.Add(floatsAppended)
-
-	return errAppend
+	return err
 }
 
-// AppendTimeSeries append TimeSeries data to [Head].
+// AppendTimeSeries appends Go input from OTLP, scrape or rules to the active head.
 func (ar *Adapter) AppendTimeSeries(
 	ctx context.Context,
 	data model.TimeSeriesBatch,
 	state *cppbridge.StateV2,
 	commitToWal bool,
-) (stats cppbridge.RelabelerStats, err error) {
-	hx, err := ar.hashdexFactory.GoModel(data.TimeSeries(), ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits))
+) (cppbridge.RelabelerStats, error) {
+	observation := ar.appendObservations.Begin()
+	series := data.TimeSeries()
+	observation.SetInput(uint64(len(series)), uint64(len(series)))
+	hx, err := ar.hashdexFactory.GoModel(series, ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits))
 	if err != nil {
 		data.Destroy()
-		return stats, err
+		observation.Reject()
+
+		return cppbridge.RelabelerStats{}, err
 	}
 
-	if ar.haTracker.IsDrop(hx.Cluster(), hx.Replica()) {
-		data.Destroy()
-		return stats, nil
-	}
-
-	lap := ar.appendRecorders.Stages.Start()
-	_ = ar.proxy.With(ctx, func(h *pp_storage.Head) error {
-		lap.Mark(appender.StageSemaphoreWait)
-		stats, err = appender.New(
-			h,
-			services.CFViaRangeByMask,
-			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-		).Append(
-			ctx,
-			&appender.IncomingData{Hashdex: hx, Data: data},
-			state,
-			commitToWal,
-		)
-
-		return nil
+	return ar.append(ctx, appendRequest{
+		incoming: &appender.IncomingData{Hashdex: hx, Data: data}, state: state,
+		commitToWal: commitToWal, observation: observation,
 	})
-
-	ar.appendDuration.Observe(lap.SinceMicroseconds())
-	ar.samplesAppended.Add(float64(stats.SamplesAdded))
-
-	return stats, err
 }
 
-// Appender create a new [storage.Appender] for [Head].
+// Appender creates a new [storage.Appender] for [pp_storage.Head].
 func (ar *Adapter) Appender(ctx context.Context) storage.Appender {
 	return newTimeSeriesAppender(ctx, ar, ar.transparentState)
 }
 
-// BatchStorage creates a new [storage.BatchStorage] for appending time series data to [TransactionHead]
-// and reading appended series data.
+// ApplyConfig updates hashdex limits from the global config.
+// Label limit fields follow the same 0 = no limit semantics as scrape config.
+func (ar *Adapter) ApplyConfig(cfg *config.Config) error {
+	ar.observationProfile.Add(1)
+	limits := cppbridge.WALHashdexLimits{
+		MaxLabelNamesPerTimeseries: uint32(cfg.GlobalConfig.LabelLimit),            // #nosec G115 // no overflow
+		MaxLabelNameLength:         uint32(cfg.GlobalConfig.LabelNameLengthLimit),  // #nosec G115 // no overflow
+		MaxLabelValueLength:        uint32(cfg.GlobalConfig.LabelValueLengthLimit), // #nosec G115 // no overflow
+	}
+	ar.hashdexLimits.Store(limits)
+	ar.scrapeInterval.Store(int64(cfg.GlobalConfig.ScrapeInterval / 1e6)) //revive:disable-line:add-constant // ns to ms
+	ar.observationProfile.Add(1)
+
+	return nil
+}
+
+// BatchStorage creates a new [storage.BatchStorage] for appending time series data
+// to [pp_storage.TransactionHead] and reading appended series data.
 func (ar *Adapter) BatchStorage() storage.BatchStorage {
 	return NewBatchStorage(
 		ar.hashdexFactory,
@@ -239,6 +248,7 @@ func (ar *Adapter) BatchStorage() storage.BatchStorage {
 func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
 	queriers := make([]storage.ChunkQuerier, 0, 1) //revive:disable-line:add-constant // the best way
 	ahead := ar.proxy.Get()
+
 	if !headIsOutOfQueryRange(ahead, mint, maxt) {
 		queriers = append(
 			queriers,
@@ -268,23 +278,12 @@ func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) 
 	), nil
 }
 
-// ApplyConfig updates hashdex limits from the global config.
-// Label limit fields follow the same 0 = no limit semantics as scrape config.
-func (ar *Adapter) ApplyConfig(cfg *config.Config) error {
-	limits := cppbridge.WALHashdexLimits{
-		MaxLabelNamesPerTimeseries: uint32(cfg.GlobalConfig.LabelLimit),            // #nosec G115 // no overflow
-		MaxLabelNameLength:         uint32(cfg.GlobalConfig.LabelNameLengthLimit),  // #nosec G115 // no overflow
-		MaxLabelValueLength:        uint32(cfg.GlobalConfig.LabelValueLengthLimit), // #nosec G115 // no overflow
-	}
-	ar.hashdexLimits.Store(limits)
-	ar.scrapeInterval.Store(int64(cfg.GlobalConfig.ScrapeInterval / 1e6)) // ns to ms
-	return nil
-}
-
 // Close closes the storage and all its underlying resources.
 // Implements the [storage.Storage] interface.
 func (ar *Adapter) Close() error {
+	ar.StopAutoSharding()
 	ar.haTracker.Destroy()
+
 	return nil
 }
 
@@ -292,6 +291,7 @@ func (ar *Adapter) Close() error {
 func (ar *Adapter) HeadQuerier(mint, maxt int64) (storage.Querier, error) {
 	ahead := ar.proxy.Get()
 	aTimeInterval := headTimeInterval(ahead)
+
 	return querier.NewQuerier(
 		ahead,
 		querier.NewNoOpShardedDeduplicator,
@@ -303,7 +303,7 @@ func (ar *Adapter) HeadQuerier(mint, maxt int64) (storage.Querier, error) {
 	), nil
 }
 
-// HeadStatus returns stats of Head.
+// HeadStatus returns stats of [pp_storage.Head].
 func (ar *Adapter) HeadStatus(ctx context.Context, limit int) (*querier.HeadStatus, error) {
 	return querier.QueryHeadStatus(ctx, ar.proxy.Get(), limit)
 }
@@ -324,6 +324,7 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 	queriers := make([]storage.Querier, 0, 1) //revive:disable-line:add-constant // the best way
 	ahead := ar.proxy.Get()
 	aTimeInterval := headTimeInterval(ahead)
+
 	if activeHeadIsInQueryRange(aTimeInterval, mint, maxt) {
 		queriers = append(
 			queriers,
@@ -345,6 +346,7 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 		}
 
 		timeInterval := headTimeInterval(head)
+
 		if mint > timeInterval.MaxT || maxt < timeInterval.MinT {
 			continue
 		}
@@ -366,22 +368,138 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 	return querier.NewMultiQuerier(queriers, nil), nil
 }
 
+// QueryObserver connects the engine Exec lifecycle to the Adapter's in-process query profiles.
+func (ar *Adapter) QueryObserver() promql.QueryObserver {
+	return ar.queryObservations
+}
+
+// StartAutoSharding starts the immutable observe-only configuration before serving requests.
+// The source holds no publication capability; reload changes its workload profile.
+// The observer copies cfg, which must not be nil.
+func (ar *Adapter) StartAutoSharding(
+	ctx context.Context,
+	cfg *autosharding.Config,
+	state func() pp_storage.ShardingState,
+	logger log.Logger,
+	registerer prometheus.Registerer,
+) {
+	var previous pp_storage.ShardingState
+	var previousConfig uint64
+	profile := uint64(1)
+	ar.autoSharding = autosharding.NewObserver(ctx, cfg, autosharding.Source{
+		Clock: ar.clock, Now: ar.appendObservations.Now, Logger: logger,
+		Read: func(ctx context.Context) autosharding.Input {
+			before, version := state(), ar.observationProfile.Load()
+			if before != previous || version != previousConfig {
+				profile++
+			}
+
+			previous, previousConfig = before, version
+			point := autosharding.Observation{
+				Resource: ar.resourceObservations.Snapshot(ctx), Epoch: 1, Profile: profile,
+			}
+			point.QueryStartedAt = ar.appendObservations.Now()
+			point.Queries = ar.queryObservations.Snapshot()
+			point.QueryFinishedAt = ar.appendObservations.Now()
+			after := state()
+
+			return autosharding.Input{
+				Observation: point, Now: ar.appendObservations.Now(), PinnedShards: after.PinnedShards,
+				RotationPending: before != after || before.RotationEpoch&shardingUpdateBit != 0 ||
+					after.RotationEpoch&shardingUpdateBit != 0 || version&shardingUpdateBit != 0 ||
+					version != ar.observationProfile.Load() ||
+					point.Resource.Err() == nil && after.DesiredShards != point.Resource.Head().Shards,
+			}
+		},
+	}, registerer)
+}
+
 // StartTime returns the oldest timestamp stored in the storage.
 // Implements the [storage.Storage] interface.
 func (*Adapter) StartTime() (int64, error) {
 	return math.MaxInt64, nil
 }
 
-// headIsOutOfQueryRange reports whether the [pp_storage.Head] holds no data for the [mint, maxt]
-// query range.
-//
-// headTimeInterval obtains the bounds of every shard whose cached interval is unknown, computing them
-// from the data storage, so the interval here is never a guess. An invalid interval therefore means the
-// head holds no data at all, and the comparison below puts such a head out of every query range.
-func headIsOutOfQueryRange(head *pp_storage.Head, mint, maxt int64) bool {
-	timeInterval := headTimeInterval(head)
+// StopAutoSharding joins sampling before the manager releases its head and native resources.
+func (ar *Adapter) StopAutoSharding() {
+	if ar.autoSharding != nil {
+		ar.autoSharding.Close()
+	}
+}
 
-	return mint > timeInterval.MaxT || maxt < timeInterval.MinT
+// append filters HA replicas, waits for active-head admission and records the append outcome.
+// It releases any input not consumed by the appender.
+func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cppbridge.RelabelerStats, err error) {
+	defer func() {
+		if request.incoming.Hashdex != nil {
+			request.incoming.Destroy()
+		}
+	}()
+
+	if ar.haTracker.IsDrop(request.incoming.Hashdex.Cluster(), request.incoming.Hashdex.Replica()) {
+		request.observation.Reject()
+
+		return stats, nil
+	}
+
+	lap := ar.appendRecorders.Stages.StartAt(request.observation.Wait(), ar.appendObservations)
+	var finished int64
+	admitted := false
+	err = ar.proxy.With(ctx, func(h *pp_storage.Head) error {
+		admitted = true
+		lap.MarkAt(appender.StageSemaphoreWait, request.observation.Admit(h.ID(), h.Generation()))
+		var appendErr error
+		stats, appendErr = appender.New(
+			h, services.CFViaRangeByMask, appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
+		).Append(ctx, request.incoming, request.state, request.commitToWal)
+		finished = request.observation.Finish(
+			uint64(stats.SamplesAdded), uint64(stats.SeriesAccepted), uint64(stats.SeriesAdded), appendErr,
+		)
+
+		return appendErr
+	})
+
+	if !admitted {
+		finished = request.observation.Finish(0, 0, 0, err)
+	}
+
+	ar.appendDuration.Observe(lap.SinceMicrosecondsAt(finished))
+	ar.samplesAppended.Add(float64(stats.SamplesAdded))
+
+	return stats, err
+}
+
+// resourceSnapshot binds active-head resources and append observations under publication protection.
+func (ar *Adapter) resourceSnapshot(ctx context.Context) (robservations.Head, error) {
+	var snapshot robservations.Head
+	err := ar.proxy.With(ctx, func(h *pp_storage.Head) error {
+		createdAt, err := ar.builder.CreatedAt(h.ID())
+		if err != nil {
+			return err
+		}
+
+		status, err := querier.QueryHeadStatus(ctx, h, 0)
+		if err != nil {
+			return err
+		}
+
+		snapshot = robservations.Head{
+			ID: h.ID(), Generation: h.Generation(), Shards: h.NumberOfShards(),
+			CreatedAt: createdAt, Series: status.NumSeries(), RetainedHeads: len(ar.proxy.Heads()),
+		}
+
+		for shard := range h.RangeShards() {
+			target, input := shard.LSSAllocatedMemory()
+			snapshot.NativeBytes += target + input + shard.DSAllocatedMemory()
+			snapshot.WALBytes += shard.WalCurrentSize()
+		}
+
+		snapshot.Append = ar.appendObservations.Snapshot()
+
+		return nil
+	})
+
+	return snapshot, err
 }
 
 // activeHeadIsInQueryRange reports whether the active head can hold data for the [mint, maxt]
@@ -399,9 +517,22 @@ func activeHeadIsInQueryRange(timeInterval cppbridge.TimeInterval, mint, maxt in
 	return mint <= timeInterval.MaxT && maxt >= timeInterval.MinT
 }
 
+// headIsOutOfQueryRange reports whether the [pp_storage.Head] holds no data for the [mint, maxt]
+// query range.
+//
+// [headTimeInterval] obtains the bounds of every shard whose cached interval is unknown, computing them
+// from the data storage, so the interval here is never a guess. An invalid interval therefore means the
+// head holds no data at all, and the comparison below puts such a head out of every query range.
+func headIsOutOfQueryRange(head *pp_storage.Head, mint, maxt int64) bool {
+	timeInterval := headTimeInterval(head)
+
+	return mint > timeInterval.MaxT || maxt < timeInterval.MinT
+}
+
 // headTimeInterval returns [cppbridge.TimeInterval] from [pp_storage.Head].
 func headTimeInterval(head *pp_storage.Head) cppbridge.TimeInterval {
 	timeInterval := cppbridge.NewInvalidTimeInterval()
+
 	for _, shard := range head.Shards() {
 		interval := shard.TimeInterval(false)
 		timeInterval.MinT = min(interval.MinT, timeInterval.MinT)

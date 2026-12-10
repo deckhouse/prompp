@@ -38,6 +38,9 @@ class Scraper {
 
   template <Utf8ValidationMode validation_mode>
   [[nodiscard]] Error parse_impl(std::span<char> buffer, Primitives::Timestamp default_timestamp) {
+    metric_buffer_.initialize(buffer.size() / 4);
+    metadata_buffer_.initialize(buffer.size() / 128);
+
     if constexpr (validation_mode == Utf8ValidationMode::kWholeInput) {
       if (!simdutf::validate_utf8(buffer.data(), buffer.size())) [[unlikely]] {
         // The scraper may be reused, and the markup of the previous parse points into a buffer that the
@@ -47,8 +50,6 @@ class Scraper {
       }
     }
 
-    metric_buffer_.initialize(buffer.size() / 4);
-    metadata_buffer_.initialize(buffer.size() / 128);
     labels_.reserve(255);
 
     default_timestamp_ = default_timestamp;

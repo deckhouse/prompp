@@ -108,6 +108,7 @@ func (s *inverseMixedSuite) TestMixedMetadata() {
 	s.checkMetadata(s.mixedQuerier, s.mixedSeries)
 }
 
+//revive:disable-next-line:cognitive-complexity // this is test
 func (s *inverseMixedSuite) TestMixedSelectSamples() {
 	for _, typ := range []labels.MatchType{labels.MatchEqual, labels.MatchNotEqual, labels.MatchRegexp, labels.MatchNotRegexp} {
 		for _, value := range []string{"", ".+", ".*", "a.*", "a|b", "(?s:.+)", "no-match"} {
@@ -177,7 +178,7 @@ func (s *inverseMixedSuite) checkMetadata(q storage.Querier, allSeries []storage
 	}
 }
 
-func (s *inverseMixedSuite) matchers(typ labels.MatchType, value string) []*labels.Matcher {
+func (*inverseMixedSuite) matchers(typ labels.MatchType, value string) []*labels.Matcher {
 	return []*labels.Matcher{
 		labels.MustNewMatcher(labels.MatchEqual, "__name__", "inverse_metric"),
 		labels.MustNewMatcher(typ, "target", value),
