@@ -1089,7 +1089,7 @@ func closeLSSQueryResults(lssQueryResults []*cppbridge.LSSQueryResult) {
 	}
 }
 
-// queryLss fills snapshots and LSS results, including the total serialized label size for each shard.
+// queryLss obtains each shard's snapshot and matching series IDs without calculating encoded label sizes.
 // With sortSeries the matched IDs of every shard are ordered by labels; otherwise the C++ sort is skipped.
 //
 //revive:disable-next-line:cyclomatic but readable.

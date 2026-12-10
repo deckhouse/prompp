@@ -839,9 +839,8 @@ void prompp_primitives_group_series_by_label_names_result_free(void* args);
  * @brief free label set matches returned by prompp_primitives_snapshot_query
  *
  * @param args {
- *     matches     []uint32 // matched series ids
- *     label_bytes uint64   // total serialized size in bytes
- *     status      uint32   // query status
+ *     matches []uint32 // matched series ids
+ *     status  uint32   // query status
  * }
  */
 void prompp_primitives_lss_query_result_free(void* args);
