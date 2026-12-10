@@ -113,7 +113,7 @@ func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ct
 
 	status, err := s.queryHeadStatus(ctx, ahead, 0)
 	if err != nil {
-		// error may be only head is rotated, skip
+		// Keep both series gauges at their last published values.
 		return
 	}
 
