@@ -24,23 +24,24 @@ func NewInstantSeriesSlice(size int, defaultTimestamp int64) []InstantSeries {
 
 // InstantSeriesSet iterates over the populated slots of a shard's instant query.
 type InstantSeriesSet struct {
-	labelSets                   cppbridge.SerializedLabelSets
-	valueNotFoundTimestampValue int64
-	nextSeriesIndex             int
-	instantSeries               []InstantSeries
+	labelSets       cppbridge.SerializedLabelSets
+	nextSeriesIndex int
+	instantSeries   []InstantSeries
+	needsLabels     bool
 }
 
-// NewInstantSeriesSet pairs the native sample slots with label sets in the same order.
+// NewInstantSeriesSet takes ownership of the sample slots after the native query has finished.
+// The IDs must be in slot order and remain valid until this function returns.
 func NewInstantSeriesSet(
 	instantSeries []InstantSeries,
-	labelSets cppbridge.SerializedLabelSets,
+	snapshot *cppbridge.LabelSetSnapshot,
+	ids []uint32,
 	valueNotFoundTimestampValue int64,
 ) *InstantSeriesSet {
-	return &InstantSeriesSet{
-		labelSets:                   labelSets,
-		valueNotFoundTimestampValue: valueNotFoundTimestampValue,
-		instantSeries:               instantSeries,
-	}
+	set := &InstantSeriesSet{instantSeries: instantSeries}
+	set.packLabels(snapshot, ids, valueNotFoundTimestampValue)
+
+	return set
 }
 
 // At returns full series. Returned series should be iterable even after Next is called.
@@ -55,25 +56,64 @@ func (*InstantSeriesSet) Err() error {
 
 // Next return true if exist there is a next series and false otherwise.
 func (ss *InstantSeriesSet) Next() bool {
-	for index := ss.nextSeriesIndex; index < len(ss.instantSeries); index++ {
-		ss.nextSeriesIndex = index + 1
-		series := &ss.instantSeries[index]
-
-		if series.Timestamp == ss.valueNotFoundTimestampValue {
-			continue
-		}
-
-		series.LabelSet = labels.FromSerialized(ss.labelSets.At(index))
-
-		return true
+	index := ss.nextSeriesIndex
+	if index >= len(ss.instantSeries) {
+		return false
 	}
 
-	return false
+	ss.instantSeries[index].LabelSet = labels.FromSerialized(ss.labelSets.At(index))
+	ss.nextSeriesIndex++
+
+	return true
 }
 
 // Warnings a collection of warnings for the whole set.
 func (*InstantSeriesSet) Warnings() annotations.Annotations {
 	return nil
+}
+
+// packLabels compacts the populated slots in order after the last native write.
+func (ss *InstantSeriesSet) packLabels(snapshot *cppbridge.LabelSetSnapshot, ids []uint32, missingTimestamp int64) {
+	ss.needsLabels = false
+	slots := ss.instantSeries
+	count := 0
+	for count < len(slots) && slots[count].Timestamp != missingTimestamp {
+		count++
+	}
+
+	if count == len(slots) {
+		ss.labelSets = snapshot.SerializeLabelSets(ids)
+
+		return
+	}
+
+	firstMissing := count
+	for i := firstMissing + 1; i < len(slots); i++ {
+		if slots[i].Timestamp != missingTimestamp {
+			slots[count] = slots[i]
+			count++
+		}
+	}
+
+	if count == 0 {
+		ss.instantSeries = nil
+
+		return
+	}
+
+	ss.instantSeries = slots[:count]
+	if count == firstMissing {
+		ids = ids[:count]
+	} else {
+		packedIDs := make([]uint32, count)
+		copy(packedIDs, ids[:firstMissing])
+		for i := firstMissing; i < count; i++ {
+			packedIDs[i] = slots[i].SeriesID
+		}
+		ids = packedIDs
+	}
+
+	ss.labelSets = snapshot.SerializeLabelSets(ids)
 }
 
 //

@@ -423,6 +423,7 @@ func (s *QuerierSuite) TestSparseLabelsAfterSelect() {
 		function   string
 		seriesType prom_storage.Series
 	}{
+		{name: "instant", seriesType: (*querier.InstantSeries)(nil)},
 		{name: "range", seriesType: (*querier.Series)(nil)},
 		{name: "aggregate", function: "max_over_time", seriesType: (*querier.AggrSeries)(nil)},
 		{name: "stale", function: "sum", seriesType: (*querier.StaleNaNSeries)(nil)},
@@ -438,6 +439,10 @@ func (s *QuerierSuite) TestSparseLabelsAfterSelect() {
 			s.Run(path.name+"/"+order.name, func() {
 				// Act
 				hints := &prom_storage.SelectHints{Start: 10, End: 15, Step: 5, Range: 5, Func: path.function}
+				if path.name == "instant" {
+					hints = &prom_storage.SelectHints{Start: 10, End: firstTimestamp}
+				}
+
 				set := q.Select(s.context, order.sorted, hints, matcher)
 				runtime.GC()
 
@@ -478,7 +483,7 @@ func (s *QuerierSuite) TestSparseLabelsAfterSelect() {
 					switch path.name {
 					case "range":
 						s.Equal([]cppbridge.Sample{first, {Timestamp: lastTimestamp, Value: -first.Value}}, results[i].Samples)
-					case "aggregate":
+					case "instant", "aggregate":
 						s.Equal([]cppbridge.Sample{first}, results[i].Samples)
 					case "stale":
 						s.Require().Len(results[i].Samples, 1)

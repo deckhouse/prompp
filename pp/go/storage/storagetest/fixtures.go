@@ -286,9 +286,7 @@ func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueN
 		return nil, fmt.Errorf("invalid data storage query result status")
 	}
 
-	labelSets := snapshot.SerializeLabelSets(lssQueryResult.IDs())
-
-	return querier.NewInstantSeriesSet(instantSeries, labelSets, valueNotFoundTimestampValue), nil
+	return querier.NewInstantSeriesSet(instantSeries, snapshot, lssQueryResult.IDs(), valueNotFoundTimestampValue), nil
 }
 
 const (

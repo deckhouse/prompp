@@ -384,7 +384,6 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 				return nil
 			}
 
-			snapshot := snapshots[shardID]
 			ids := lssQueryResult.IDs()
 			instantSeries := NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
@@ -397,12 +396,16 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 			slots.Since(shardID, slotDataStorageQuery, start)
 
 			if result.Status == cppbridge.DataStorageQueryStatusNeedDataLoad {
+				seriesSets[shardID] = &InstantSeriesSet{instantSeries: instantSeries, needsLabels: true}
 				loadAndQueryWaiter.Add(s, result.Querier)
+
+				return nil
 			}
 
 			seriesSets[shardID] = NewInstantSeriesSet(
 				instantSeries,
-				snapshot.SerializeLabelSets(ids),
+				snapshots[shardID],
+				ids,
 				valueNotFoundTimestampValue,
 			)
 
@@ -426,6 +429,13 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 
 	if hasQueries {
 		stats.lap.Mark(stageDataLoadWait)
+		for shardID, seriesSet := range seriesSets {
+			// Every shard uses [InstantSeriesSet], including shards without matches.
+			set := seriesSet.(*InstantSeriesSet)
+			if set.needsLabels {
+				set.packLabels(snapshots[shardID], lssQueryResults[shardID].IDs(), valueNotFoundTimestampValue)
+			}
+		}
 	}
 
 	result := newShardSeriesSet(resources.seriesSets, sortSeries)
