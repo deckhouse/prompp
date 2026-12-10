@@ -137,6 +137,17 @@ func (lss *LabelSetSnapshot) CopyAddedSeries(bitsetSeries *BitsetSeries, destina
 	return idsMapping
 }
 
+// SerializeLabelSets returns a Go-owned batch of serialized label sets in the order of ids.
+// The IDs must belong to this snapshot and remain valid until the method returns.
+func (lss *LabelSetSnapshot) SerializeLabelSets(ids []uint32) SerializedLabelSets {
+	if len(ids) == 0 {
+		return SerializedLabelSets{}
+	}
+
+	size := primitivesSnapshotSerializedLabelSetsSize(lss.pointer, ids)
+	return lss.SerializeSizedLabelSets(ids, size)
+}
+
 // SerializeSizedLabelSets writes label sets in the order of ids using their exact packed byte size.
 // The size must have been calculated for those IDs on this snapshot, and the IDs must remain valid during the call.
 // The returned batch is Go-owned and does not retain the IDs or snapshot.

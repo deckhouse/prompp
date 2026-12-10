@@ -177,36 +177,32 @@ void prompp_series_data_serialize_series_ref_labels(void* args, void* res);
 void prompp_series_data_serialized_data_dtor(void* args);
 
 /**
- * @brief Query instant samples and calculate the packed label size in input ID order.
+ * @brief Query instant samples in input ID order.
  *
  * @param args {
  *        dataStorage uintptr      // pointer to constructed data storage
  *        labelSetIDs []uint32     // series ids
  *        timestamp   int64        // timestamp
  *        samples     uintptr      // pointer to samples data
- *        snapshot    uintptr      // snapshot associated with labelSetIDs
  * }
  * @param res {
  *     InstantQuerier uintptr // pointer to constructed Querier if data loading is needed
  *     Status uint8           // status of a query (0 - Success, 1 - Data loading is needed)
- *     labelBytes uint64      // exact packed size for all labelSetIDs, including deferred slots
  * }
  */
 void prompp_series_data_data_storage_instant_query(void* args, void* res);
 
 /**
- * @brief Fill stalenan series in input ID order and calculate the packed label size.
+ * @brief Fill stale NaN series in input ID order.
  *
  * @param args {
  *        dataStorage uintptr  // pointer to constructed data storage
  *        seriesIds   []uint32 // series ids
  *        series      uintptr  // pointer to []querier.StaleNaNSeries (same length as seriesIds);
  *                             // timestamp and seriesID fields are filled from storage
- *        snapshot    uintptr  // snapshot associated with seriesIds
  * }
- * @param res uint64 // exact packed size for all seriesIds, including slots without samples
  */
-void prompp_series_data_data_storage_query_stalenan_series(void* args, void* res);
+void prompp_series_data_data_storage_query_stalenan_series(void* args);
 
 /**
  * @brief finishes all Queriers after data load.

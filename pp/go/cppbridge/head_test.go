@@ -256,10 +256,10 @@ func (s *HeadSuite) TestInstantQuery() {
 	// Act
 
 	result := dataStorage.InstantQuery(
-		snapshot, targetTimestamp, seriesIDs,
+		targetTimestamp, seriesIDs,
 		uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 -- native sample slots.
 	)
-	batch := snapshot.SerializeSizedLabelSets(seriesIDs, result.LabelBytes)
+	batch := snapshot.SerializeLabelSets(seriesIDs)
 
 	// Assert
 	s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
@@ -289,7 +289,6 @@ func (s *HeadSuite) TestQueryStaleNaNSeriesRotatedLSS() {
 	series[0].timestamp = -1
 	series[1].timestamp = -1
 	s.dataStorage.QueryStaleNaNSeries(
-		s.lss.CreateLabelSetSnapshot(),
 		[]uint32{id1, id0},
 		uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 // it's meant to be that way
 	)
@@ -311,7 +310,6 @@ func (s *HeadSuite) TestQueryStaleNaNSeriesRotatedLSSWithEmptySeries() {
 	series[0].timestamp = -1
 	series[1].timestamp = -1
 	s.dataStorage.QueryStaleNaNSeries(
-		s.lss.CreateLabelSetSnapshot(),
 		[]uint32{id1, id0},
 		uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 // it's meant to be that way
 	)
@@ -334,12 +332,11 @@ func (s *HeadSuite) TestQueryStaleNaNSeriesRotatedLSSWithNonExistingSeries() {
 	series[1].timestamp = -1
 	snapshot := s.lss.CreateLabelSetSnapshot()
 	ids := []uint32{id1, id0}
-	labelBytes := s.dataStorage.QueryStaleNaNSeries(
-		snapshot,
+	s.dataStorage.QueryStaleNaNSeries(
 		ids,
 		uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 // it's meant to be that way
 	)
-	batch := snapshot.SerializeSizedLabelSets(ids, labelBytes)
+	batch := snapshot.SerializeLabelSets(ids)
 
 	// Assert
 	s.Equal([]testStaleNaNSeries{{timestamp: -1, seriesID: 1}, {timestamp: 5, seriesID: 0}}, series)

@@ -159,6 +159,17 @@ extern "C" void prompp_primitives_snapshot_query(void* args, void* res) {
   };
 }
 
+extern "C" void prompp_primitives_snapshot_serialized_label_sets_size(void* args, void* res) {
+  struct Arguments {
+    SnapshotLSSVariantPtr snapshot;
+    PromPP::Primitives::Go::SliceView<const uint32_t> ids;
+  };
+
+  const auto* in = static_cast<const Arguments*>(args);
+  *static_cast<uint64_t*>(res) =
+      std::visit([in](const auto& snapshot) { return entrypoint::snapshot_label_serialization::size(snapshot, in->ids); }, *in->snapshot);
+}
+
 extern "C" void prompp_primitives_snapshot_serialize_label_sets(void* args, void* res) {
   using PromPP::Primitives::Go::SliceView;
 

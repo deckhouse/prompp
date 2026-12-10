@@ -106,6 +106,17 @@ void prompp_primitives_lss_query_selector(void* args, void* res);
 void prompp_primitives_snapshot_query(void* args, void* res);
 
 /**
+ * @brief calculate the packed byte size of label sets in the snapshot
+ *
+ * @param args {
+ *     snapshot uintptr  // snapshot associated with ids
+ *     ids      []uint32 // series ids
+ * }
+ * @param res uint64 // exact packed size for ids
+ */
+void prompp_primitives_snapshot_serialized_label_sets_size(void* args, void* res);
+
+/**
  * @brief serialize matched label sets into caller-owned buffers in id order
  *
  * @param args {

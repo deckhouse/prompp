@@ -42,9 +42,8 @@ type Task interface {
 
 // DataStorage the minimum required [DataStorage] implementation.
 type DataStorage interface {
-	// InstantQuery fills instant sample slots and returns the total packed label size for ids.
+	// InstantQuery fills instant sample slots in the order of ids.
 	InstantQuery(
-		snapshot *cppbridge.LabelSetSnapshot,
 		maxt int64,
 		ids []uint32,
 		samples uintptr,
@@ -57,8 +56,8 @@ type DataStorage interface {
 		hints *storage.SelectHints,
 	) cppbridge.DataStorageQueryResult
 
-	// QueryStaleNaNSeries fills the native series slots and returns the total packed label size for ids.
-	QueryStaleNaNSeries(snapshot *cppbridge.LabelSetSnapshot, ids []uint32, series uintptr) uint64
+	// QueryStaleNaNSeries fills the native series slots in the order of ids.
+	QueryStaleNaNSeries(ids []uint32, series uintptr)
 
 	// WithRLock calls fn on raw [cppbridge.DataStorage] with read lock.
 	WithRLock(fn func(ds *cppbridge.DataStorage) error) error

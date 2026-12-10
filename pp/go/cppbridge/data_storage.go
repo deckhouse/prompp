@@ -157,31 +157,24 @@ func (ds *DataStorage) Query(query DataStorageQuery, downsamplingMs int64, selec
 }
 
 // InstantQuery writes the closest sample at or before targetTimestamp for each ID into the native-layout sample slice.
-// The result includes the exact packed label size for all IDs from snapshot, even when samples require loading.
 // The caller must keep the IDs and sample slots valid through [DataStorage.QueryFinal] if loading is needed.
 func (ds *DataStorage) InstantQuery(
-	snapshot *LabelSetSnapshot,
 	targetTimestamp int64,
 	labelSetIDs []uint32,
 	samples uintptr,
 ) InstantQueryResult {
-	r := seriesDataDataStorageInstantQuery(ds.dataStorage, snapshot.pointer, labelSetIDs, targetTimestamp, samples)
+	r := seriesDataDataStorageInstantQuery(ds.dataStorage, labelSetIDs, targetTimestamp, samples)
 	runtime.KeepAlive(ds)
-	runtime.KeepAlive(snapshot)
 	runtime.KeepAlive(labelSetIDs)
 
 	return r
 }
 
 // QueryStaleNaNSeries writes the first sample timestamp and ID for each series into the native-layout series slice.
-// It returns the exact packed label size for all input IDs from snapshot, including those without samples.
-func (ds *DataStorage) QueryStaleNaNSeries(snapshot *LabelSetSnapshot, seriesIDs []uint32, series uintptr) uint64 {
-	labelBytes := seriesDataDataStorageQueryStaleNaNSeries(ds.dataStorage, snapshot.pointer, seriesIDs, series)
+func (ds *DataStorage) QueryStaleNaNSeries(seriesIDs []uint32, series uintptr) {
+	seriesDataDataStorageQueryStaleNaNSeries(ds.dataStorage, seriesIDs, series)
 	runtime.KeepAlive(ds)
-	runtime.KeepAlive(snapshot)
 	runtime.KeepAlive(seriesIDs)
-
-	return labelBytes
 }
 
 func (ds *DataStorage) QueryFinal(queriers []uintptr) {

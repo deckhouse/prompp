@@ -265,20 +265,16 @@ extern "C" void prompp_series_data_data_storage_instant_query(void* args, void* 
     SliceView<LabelSetID> label_set_ids;
     Timestamp timestamp;
     entrypoint::types::SampleWithGoLabels* samples;
-    entrypoint::types::SnapshotLSSVariantPtr snapshot;
   };
 
   struct Result {
     QuerierVariantPtr querier;
     QueryStatus status;
-    uint64_t label_bytes;
   };
-  static_assert(sizeof(Result) == 2 * sizeof(void*) + sizeof(uint64_t) && alignof(Result) == alignof(void*));
+  static_assert(sizeof(Result) == 2 * sizeof(void*) && alignof(Result) == alignof(void*));
 
   const auto in = static_cast<Arguments*>(args);
-  const auto label_bytes =
-      std::visit([in](const auto& snapshot) { return entrypoint::snapshot_label_serialization::size(snapshot, in->label_set_ids); }, *in->snapshot);
-  const auto out = new (res) Result{.querier = nullptr, .status = QueryStatus::kSuccess, .label_bytes = label_bytes};
+  const auto out = new (res) Result{.querier = nullptr, .status = QueryStatus::kSuccess};
 
   auto samples = std::span(in->samples, in->label_set_ids.size());
   std::visit(
@@ -310,14 +306,13 @@ extern "C" void prompp_series_data_data_storage_query_final(void* args) {
   }
 }
 
-extern "C" void prompp_series_data_data_storage_query_stalenan_series(void* args, void* res) {
+extern "C" void prompp_series_data_data_storage_query_stalenan_series(void* args) {
   using series_data::Decoder;
 
   struct Arguments {
     DataStoragePtr data_storage;
     SliceView<const LabelSetID> series_ids;
     entrypoint::types::StaleNaNSeriesWithGoLabels* series;
-    entrypoint::types::SnapshotLSSVariantPtr snapshot;
   };
 
   const auto in = static_cast<Arguments*>(args);
@@ -332,9 +327,6 @@ extern "C" void prompp_series_data_data_storage_query_stalenan_series(void* args
         }
       },
       *in->data_storage);
-  const auto label_bytes =
-      std::visit([in](const auto& snapshot) { return entrypoint::snapshot_label_serialization::size(snapshot, in->series_ids); }, *in->snapshot);
-  std::construct_at(static_cast<uint64_t*>(res), label_bytes);
 }
 
 extern "C" void prompp_series_data_data_storage_allocated_memory(void* args, void* res) {

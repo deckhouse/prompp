@@ -47,15 +47,14 @@ func (ds *DataStorage) DecodeSegment(decoder *cppbridge.HeadWalDecoder, data []b
 	return decoder.DecodeToDataStorage(data, ds.dataStorage)
 }
 
-// InstantQuery fills instant sample slots and returns the total packed label size for ids.
+// InstantQuery fills instant sample slots in the order of ids.
 func (ds *DataStorage) InstantQuery(
-	snapshot *cppbridge.LabelSetSnapshot,
 	targetTimestamp int64,
 	ids []uint32,
 	samples uintptr,
 ) cppbridge.InstantQueryResult {
 	ds.locker.RLock()
-	res := ds.dataStorage.InstantQuery(snapshot, targetTimestamp, ids, samples)
+	res := ds.dataStorage.InstantQuery(targetTimestamp, ids, samples)
 	ds.locker.RUnlock()
 	return res
 }
@@ -87,13 +86,11 @@ func (ds *DataStorage) QueryFinal(queriers []uintptr) {
 	ds.locker.RUnlock()
 }
 
-// QueryStaleNaNSeries fills the native series slots and returns the total packed label size for ids.
-func (ds *DataStorage) QueryStaleNaNSeries(snapshot *cppbridge.LabelSetSnapshot, ids []uint32, series uintptr) uint64 {
+// QueryStaleNaNSeries fills the native series slots in the order of ids.
+func (ds *DataStorage) QueryStaleNaNSeries(ids []uint32, series uintptr) {
 	ds.locker.RLock()
-	labelBytes := ds.dataStorage.QueryStaleNaNSeries(snapshot, ids, series)
+	ds.dataStorage.QueryStaleNaNSeries(ids, series)
 	ds.locker.RUnlock()
-
-	return labelBytes
 }
 
 // QueryStatus get head status from [DataStorage].

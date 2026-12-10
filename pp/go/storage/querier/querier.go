@@ -390,7 +390,6 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 
 			start := slots.Start()
 			result := s.DataStorage().InstantQuery(
-				snapshot,
 				maxt,
 				ids,
 				uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 // it's meant to be that way
@@ -403,7 +402,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 
 			seriesSets[shardID] = NewInstantSeriesSet(
 				instantSeries,
-				snapshot.SerializeSizedLabelSets(ids, result.LabelBytes),
+				snapshot.SerializeLabelSets(ids),
 				valueNotFoundTimestampValue,
 			)
 
@@ -570,16 +569,13 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	sortSeries bool,
 	mint, maxt int64,
 ) storage.SeriesSet {
-	staleNaNResults := make([]struct {
-		series     []StaleNaNSeries
-		labelBytes uint64
-	}, len(lssQueryResults))
-	for i := range staleNaNResults {
+	staleNaNSeries := make([][]StaleNaNSeries, len(lssQueryResults))
+	for i := range staleNaNSeries {
 		if lssQueryResults[i] == nil {
 			continue
 		}
 
-		staleNaNResults[i].series = NewStaleNaNSeriesSlice(lssQueryResults[i].Len(), DefaultNotFoundTimestampValue)
+		staleNaNSeries[i] = NewStaleNaNSeriesSlice(lssQueryResults[i].Len(), DefaultNotFoundTimestampValue)
 	}
 
 	tds := q.head.CreateTask(
@@ -591,11 +587,9 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 				return nil
 			}
 
-			result := &staleNaNResults[shardID]
-			result.labelBytes = shard.DataStorage().QueryStaleNaNSeries(
-				snapshots[shardID],
+			shard.DataStorage().QueryStaleNaNSeries(
 				res.IDs(),
-				uintptr(unsafe.Pointer(unsafe.SliceData(result.series))), // #nosec G103 -- native series slots.
+				uintptr(unsafe.Pointer(unsafe.SliceData(staleNaNSeries[shardID]))), // #nosec G103 -- native series slots.
 			)
 
 			return nil
@@ -638,10 +632,9 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 			continue
 		}
 
-		result := staleNaNResults[shardID]
-		labelSets := snapshots[shardID].SerializeSizedLabelSets(lssQueryResults[shardID].IDs(), result.labelBytes)
+		labelSets := snapshots[shardID].SerializeLabelSets(lssQueryResults[shardID].IDs())
 		sNaNSeriesSets[shardID] = NewStaleNaNSeriesSet(
-			result.series,
+			staleNaNSeries[shardID],
 			labelSets,
 			DefaultNotFoundTimestampValue,
 		)

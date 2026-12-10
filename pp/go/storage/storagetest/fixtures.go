@@ -279,14 +279,14 @@ func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueN
 	instantSeries := querier.NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
 	dsQueryResult := ds.InstantQuery(
-		snapshot, targetTimestamp, lssQueryResult.IDs(),
+		targetTimestamp, lssQueryResult.IDs(),
 		uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 -- native sample slots.
 	)
 	if dsQueryResult.Status != cppbridge.DataStorageQueryStatusSuccess {
 		return nil, fmt.Errorf("invalid data storage query result status")
 	}
 
-	labelSets := snapshot.SerializeSizedLabelSets(lssQueryResult.IDs(), dsQueryResult.LabelBytes)
+	labelSets := snapshot.SerializeLabelSets(lssQueryResult.IDs())
 
 	return querier.NewInstantSeriesSet(instantSeries, labelSets, valueNotFoundTimestampValue), nil
 }
@@ -348,13 +348,12 @@ func StaleNaNQuery(
 
 	series := querier.NewStaleNaNSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
-	labelBytes := ds.QueryStaleNaNSeries(
-		snapshot,
+	ds.QueryStaleNaNSeries(
 		lssQueryResult.IDs(),
 		uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 // it's meant to be that way
 	)
 
-	labelSets := snapshot.SerializeSizedLabelSets(lssQueryResult.IDs(), labelBytes)
+	labelSets := snapshot.SerializeLabelSets(lssQueryResult.IDs())
 
 	return querier.NewStaleNaNSeriesSet(series, labelSets, valueNotFoundTimestampValue), nil
 }

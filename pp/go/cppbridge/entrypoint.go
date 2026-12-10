@@ -1562,6 +1562,23 @@ func primitivesSnapshotQuery(snapshot, selector uintptr, sortSeries bool) *LSSQu
 	return result
 }
 
+func primitivesSnapshotSerializedLabelSetsSize(snapshot uintptr, ids []uint32) uint64 {
+	args := struct {
+		snapshot uintptr
+		ids      []uint32
+	}{snapshot: snapshot, ids: ids}
+	var size uint64
+
+	testGC()
+	fastcgo.UnsafeCall2(
+		C.prompp_primitives_snapshot_serialized_label_sets_size,
+		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(&size)),
+	)
+
+	return size
+}
+
 func primitivesSnapshotSerializeLabelSets(snapshot uintptr, ids []uint32, data []byte, offsets []uint64) bool {
 	args := struct {
 		snapshot uintptr
@@ -2221,9 +2238,8 @@ type DataStorageQueryResult struct {
 
 // InstantQueryResult mirrors the native result of [DataStorage.InstantQuery].
 type InstantQueryResult struct {
-	Querier    uintptr
-	Status     uint8
-	LabelBytes uint64
+	Querier uintptr
+	Status  uint8
 }
 
 type PromqlCppFunctionType uint8
@@ -2283,7 +2299,7 @@ func seriesDataDataStorageQueryV2(
 }
 
 func seriesDataDataStorageInstantQuery(
-	dataStorage, snapshot uintptr,
+	dataStorage uintptr,
 	labelSetIDs []uint32,
 	timestamp int64,
 	samples uintptr,
@@ -2293,8 +2309,7 @@ func seriesDataDataStorageInstantQuery(
 		labelSetIDs []uint32
 		timestamp   int64
 		samples     uintptr
-		snapshot    uintptr
-	}{dataStorage: dataStorage, labelSetIDs: labelSetIDs, timestamp: timestamp, samples: samples, snapshot: snapshot}
+	}{dataStorage: dataStorage, labelSetIDs: labelSetIDs, timestamp: timestamp, samples: samples}
 	var res InstantQueryResult
 
 	testGC()
@@ -2307,23 +2322,18 @@ func seriesDataDataStorageInstantQuery(
 	return res
 }
 
-func seriesDataDataStorageQueryStaleNaNSeries(dataStorage, snapshot uintptr, seriesIDs []uint32, series uintptr) uint64 {
+func seriesDataDataStorageQueryStaleNaNSeries(dataStorage uintptr, seriesIDs []uint32, series uintptr) {
 	args := struct {
 		dataStorage uintptr
 		seriesIDs   []uint32
 		series      uintptr
-		snapshot    uintptr
-	}{dataStorage: dataStorage, seriesIDs: seriesIDs, series: series, snapshot: snapshot}
-	var labelBytes uint64
+	}{dataStorage: dataStorage, seriesIDs: seriesIDs, series: series}
 
 	testGC()
-	fastcgo.UnsafeCall2(
+	fastcgo.UnsafeCall1(
 		C.prompp_series_data_data_storage_query_stalenan_series,
 		uintptr(unsafe.Pointer(&args)),
-		uintptr(unsafe.Pointer(&labelBytes)),
 	)
-
-	return labelBytes
 }
 
 func seriesDataDataStorageQueryFinal(queriers []uintptr) {

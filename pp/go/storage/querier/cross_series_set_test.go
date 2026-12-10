@@ -89,15 +89,14 @@ func (s *CrossSeriesSetSuite) query(
 
 	valueNotFoundTimestampValue := int64(0)
 	staleNaNSeries := querier.NewStaleNaNSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
-	labelBytes := ds.QueryStaleNaNSeries(
-		snapshot,
+	ds.QueryStaleNaNSeries(
 		lssQueryResult.IDs(),
 		uintptr(unsafe.Pointer(unsafe.SliceData(staleNaNSeries))), // #nosec G103 // it's meant to be that way
 	)
 
 	sNaNSS := querier.NewStaleNaNSeriesSet(
 		staleNaNSeries,
-		snapshot.SerializeSizedLabelSets(lssQueryResult.IDs(), labelBytes),
+		snapshot.SerializeLabelSets(lssQueryResult.IDs()),
 		valueNotFoundTimestampValue,
 	)
 
