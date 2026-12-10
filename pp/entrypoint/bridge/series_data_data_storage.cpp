@@ -232,7 +232,7 @@ extern "C" void prompp_series_data_serialized_data_series_refs(void* args, void*
   new (res) Result{.refs = refs.data(), .size = refs.size(), .label_bytes = label_bytes};
 }
 
-extern "C" void prompp_series_data_serialize_series_ref_labels(void* args) {
+extern "C" void prompp_series_data_serialize_series_ref_labels(void* args, void* res) {
   struct Arguments {
     entrypoint::types::SnapshotLSSVariantPtr snapshot;
     SliceView<const entrypoint::types::SeriesRef> refs;
@@ -242,9 +242,9 @@ extern "C" void prompp_series_data_serialize_series_ref_labels(void* args) {
 
   auto* in = static_cast<Arguments*>(args);
   const auto ids = in->refs.span() | std::views::transform(&entrypoint::types::SeriesRef::series_id);
-  std::visit(
+  *static_cast<bool*>(res) = std::visit(
       [in, &ids](const auto& snapshot) {
-        entrypoint::snapshot_label_serialization::write(snapshot, ids, {in->data.data(), in->data.size()}, {in->offsets.data(), in->offsets.size()});
+        return entrypoint::snapshot_label_serialization::write(snapshot, ids, {in->data.data(), in->data.size()}, {in->offsets.data(), in->offsets.size()});
       },
       *in->snapshot);
 }

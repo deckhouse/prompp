@@ -1562,7 +1562,7 @@ func primitivesSnapshotQuery(snapshot, selector uintptr, sortSeries bool) *LSSQu
 	return result
 }
 
-func primitivesSnapshotSerializeLabelSets(snapshot uintptr, ids []uint32, data []byte, offsets []uint64) {
+func primitivesSnapshotSerializeLabelSets(snapshot uintptr, ids []uint32, data []byte, offsets []uint64) bool {
 	args := struct {
 		snapshot uintptr
 		ids      []uint32
@@ -1574,12 +1574,16 @@ func primitivesSnapshotSerializeLabelSets(snapshot uintptr, ids []uint32, data [
 		data:     data,
 		offsets:  offsets,
 	}
+	var written bool
 
 	testGC()
-	fastcgo.UnsafeCall1(
+	fastcgo.UnsafeCall2(
 		C.prompp_primitives_snapshot_serialize_label_sets,
 		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(&written)),
 	)
+
+	return written
 }
 
 func primitivesGroupSeriesByLabelNames(snapshot uintptr, seriesIDs []uint32, labelNameIDs []uint32) [][]uint32 {
@@ -2528,19 +2532,23 @@ func seriesDataSerializedDataSeriesRefs(serializedData, snapshot uintptr) ([]Ser
 	return unsafe.Slice(res.refs, res.size), res.labelBytes // #nosec G103 -- serialized data owns the native slice.
 }
 
-func seriesDataSerializeSeriesRefLabels(snapshot uintptr, refs []SeriesRef, data []byte, offsets []uint64) {
+func seriesDataSerializeSeriesRefLabels(snapshot uintptr, refs []SeriesRef, data []byte, offsets []uint64) bool {
 	args := struct {
 		snapshot uintptr
 		refs     []SeriesRef
 		data     []byte
 		offsets  []uint64
 	}{snapshot: snapshot, refs: refs, data: data, offsets: offsets}
+	var written bool
 
 	testGC()
-	fastcgo.UnsafeCall1(
+	fastcgo.UnsafeCall2(
 		C.prompp_series_data_serialize_series_ref_labels,
 		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(&written)),
 	)
+
+	return written
 }
 
 func seriesDataDataStorageTimeInterval(dataStorage uintptr) TimeInterval {

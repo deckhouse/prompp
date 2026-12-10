@@ -159,7 +159,7 @@ extern "C" void prompp_primitives_snapshot_query(void* args, void* res) {
   };
 }
 
-extern "C" void prompp_primitives_snapshot_serialize_label_sets(void* args) {
+extern "C" void prompp_primitives_snapshot_serialize_label_sets(void* args, void* res) {
   using PromPP::Primitives::Go::SliceView;
 
   struct Arguments {
@@ -170,9 +170,9 @@ extern "C" void prompp_primitives_snapshot_serialize_label_sets(void* args) {
   };
 
   auto* in = static_cast<Arguments*>(args);
-  std::visit(
+  *static_cast<bool*>(res) = std::visit(
       [in](const auto& snapshot) {
-        entrypoint::snapshot_label_serialization::write(snapshot, in->ids, {in->data.data(), in->data.size()}, {in->offsets.data(), in->offsets.size()});
+        return entrypoint::snapshot_label_serialization::write(snapshot, in->ids, {in->data.data(), in->data.size()}, {in->offsets.data(), in->offsets.size()});
       },
       *in->snapshot);
 }

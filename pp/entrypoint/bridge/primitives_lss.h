@@ -114,8 +114,9 @@ void prompp_primitives_snapshot_query(void* args, void* res);
  *     data     []byte   // exact serialized size for ids
  *     offsets  []uint64 // len(ids) + 1 byte offsets; last offset is len(data)
  * }
+ * @param res bool // true if both buffers match the required sizes
  */
-void prompp_primitives_snapshot_serialize_label_sets(void* args);
+void prompp_primitives_snapshot_serialize_label_sets(void* args, void* res);
 
 /**
  * @brief group series by label name ids

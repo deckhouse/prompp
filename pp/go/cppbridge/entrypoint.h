@@ -807,8 +807,9 @@ void prompp_primitives_snapshot_query(void* args, void* res);
  *     data     []byte   // exact serialized size for ids
  *     offsets  []uint64 // len(ids) + 1 byte offsets; last offset is len(data)
  * }
+ * @param res bool // true if both buffers match the required sizes
  */
-void prompp_primitives_snapshot_serialize_label_sets(void* args);
+void prompp_primitives_snapshot_serialize_label_sets(void* args, void* res);
 
 /**
  * @brief group series by label name ids
@@ -1781,8 +1782,9 @@ void prompp_series_data_serialized_data_series_refs(void* args, void* res);
  *     data     []byte      // len(data) is the previously calculated byte size
  *     offsets  []uint64    // len(refs) + 1 offsets; last offset is len(data)
  * }
+ * @param res bool // true if both buffers match the required sizes
  */
-void prompp_series_data_serialize_series_ref_labels(void* args);
+void prompp_series_data_serialize_series_ref_labels(void* args, void* res);
 
 /**
  * @brief Destroy serialized data object.

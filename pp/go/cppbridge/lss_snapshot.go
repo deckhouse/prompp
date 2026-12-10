@@ -9,6 +9,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// serializedLabelSetSizeMismatch reports a mismatch between the measured and written label batch.
+const serializedLabelSetSizeMismatch = "cppbridge: serialized label set buffer size mismatch"
+
 var (
 	snapshotCreate = promauto.NewCounter(
 		prometheus.CounterOpts{
@@ -137,18 +140,26 @@ func (lss *LabelSetSnapshot) CopyAddedSeries(bitsetSeries *BitsetSeries, destina
 // SerializeSizedLabelSets writes label sets in the order of ids using their exact packed byte size.
 // The size must have been calculated for those IDs on this snapshot, and the IDs must remain valid during the call.
 // The returned batch is Go-owned and does not retain the IDs or snapshot.
-// SerializeSizedLabelSets panics if the total encoded size does not fit in an int.
+// SerializeSizedLabelSets panics if size is not exact or does not fit in an int.
 func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) SerializedLabelSets {
 	if len(ids) == 0 {
+		if size != 0 {
+			panic(serializedLabelSetSizeMismatch)
+		}
+
 		return SerializedLabelSets{}
 	}
 
 	data, offsets := allocateSerializedLabelSetBuffers(size, len(ids))
-	primitivesSnapshotSerializeLabelSets(lss.pointer, ids, data, offsets)
+	written := primitivesSnapshotSerializeLabelSets(lss.pointer, ids, data, offsets)
 	runtime.KeepAlive(lss)
 	runtime.KeepAlive(ids)
 	runtime.KeepAlive(data)
 	runtime.KeepAlive(offsets)
+
+	if !written {
+		panic(serializedLabelSetSizeMismatch)
+	}
 
 	return freezeSerializedLabelSets(data, offsets)
 }
@@ -158,15 +169,23 @@ func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) 
 // The returned batch is Go-owned and does not retain the refs or snapshot.
 func (lss *LabelSetSnapshot) serializeSeriesRefLabels(refs []SeriesRef, size uint64) SerializedLabelSets {
 	if len(refs) == 0 {
+		if size != 0 {
+			panic(serializedLabelSetSizeMismatch)
+		}
+
 		return SerializedLabelSets{}
 	}
 
 	data, offsets := allocateSerializedLabelSetBuffers(size, len(refs))
-	seriesDataSerializeSeriesRefLabels(lss.pointer, refs, data, offsets)
+	written := seriesDataSerializeSeriesRefLabels(lss.pointer, refs, data, offsets)
 	runtime.KeepAlive(lss)
 	runtime.KeepAlive(refs)
 	runtime.KeepAlive(data)
 	runtime.KeepAlive(offsets)
+
+	if !written {
+		panic(serializedLabelSetSizeMismatch)
+	}
 
 	return freezeSerializedLabelSets(data, offsets)
 }
@@ -247,7 +266,7 @@ func allocateSerializedLabelSetBuffers(size uint64, seriesCount int) (data []byt
 	return make([]byte, int(size)), make([]uint64, seriesCount+1)
 }
 
-// freezeSerializedLabelSets wraps the filled buffers as an immutable [SerializedLabelSets] without copying.
+// freezeSerializedLabelSets wraps successfully filled buffers as an immutable [SerializedLabelSets] without copying.
 // The caller must not modify either buffer after this call.
 func freezeSerializedLabelSets(data []byte, offsets []uint64) SerializedLabelSets {
 	return SerializedLabelSets{
