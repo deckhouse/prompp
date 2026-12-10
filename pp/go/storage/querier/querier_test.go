@@ -558,8 +558,11 @@ func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 	// Act
 	s.Require().NoError(services.UnloadUnusedSeriesDataWithHead(s.head))
 	storagetest.MustAppendTimeSeriesToLSSAndDataStorage(sh.LSS(), sh.DataStorage(), timeSeriesAfterUnload...)
-	sorted := q.Select(s.context, true, &prom_storage.SelectHints{}, matcher)
-	byID := q.Select(s.context, false, &prom_storage.SelectHints{}, matcher)
+	limitHints := &prom_storage.SelectHints{Func: "series", Limit: 1}
+	limitedSorted := q.Select(s.context, true, limitHints, matcher)
+	sorted := q.Select(s.context, true, &prom_storage.SelectHints{Func: limitHints.Func}, matcher)
+	byID := q.Select(s.context, false, &prom_storage.SelectHints{Limit: limitHints.Limit}, matcher)
+	limitedByID := q.Select(s.context, false, limitHints, matcher)
 	runtime.GC()
 
 	// Assert
@@ -587,6 +590,10 @@ func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 	}
 	s.Equal(expected, actual)
 	s.Equal([]storagetest.TimeSeries{expected[1], expected[0]}, storagetest.TimeSeriesFromSeriesSet(byID, true))
+	s.Equal(expected[:1], storagetest.TimeSeriesFromSeriesSet(limitedSorted, true))
+	s.Equal(expected[1:], storagetest.TimeSeriesFromSeriesSet(limitedByID, true))
+	s.Require().NoError(limitedSorted.Err())
+	s.Require().NoError(limitedByID.Err())
 }
 
 func (s *QuerierSuite) TestLabelNames() {

@@ -367,6 +367,12 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 		valueNotFoundTimestampValue = mint - 1
 	}
 
+	maxSeries := math.MaxInt
+	if hints != nil && hints.Func == "series" && hints.Limit > 0 {
+		// The API has already allowed for one extra result to detect truncation.
+		maxSeries = hints.Limit
+	}
+
 	resources.seriesSets = poolProvider.GetSeriesSet()
 	loadAndQueryWaiter := NewLoadAndQueryWaiter(q.head)
 	// Capture slice headers so the shard closure does not move the mutable resource owner to the heap.
@@ -395,19 +401,16 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 			)
 			slots.Since(shardID, slotDataStorageQuery, start)
 
+			set := &InstantSeriesSet{instantSeries: instantSeries}
+			seriesSets[shardID] = set
 			if result.Status == cppbridge.DataStorageQueryStatusNeedDataLoad {
-				seriesSets[shardID] = &InstantSeriesSet{instantSeries: instantSeries, needsLabels: true}
+				set.needsLabels = true
 				loadAndQueryWaiter.Add(s, result.Querier)
 
 				return nil
 			}
 
-			seriesSets[shardID] = NewInstantSeriesSet(
-				instantSeries,
-				snapshots[shardID],
-				ids,
-				valueNotFoundTimestampValue,
-			)
+			set.packLabels(snapshots[shardID], ids, valueNotFoundTimestampValue, maxSeries)
 
 			return nil
 		},
@@ -433,7 +436,9 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 			// Every shard uses [InstantSeriesSet], including shards without matches.
 			set := seriesSet.(*InstantSeriesSet)
 			if set.needsLabels {
-				set.packLabels(snapshots[shardID], lssQueryResults[shardID].IDs(), valueNotFoundTimestampValue)
+				set.packLabels(
+					snapshots[shardID], lssQueryResults[shardID].IDs(), valueNotFoundTimestampValue, maxSeries,
+				)
 			}
 		}
 	}

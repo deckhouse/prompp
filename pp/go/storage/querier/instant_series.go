@@ -39,7 +39,7 @@ func NewInstantSeriesSet(
 	valueNotFoundTimestampValue int64,
 ) *InstantSeriesSet {
 	set := &InstantSeriesSet{instantSeries: instantSeries}
-	set.packLabels(snapshot, ids, valueNotFoundTimestampValue)
+	set.packLabels(snapshot, ids, valueNotFoundTimestampValue, len(instantSeries))
 
 	return set
 }
@@ -72,12 +72,15 @@ func (*InstantSeriesSet) Warnings() annotations.Annotations {
 	return nil
 }
 
-// packLabels compacts the populated slots in order after the last native write.
-func (ss *InstantSeriesSet) packLabels(snapshot *cppbridge.LabelSetSnapshot, ids []uint32, missingTimestamp int64) {
+// packLabels compacts up to maxSeries populated slots in order after the last native write.
+func (ss *InstantSeriesSet) packLabels(
+	snapshot *cppbridge.LabelSetSnapshot, ids []uint32, missingTimestamp int64, maxSeries int,
+) {
 	ss.needsLabels = false
 	slots := ss.instantSeries
+	maxCount := min(maxSeries, len(slots))
 	count := 0
-	for count < len(slots) && slots[count].Timestamp != missingTimestamp {
+	for count < maxCount && slots[count].Timestamp != missingTimestamp {
 		count++
 	}
 
@@ -87,8 +90,8 @@ func (ss *InstantSeriesSet) packLabels(snapshot *cppbridge.LabelSetSnapshot, ids
 		return
 	}
 
-	firstMissing := count
-	for i := firstMissing + 1; i < len(slots); i++ {
+	prefixCount := count
+	for i := prefixCount + 1; i < len(slots) && count < maxCount; i++ {
 		if slots[i].Timestamp != missingTimestamp {
 			slots[count] = slots[i]
 			count++
@@ -102,12 +105,11 @@ func (ss *InstantSeriesSet) packLabels(snapshot *cppbridge.LabelSetSnapshot, ids
 	}
 
 	ss.instantSeries = slots[:count]
-	if count == firstMissing {
+	if count == prefixCount {
 		ids = ids[:count]
 	} else {
 		packedIDs := make([]uint32, count)
-		copy(packedIDs, ids[:firstMissing])
-		for i := firstMissing; i < count; i++ {
+		for i := range packedIDs {
 			packedIDs[i] = slots[i].SeriesID
 		}
 		ids = packedIDs
