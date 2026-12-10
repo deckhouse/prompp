@@ -224,6 +224,17 @@ func (s *RotatorSuite) TestRotate() {
 }
 
 func (s *RotatorSuite) TestCopySeriesOnRotate() {
+	s.Run("with shrink", func() {
+		s.checkCopySeriesOnRotate(shard.CopyLSSWithShrink)
+	})
+	s.Run("without shrink", func() {
+		s.checkCopySeriesOnRotate(shard.CopyAddedSeries)
+	})
+}
+
+func (s *RotatorSuite) checkCopySeriesOnRotate(copyShard func(source, destination *shard.Shard)) {
+	s.T().Helper()
+
 	// Arrange
 	ctx := s.T().Context()
 	segmentWriters := make([]*mock.SegmentWriterMock, shardsCount)
@@ -274,7 +285,7 @@ func (s *RotatorSuite) TestCopySeriesOnRotate() {
 		singleTickMediator{},
 		cfg,
 		headInformer,
-		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](shard.CopyLSSWithShrink),
+		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](copyShard),
 		rotatedTrigger,
 		nil,
 	)
