@@ -10,20 +10,6 @@ using entrypoint::types::SnapshotLSSVariantPtr;
 using PromPP::Primitives::Go::Slice;
 using PromPP::Primitives::Go::SliceView;
 
-void prompp_label_set_length(void* args, void* res) {
-  struct Arguments {
-    LssVariantPtr lss;
-    uint32_t series_id;
-  };
-  struct Result {
-    size_t length;
-  };
-
-  auto in = static_cast<Arguments*>(args);
-
-  std::visit([in, res](auto& lss) { new (res) Result{.length = lss[in->series_id].size()}; }, *in->lss);
-}
-
 extern "C" void prompp_label_set_serialize_from_snapshot(void* args, void* res) {
   using PromPP::Primitives::Go::Label;
   using PromPP::Primitives::Go::String;

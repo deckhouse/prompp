@@ -3,20 +3,6 @@ extern "C" {
 #endif
 
 /**
- * @brief get length label set by series id
- *
- * @param args {
- *     lss    uintptr // pointer to constructed lss;
- *     ls_id  uint32  // series id
- * }
- *
- * @param res {
- *     length int     // length of label set
- * }
- */
-void prompp_label_set_length(void* args, void* res);
-
-/**
  * @brief get label set by series id
  *
  * @param args {
