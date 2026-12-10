@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <string>
+
+#include "bare_bones/bit.h"
 #include "primitives/label_set.h"
 #include "series_data/encoder.h"
 #include "series_data/outdated_chunk_merger.h"
@@ -32,6 +35,12 @@ class StatusFixture : public ::testing::Test {
     status.chunk_count = storage_.chunks().non_empty_chunk_count();
     return status;
   }
+
+  [[nodiscard]] static Status get_lss_counts(const QueryableEncodingBimap& lss) {
+    Status status;
+    StatusGetterLSS<QueryableEncodingBimap, Status>{lss, 0}.get(status);
+    return status;
+  }
 };
 
 TEST_F(StatusFixture, EmptyLssAndStorage) {
@@ -42,6 +51,41 @@ TEST_F(StatusFixture, EmptyLssAndStorage) {
 
   // Assert
   EXPECT_EQ(Status{}, status);
+}
+
+TEST_F(StatusFixture, SeriesCountsForEmptyLss) {
+  // Act
+  const auto status = get_lss_counts(lss_);
+
+  // Assert
+  EXPECT_EQ(Status{}, status);
+}
+
+TEST_F(StatusFixture, SeriesCountsForCopiedLss) {
+  // Arrange
+  constexpr uint32_t kFirstSeriesInSecondWord = BareBones::Bit::kUint64Bits;
+  constexpr uint32_t kSeriesCount = kFirstSeriesInSecondWord + 1;
+  for (uint32_t id = 0; id < kSeriesCount; ++id) {
+    const auto value = std::to_string(id);
+    lss_.find_or_emplace(LabelViewSet{{"id", value}});
+  }
+  lss_.build_deferred_indexes();
+
+  QueryableEncodingBimap copied_lss;
+  BareBones::Vector<uint32_t> copied_to_source_ids;
+  series_index::QueryableEncodingBimapCopier copier(lss_, lss_.sorting_index(), lss_.added_series(), copied_lss, copied_to_source_ids);
+  copier.copy_added_series_and_build_indexes();
+
+  // Act
+  const auto copied_status = get_lss_counts(copied_lss);
+  copied_lss.mark_active_atomic(0);
+  copied_lss.mark_active_atomic(0);
+  copied_lss.mark_active_atomic(kFirstSeriesInSecondWord);
+  const auto marked_status = get_lss_counts(copied_lss);
+
+  // Assert
+  EXPECT_EQ((Status{.num_series = kSeriesCount}), copied_status);
+  EXPECT_EQ((Status{.num_series = kSeriesCount, .active_num_series = 2}), marked_status);
 }
 
 TEST_F(StatusFixture, FinalizedChunk) {

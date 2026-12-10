@@ -4,7 +4,7 @@ import (
 	"runtime"
 )
 
-// HeadStatus statistics of heads.
+// HeadStatus holds statistics for a shard's label sets and sample data.
 type HeadStatus struct {
 	TimeInterval struct {
 		Min int64
@@ -27,9 +27,14 @@ type HeadStatus struct {
 		Value string
 		Count uint32
 	}
-	NumSeries     uint32
+	// NumSeries counts all LSS records, including unmarked series.
+	NumSeries uint32
+
 	ChunkCount    uint32
 	NumLabelPairs uint32
+
+	// ActiveNumSeries counts marked series for [HeadStatus.FromLSS] with a zero limit.
+	ActiveNumSeries uint32
 }
 
 // NewHeadStatus init new HeadStatus.
@@ -42,12 +47,14 @@ func NewHeadStatus() *HeadStatus {
 	return hs
 }
 
-// FromLSS get head status from lss.
+// FromLSS fills label set statistics, or only the series counts if limit is zero.
 func (s *HeadStatus) FromLSS(lss *LabelSetStorage, limit int) {
 	getHeadStatusLSS(lss.pointer, s, limit)
+	runtime.KeepAlive(lss)
 }
 
 // FromDataStorage get head status from data storage.
 func (s *HeadStatus) FromDataStorage(dataStorage *DataStorage) {
 	getHeadStatusDataStorage(dataStorage.dataStorage, s)
+	runtime.KeepAlive(dataStorage)
 }

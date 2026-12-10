@@ -6,7 +6,6 @@
 #include <variant>
 
 #include "bare_bones/allocator.h"
-#include "bare_bones/bitset.h"
 #include "bare_bones/exception.h"
 #include "bare_bones/memory.h"
 #include "bare_bones/preprocess.h"
@@ -95,13 +94,11 @@ class SnapshotLSS : public PromPP::Primitives::SnugComposites::LabelSet::Decodin
 
 class ShrinkAwareSnapshotLSS : public SnapshotLSS {
  public:
-  explicit ShrinkAwareSnapshotLSS(const QueryableEncodingBimap& lss)
-      : SnapshotLSS(lss), shrink_state_(lss.shrink_state().clone_for_snapshot()), added_series_(lss.added_series()) {}
+  explicit ShrinkAwareSnapshotLSS(const QueryableEncodingBimap& lss) : SnapshotLSS(lss), shrink_state_(lss.shrink_state().clone_for_snapshot()) {}
 
   ShrinkAwareSnapshotLSS& operator=(const ShrinkAwareSnapshotLSS& other) {
     SnapshotLSS::operator=(other);
     shrink_state_ = other.shrink_state_.clone_for_snapshot();
-    added_series_ = other.added_series_;
     return *this;
   }
 
@@ -120,7 +117,6 @@ class ShrinkAwareSnapshotLSS : public SnapshotLSS {
   }
 
   QueryableEncodingBimap::ShrinkState shrink_state_{};
-  BareBones::Bitset added_series_{};
 };
 
 template <class Lss>

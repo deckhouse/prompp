@@ -131,6 +131,26 @@ func (s *HeadStatusSuite) TestFromDataStorage() {
 	}, *status)
 }
 
+func (s *HeadStatusSuite) TestFromLSSSeriesCounts() {
+	// Arrange
+	marked := model.NewLabelSetBuilder().Set("job", "marked").Build()
+	unmarked := model.NewLabelSetBuilder().Set("job", "unmarked").Build()
+	s.lssStorage.FindOrEmplace(marked)
+	s.lssStorage.FindOrEmplace(unmarked)
+
+	lssCopy := cppbridge.NewQueryableLssStorage()
+	snapshot := s.lssStorage.CreateLabelSetSnapshot()
+	snapshot.CopyAddedSeries(s.lssStorage.BitsetSeries(), lssCopy)
+	lssCopy.FindOrEmplace(marked)
+
+	// Act
+	status := cppbridge.NewHeadStatus()
+	status.FromLSS(lssCopy, 0)
+
+	// Assert
+	s.Equal(cppbridge.HeadStatus{NumSeries: 2, ActiveNumSeries: 1}, *status)
+}
+
 func (s *HeadStatusSuite) TestFull() {
 	// Arrange
 	labelSets := []model.LabelSet{
