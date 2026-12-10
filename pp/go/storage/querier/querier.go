@@ -569,13 +569,16 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	sortSeries bool,
 	mint, maxt int64,
 ) storage.SeriesSet {
-	staleNaNSeries := make([][]StaleNaNSeries, len(lssQueryResults))
-	for i := range staleNaNSeries {
+	staleNaNResults := make([]struct {
+		series     []StaleNaNSeries
+		labelBytes uint64
+	}, len(lssQueryResults))
+	for i := range staleNaNResults {
 		if lssQueryResults[i] == nil {
 			continue
 		}
 
-		staleNaNSeries[i] = NewStaleNaNSeriesSlice(lssQueryResults[i].Len(), DefaultNotFoundTimestampValue)
+		staleNaNResults[i].series = NewStaleNaNSeriesSlice(lssQueryResults[i].Len(), DefaultNotFoundTimestampValue)
 	}
 
 	tds := q.head.CreateTask(
@@ -587,10 +590,16 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 				return nil
 			}
 
+			ids := res.IDs()
+			result := &staleNaNResults[shardID]
 			shard.DataStorage().QueryStaleNaNSeries(
-				res.IDs(),
-				uintptr(unsafe.Pointer(unsafe.SliceData(staleNaNSeries[shardID]))), // #nosec G103 -- native series slots.
+				ids,
+				uintptr(unsafe.Pointer(unsafe.SliceData(result.series))), // #nosec G103 -- native series slots.
 			)
+
+			if shardedSerializedData[shardID] != nil {
+				result.labelBytes = snapshots[shardID].SerializedLabelSetsSize(ids)
+			}
 
 			return nil
 		},
@@ -632,9 +641,10 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 			continue
 		}
 
-		labelSets := snapshots[shardID].SerializeLabelSets(lssQueryResults[shardID].IDs())
+		result := &staleNaNResults[shardID]
+		labelSets := snapshots[shardID].SerializeSizedLabelSets(lssQueryResults[shardID].IDs(), result.labelBytes)
 		sNaNSeriesSets[shardID] = NewStaleNaNSeriesSet(
-			staleNaNSeries[shardID],
+			result.series,
 			labelSets,
 			DefaultNotFoundTimestampValue,
 		)

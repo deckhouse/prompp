@@ -140,12 +140,7 @@ func (lss *LabelSetSnapshot) CopyAddedSeries(bitsetSeries *BitsetSeries, destina
 // SerializeLabelSets returns a Go-owned batch of serialized label sets in the order of ids.
 // The IDs must belong to this snapshot and remain valid until the method returns.
 func (lss *LabelSetSnapshot) SerializeLabelSets(ids []uint32) SerializedLabelSets {
-	if len(ids) == 0 {
-		return SerializedLabelSets{}
-	}
-
-	size := primitivesSnapshotSerializedLabelSetsSize(lss.pointer, ids)
-	return lss.SerializeSizedLabelSets(ids, size)
+	return lss.SerializeSizedLabelSets(ids, lss.SerializedLabelSetsSize(ids))
 }
 
 // SerializeSizedLabelSets writes label sets in the order of ids using their exact packed byte size.
@@ -173,6 +168,20 @@ func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) 
 	}
 
 	return freezeSerializedLabelSets(data, offsets)
+}
+
+// SerializedLabelSetsSize returns the exact packed byte size for [LabelSetSnapshot.SerializeSizedLabelSets].
+// The IDs must belong to this snapshot and remain valid until the method returns.
+func (lss *LabelSetSnapshot) SerializedLabelSetsSize(ids []uint32) uint64 {
+	if len(ids) == 0 {
+		return 0
+	}
+
+	size := primitivesSnapshotSerializedLabelSetsSize(lss.pointer, ids)
+	runtime.KeepAlive(lss)
+	runtime.KeepAlive(ids)
+
+	return size
 }
 
 // serializeSeriesRefLabels writes label sets in the order of the [SeriesRef] values, without copying their IDs.
