@@ -24,7 +24,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 )
 
-func TestHeadStatusCountsOnlyMarkedSeries(t *testing.T) {
+func TestHeadStatusCountsInheritedSeries(t *testing.T) {
 	t.Parallel()
 
 	// Arrange
@@ -65,7 +65,7 @@ func TestHeadStatusCountsOnlyMarkedSeries(t *testing.T) {
 		status := readHeadStatus(t, "/api/v1/status/tsdb")
 
 		// Assert
-		require.Zero(t, status.HeadStats.NumSeries)
+		require.Equal(t, uint64(1), status.HeadStats.NumSeries)
 	})
 
 	t.Run("limit applies to the top list but not the count", func(t *testing.T) {
@@ -82,7 +82,7 @@ func TestHeadStatusCountsOnlyMarkedSeries(t *testing.T) {
 		defaultStatus := readHeadStatus(t, "/api/v1/status/tsdb")
 
 		// Assert
-		require.Equal(t, uint64(2), status.HeadStats.NumSeries)
+		require.Equal(t, uint64(3), status.HeadStats.NumSeries)
 		require.Equal(t, status.HeadStats.NumSeries, defaultStatus.HeadStats.NumSeries)
 		require.Len(t, status.SeriesCountByMetricName, 1)
 	})

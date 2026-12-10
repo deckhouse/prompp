@@ -93,7 +93,6 @@ func (s *HeadStatusSuite) TestFromLSS() {
 		NumSeries:     3,
 		ChunkCount:    0,
 		NumLabelPairs: 8,
-		NumLSSSeries:  3,
 	}, *status)
 }
 
@@ -149,7 +148,7 @@ func (s *HeadStatusSuite) TestFromLSSSeriesCounts() {
 	status.FromLSS(lssCopy, 0)
 
 	// Assert
-	s.Equal(cppbridge.HeadStatus{NumSeries: 1, NumLSSSeries: 2}, *status)
+	s.Equal(cppbridge.HeadStatus{NumSeries: 2, ActiveNumSeries: 1}, *status)
 }
 
 func (s *HeadStatusSuite) TestFull() {
@@ -220,6 +219,5 @@ func (s *HeadStatusSuite) TestFull() {
 		NumSeries:     3,
 		ChunkCount:    3,
 		NumLabelPairs: 8,
-		NumLSSSeries:  3,
 	}, *status)
 }

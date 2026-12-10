@@ -159,10 +159,10 @@ void prompp_free_head_status(void* args);
  *              value string
  *              count uint32
  *          }
- *          num_series      uint32 // marked series in the LSS
- *          chunk_count     uint32 // filled by prompp_get_head_status_data_storage
- *          num_label_pairs uint32
- *          num_lss_series  uint32 // total records in the LSS
+ *          num_series        uint32 // total records in the LSS
+ *          chunk_count       uint32 // filled by prompp_get_head_status_data_storage
+ *          num_label_pairs   uint32
+ *          active_num_series uint32 // marked series in the LSS, filled only when limit == 0
  *     }
  * }
  */

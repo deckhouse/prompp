@@ -95,8 +95,8 @@ func sumStatuses(shardStatuses []*cppbridge.HeadStatus, limit int) *HeadStatus {
 
 	for _, shardStatus := range shardStatuses {
 		headStatus.HeadStats.NumSeries += uint64(shardStatus.NumSeries)
-		headStatus.numLSSSeries += uint64(shardStatus.NumLSSSeries)
 		if limit == 0 {
+			headStatus.activeNumSeries += uint64(shardStatus.ActiveNumSeries)
 			continue
 		}
 
@@ -169,15 +169,15 @@ type HeadStatus struct {
 	MemoryInBytesByLabelName    []HeadStat `json:"memoryInBytesByLabelName"`
 	SeriesCountByLabelValuePair []HeadStat `json:"seriesCountByLabelValuePair"`
 
-	numLSSSeries uint64
+	activeNumSeries uint64
 }
 
-// NumLSSSeries returns the number of entries in the main label set storages, including unmarked series.
-func (hs *HeadStatus) NumLSSSeries() uint64 {
-	return hs.numLSSSeries
+// ActiveNumSeries returns the number of marked series from a [QueryHeadStatus] call with limit zero.
+func (hs *HeadStatus) ActiveNumSeries() uint64 {
+	return hs.activeNumSeries
 }
 
-// NumSeries returns the number of series marked active in the head.
+// NumSeries returns the number of entries in the main label set storages, including unmarked series.
 func (hs *HeadStatus) NumSeries() uint64 {
 	return hs.HeadStats.NumSeries
 }
@@ -190,7 +190,7 @@ type HeadStat struct {
 
 // HeadStats has information about the head.
 type HeadStats struct {
-	// NumSeries counts only series marked active in this head.
+	// NumSeries counts all records in the main label set storages.
 	NumSeries     uint64 `json:"numSeries"`
 	NumLabelPairs int    `json:"numLabelPairs"`
 	ChunkCount    int64  `json:"chunkCount"`

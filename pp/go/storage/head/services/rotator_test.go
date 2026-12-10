@@ -94,18 +94,18 @@ func (s *RotatorSuite) addLabelSetToHead(h *storage.Head) {
 	}
 }
 
-func (*RotatorSuite) getNumLSSSeriesFromHead(h *storage.Head) uint32 {
-	numLSSSeries := uint32(0)
+func (*RotatorSuite) getNumSeriesFromHead(h *storage.Head) uint32 {
+	numSeries := uint32(0)
 	for sd := range h.RangeShards() {
 		status := cppbridge.NewHeadStatus()
 		sd.LSSWithRLock(func(target, _ *cppbridge.LabelSetStorage) error {
 			status.FromLSS(target, 0)
 			return nil
 		})
-		numLSSSeries += status.NumLSSSeries
+		numSeries += status.NumSeries
 	}
 
-	return numLSSSeries
+	return numSeries
 }
 
 func (s *RotatorSuite) TestRotate() {
@@ -195,8 +195,8 @@ func (s *RotatorSuite) TestRotate() {
 		s.Equal(uint64(1), aHead.Generation())
 		s.Equal(s.nameIDGenerator(rotatedCounter), aHead.ID())
 		s.Equal(headInformer.SetActiveStatusCalls()[0].HeadID, aHead.ID())
-		actualNumLSSSeries := s.getNumLSSSeriesFromHead(aHead)
-		s.Equal(uint32(2), actualNumLSSSeries)
+		actualNumSeries := s.getNumSeriesFromHead(aHead)
+		s.Equal(uint32(2), actualNumSeries)
 
 		for _, segmentWriter := range segmentWriters {
 			if !s.Len(segmentWriter.WriteCalls(), 3) {
@@ -305,7 +305,7 @@ func (s *RotatorSuite) TestCopySeriesOnRotate() {
 
 	rotatedStatus, err := querier.QueryHeadStatus(ctx, rotatedHeads[0], 0)
 	s.Require().NoError(err)
-	s.Equal(uint64(shardsCount), rotatedStatus.NumSeries())
+	s.Equal(uint64(shardsCount), rotatedStatus.ActiveNumSeries())
 	checkGauges(ctx, 0, shardsCount)
 
 	// Touch an inherited label set: only the active count should go up.

@@ -27,14 +27,14 @@ type HeadStatus struct {
 		Value string
 		Count uint32
 	}
-	// NumSeries counts series marked active in the LSS.
+	// NumSeries counts all LSS records, including unmarked series.
 	NumSeries uint32
 
 	ChunkCount    uint32
 	NumLabelPairs uint32
 
-	// NumLSSSeries counts all LSS records, including unmarked series.
-	NumLSSSeries uint32
+	// ActiveNumSeries counts marked series for [HeadStatus.FromLSS] with a zero limit.
+	ActiveNumSeries uint32
 }
 
 // NewHeadStatus init new HeadStatus.

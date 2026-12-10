@@ -84,8 +84,8 @@ TEST_F(StatusFixture, SeriesCountsForCopiedLss) {
   const auto marked_status = get_lss_counts(copied_lss);
 
   // Assert
-  EXPECT_EQ((Status{.num_lss_series = kSeriesCount}), copied_status);
-  EXPECT_EQ((Status{.num_series = 2, .num_lss_series = kSeriesCount}), marked_status);
+  EXPECT_EQ((Status{.num_series = kSeriesCount}), copied_status);
+  EXPECT_EQ((Status{.num_series = kSeriesCount, .active_num_series = 2}), marked_status);
 }
 
 TEST_F(StatusFixture, FinalizedChunk) {

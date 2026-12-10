@@ -12,10 +12,10 @@ import (
 
 // HeadStatus provides the marked series and LSS entry counts for an active [Head].
 type HeadStatus interface {
-	// NumLSSSeries returns the number of entries in the main label set storages, including unmarked series.
-	NumLSSSeries() uint64
+	// ActiveNumSeries returns the number of series marked active.
+	ActiveNumSeries() uint64
 
-	// NumSeries returns the number of series marked active.
+	// NumSeries returns the number of entries in the main label set storages, including unmarked series.
 	NumSeries() uint64
 }
 
@@ -36,8 +36,8 @@ type MetricsUpdater[
 
 	// [Head] metrics for an active head.
 	memoryInUse  *prometheus.GaugeVec
+	series       prometheus.Gauge
 	activeSeries prometheus.Gauge
-	lssSeries    prometheus.Gauge
 	walSize      *prometheus.GaugeVec
 	queueSize    *prometheus.GaugeVec
 }
@@ -67,13 +67,13 @@ func NewMetricsUpdater[
 			},
 			[]string{"head_id", "allocator", "shard_id"},
 		),
-		activeSeries: factory.NewGauge(prometheus.GaugeOpts{
+		series: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_head_series",
-			Help: "Number of series marked active in the current head.",
+			Help: "Total number of series in the head block.",
 		}),
-		lssSeries: factory.NewGauge(prometheus.GaugeOpts{
-			Name: "prompp_head_lss_series",
-			Help: "Number of series in the label set storage of the current head.",
+		activeSeries: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "prompp_head_active_series",
+			Help: "Number of series marked active in the current head.",
 		}),
 		walSize: factory.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -117,8 +117,8 @@ func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ct
 		return
 	}
 
-	s.activeSeries.Set(float64(status.NumSeries()))
-	s.lssSeries.Set(float64(status.NumLSSSeries()))
+	s.series.Set(float64(status.NumSeries()))
+	s.activeSeries.Set(float64(status.ActiveNumSeries()))
 
 	for shardID, size := range ahead.RangeQueueSize() {
 		s.queueSize.With(prometheus.Labels{"shard_id": strconv.Itoa(shardID)}).Set(float64(size))

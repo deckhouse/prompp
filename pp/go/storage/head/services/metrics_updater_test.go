@@ -39,18 +39,18 @@ func (s *RotatorSuite) newSeriesGaugeCheck(proxy *storage.Proxy) func(context.Co
 		s.Require().NoError(updater.Execute(ctx))
 
 		expected := fmt.Sprintf(`
-# HELP prometheus_tsdb_head_series Number of series marked active in the current head.
+# HELP prometheus_tsdb_head_series Total number of series in the head block.
 # TYPE prometheus_tsdb_head_series gauge
 prometheus_tsdb_head_series %d
-# HELP prompp_head_lss_series Number of series in the label set storage of the current head.
-# TYPE prompp_head_lss_series gauge
-prompp_head_lss_series %d
-`, active, total)
+# HELP prompp_head_active_series Number of series marked active in the current head.
+# TYPE prompp_head_active_series gauge
+prompp_head_active_series %d
+`, total, active)
 		s.Require().NoError(testutil.GatherAndCompare(
 			registry,
 			strings.NewReader(expected),
 			"prometheus_tsdb_head_series",
-			"prompp_head_lss_series",
+			"prompp_head_active_series",
 		))
 	}
 }

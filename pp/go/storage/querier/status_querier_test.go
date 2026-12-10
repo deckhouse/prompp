@@ -49,8 +49,8 @@ func TestQueryHeadStatusSeriesCounts(t *testing.T) {
 	require.NoError(t, err)
 
 	// Assert
-	require.Equal(t, uint64(3), counts.NumSeries())
-	require.Equal(t, uint64(8), counts.NumLSSSeries())
+	require.Equal(t, uint64(3), counts.ActiveNumSeries())
+	require.Equal(t, uint64(8), counts.NumSeries())
 
 	var document map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(payload, &document))
@@ -64,7 +64,7 @@ func TestQueryHeadStatusSeriesCounts(t *testing.T) {
 
 	var headStats map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(document["headStats"], &headStats))
-	require.JSONEq(t, "3", string(headStats["numSeries"]))
+	require.JSONEq(t, "8", string(headStats["numSeries"]))
 	require.ElementsMatch(t, []string{
 		"numSeries", "numLabelPairs", "chunkCount", "minTime", "maxTime",
 	}, slices.Collect(maps.Keys(headStats)))

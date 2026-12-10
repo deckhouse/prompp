@@ -1123,9 +1123,7 @@ URL query parameters:
 
 The `data` section of the query result consists of
 - **headStats**: This provides the following data about the head block of the TSDB:
-  - **numSeries**: The number of series. In Prom++, this counts only series marked active in the current head.
-    Use `prompp_head_lss_series` to count all series records in the current head's label set storage,
-    including records carried over from a previous head that have not yet been marked active.
+  - **numSeries**: The number of series.
   - **chunkCount**: The number of chunks.
   - **minTime**: The current minimum timestamp in milliseconds.
   - **maxTime**: The current maximum timestamp in milliseconds.
