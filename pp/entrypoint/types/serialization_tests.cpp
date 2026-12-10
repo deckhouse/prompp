@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <barrier>
 #include <iterator>
+#include <span>
+#include <thread>
 
 #include "entrypoint/types/serialization.h"
 #include "series_data/chunk_finalizer.h"
@@ -126,6 +129,30 @@ TEST_F(SerializedDataGoFixture, SeriesRefsPreserveOrderAndSkipEmptyChunks) {
   ASSERT_EQ(2U, refs[1].chunk_ref);
   EXPECT_EQ((SampleList{{1, 21.0}, {10, 22.0}}), decode_chunk(data, refs[0].chunk_ref));
   EXPECT_EQ((SampleList{{1, 1.0}}), decode_chunk(data, refs[1].chunk_ref));
+}
+
+TEST_F(SerializedDataGoFixture, ConcurrentReadersShareSeriesRefs) {
+  // Arrange
+  encoder_.encode(2, 1, 21.0);
+  const auto& queried_chunks = querier_.query(Query{.time_interval{.min = 1, .max = 2}, .label_set_ids = {2}});
+  entrypoint::types::SerializedDataGo data{storage_, queried_chunks, {}, {}};
+  std::barrier start{2};
+  std::span<const entrypoint::types::SeriesRef> worker_refs;
+
+  // Act
+  std::jthread reader([&] {
+    start.arrive_and_wait();
+    worker_refs = data.series_refs();
+  });
+  start.arrive_and_wait();
+  const auto refs = data.series_refs();
+  reader.join();
+
+  // Assert
+  ASSERT_EQ(1U, refs.size());
+  ASSERT_EQ(refs.size(), worker_refs.size());
+  EXPECT_EQ(refs.data(), worker_refs.data());
+  EXPECT_EQ(2U, refs.front().series_id);
 }
 
 }  // namespace
