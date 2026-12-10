@@ -50,6 +50,7 @@ class SerializedDataGo {
       return {};
     }
 
+    // Go slices alias this array. Publish it once so concurrent callers cannot invalidate an earlier slice.
     std::call_once(series_refs_once_, [this] {
       std::size_t count = 0;
       data_view_.enumerate_series([&count](const auto&, auto) { ++count; });
