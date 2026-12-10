@@ -299,9 +299,9 @@ func (s *OptimizedChunkIteratorSuite) querySerializedDataThrough(
 	}, cppbridge.NoDownsampling, unsafe.Pointer(hints))
 	s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
 	refs := result.SerializedData.SeriesRefs()
-	s.Require().Len(refs, 1)
+	s.Require().Equal(1, refs.Len())
 
-	return result.SerializedData, refs[0].ChunkRef
+	return result.SerializedData, refs.At(0).ChunkRef
 }
 
 func (s *OptimizedChunkIteratorSuite) requireSample(it chunkenc.Iterator, expected cppbridge.Sample) {

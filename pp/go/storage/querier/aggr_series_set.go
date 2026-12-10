@@ -22,7 +22,7 @@ type AggrSeriesSet struct {
 	mint             int64
 	maxt             int64
 
-	refs   []cppbridge.SeriesRef
+	refs   cppbridge.SeriesRefsView
 	series []AggrSeries
 }
 
@@ -62,15 +62,15 @@ func (ss *AggrSeriesSet) Next() bool {
 	if ss.series == nil {
 		ss.refs, ss.labelSets = ss.serializedData.SeriesRefsWithLabels(ss.labelSetSnapshot)
 		ss.labelSetSnapshot = nil
-		ss.series = make([]AggrSeries, 0, len(ss.refs))
+		ss.series = make([]AggrSeries, 0, ss.refs.Len())
 	}
 
 	index := len(ss.series)
-	if index == len(ss.refs) {
+	if index == ss.refs.Len() {
 		return false
 	}
 
-	ref := ss.refs[index]
+	ref := ss.refs.At(index)
 	ss.series = append(ss.series, NewAggrSeries(
 		labels.FromSerialized(ss.labelSets.At(index)),
 		ss.serializedData,

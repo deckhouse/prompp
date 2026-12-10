@@ -17,7 +17,7 @@ import (
 type ChunkSeriesSet struct {
 	labelSets    cppbridge.SerializedLabelSets
 	chunkRecoder *cppbridge.ChunkRecoder
-	seriesRefs   []cppbridge.SeriesRef
+	seriesRefs   cppbridge.SeriesRefsView
 	nextSeries   int
 
 	lastRecodedChunk *cppbridge.RecodedChunk
@@ -110,7 +110,7 @@ func (css *ChunkSeriesSet) nextChunk() bool {
 func (css *ChunkSeriesSet) nextLabels(id uint32) labels.Labels {
 	// The recoder may skip whole series, but preserves the serialized order.
 	index := css.nextSeries
-	for css.seriesRefs[index].SeriesID != id {
+	for css.seriesRefs.At(index).SeriesID != id {
 		index++
 	}
 	css.nextSeries = index + 1

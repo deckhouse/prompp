@@ -163,7 +163,7 @@ type SeriesSet struct {
 	labelSetSnapshot *cppbridge.LabelSetSnapshot
 	labelSets        cppbridge.SerializedLabelSets
 	serializedData   *cppbridge.DataStorageSerializedData
-	refs             []cppbridge.SeriesRef
+	refs             cppbridge.SeriesRefsView
 
 	series []Series
 }
@@ -190,15 +190,15 @@ func (s *SeriesSet) Next() bool {
 	if s.series == nil {
 		s.refs, s.labelSets = s.serializedData.SeriesRefsWithLabels(s.labelSetSnapshot)
 		s.labelSetSnapshot = nil
-		s.series = make([]Series, 0, len(s.refs))
+		s.series = make([]Series, 0, s.refs.Len())
 	}
 
 	index := len(s.series)
-	if index == len(s.refs) {
+	if index == s.refs.Len() {
 		return false
 	}
 
-	ref := s.refs[index]
+	ref := s.refs.At(index)
 	s.series = append(s.series, NewSeries(
 		s.mint,
 		s.maxt,

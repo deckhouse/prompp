@@ -373,15 +373,20 @@ func (s *HeadSuite) TestSeriesRefsWithLabels() {
 			}, cppbridge.NoDownsampling, nil)
 			s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
 			refs, batch := result.SerializedData.SeriesRefsWithLabels(snapshot)
+			runtime.GC()
+			runtime.GC()
 
 			// Assert
-			s.Require().Len(refs, len(tc.ids))
+			s.Require().Equal(len(tc.ids), refs.Len())
 			s.Require().Equal(len(tc.values), batch.Len())
-			for i, ref := range refs {
+			for i := range refs.Len() {
+				ref := refs.At(i)
 				s.Equal(tc.ids[i], ref.SeriesID)
+
+				ref.SeriesID = skippedID
+				s.NotEqual(ref, refs.At(i))
 				s.Equal(tc.values[i], labels.FromSerialized(batch.At(i)).Get("job"))
 			}
-			runtime.KeepAlive(result.SerializedData)
 		})
 	}
 }

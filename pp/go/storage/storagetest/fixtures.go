@@ -166,7 +166,9 @@ type SamplesMap map[uint32][]cppbridge.Sample
 func GetSamplesFromSerializedData(serializedData *cppbridge.DataStorageSerializedData) SamplesMap {
 	result := make(SamplesMap)
 
-	for _, ref := range serializedData.SeriesRefs() {
+	refs := serializedData.SeriesRefs()
+	for i := range refs.Len() {
+		ref := refs.At(i)
 		iterator := cppbridge.NewDataStorageSerializedDataSamplesIterator(serializedData, ref.ChunkRef)
 		for ; iterator.HasData(); iterator.Next() {
 			result[ref.SeriesID] = append(result[ref.SeriesID], cppbridge.Sample{
