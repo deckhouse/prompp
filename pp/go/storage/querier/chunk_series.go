@@ -58,6 +58,8 @@ func (css *ChunkSeriesSet) Next() bool {
 	}
 
 	if css.lastRecodedChunk == nil && !css.nextChunk() {
+		css.labelCursor.snapshot = nil
+
 		return false
 	}
 
@@ -81,6 +83,7 @@ func (css *ChunkSeriesSet) Next() bool {
 
 	if !nextSeriesIDFound && css.recoderIsExhausted {
 		css.lastRecodedChunk = nil
+		css.labelCursor.snapshot = nil
 	}
 
 	css.chunkSeries = &ChunkSeries{

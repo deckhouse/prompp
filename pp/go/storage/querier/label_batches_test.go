@@ -3,13 +3,16 @@ package querier_test
 import (
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/model"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -147,4 +150,108 @@ func TestChunkLabelBatchesPreserveSamplesAfterAdvancement(t *testing.T) {
 	ts, sample := samples.At()
 	require.Zero(t, ts)
 	require.Zero(t, sample)
+}
+
+func TestExhaustedLabelSetsReleaseSnapshot(t *testing.T) {
+	// Arrange
+	const firstMetric = "first"
+	const sampleTime = 10
+	const oversizedLabelBytes = 64 << 10
+
+	lss := cppbridge.NewQueryableLssStorage()
+	firstID := lss.FindOrEmplace(model.NewLabelSetBuilder().Set(labels.MetricName, firstMetric).Build()).LabelSetID
+	tailID := lss.FindOrEmplace(model.NewLabelSetBuilder().
+		Set(labels.MetricName, strings.Repeat("x", oversizedLabelBytes)).
+		Build()).LabelSetID
+	ds := cppbridge.NewDataStorage(false, false)
+	ds.Encode(firstID, sampleTime, 1)
+	ds.Encode(tailID, 1, 2)
+
+	ids := []uint32{firstID, tailID}
+	emptyInterval := cppbridge.TimeInterval{MinT: sampleTime + 1, MaxT: sampleTime + 2}
+	empty := ds.Query(cppbridge.DataStorageQuery{
+		StartTimestampMs: emptyInterval.MinT,
+		EndTimestampMs:   emptyInterval.MaxT,
+		LabelSetIDs:      ids,
+	}, cppbridge.NoDownsampling, nil)
+	require.Equal(t, cppbridge.DataStorageQueryStatusSuccess, empty.Status)
+	require.NotNil(t, empty.SerializedData)
+	require.Zero(t, empty.SerializedData.SeriesRefs().Len())
+
+	for _, tc := range []struct {
+		name   string
+		newSet func(*cppbridge.LabelSetSnapshot) storage.SeriesSet
+	}{
+		{
+			name: "empty range",
+			newSet: func(snapshot *cppbridge.LabelSetSnapshot) storage.SeriesSet {
+				return querier.NewSeriesSet(emptyInterval.MinT, emptyInterval.MaxT, snapshot, empty.SerializedData)
+			},
+		},
+		{
+			name: "empty aggregated range",
+			newSet: func(snapshot *cppbridge.LabelSetSnapshot) storage.SeriesSet {
+				return querier.NewAggrSeriesSet(snapshot, empty.SerializedData, emptyInterval.MinT, emptyInterval.MaxT)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			snapshot := lss.CreateLabelSetSnapshot()
+			snapshotRef := weak.Make(snapshot)
+			set := tc.newSet(snapshot)
+
+			// Act
+			advanced := set.Next()
+			runtime.GC()
+
+			// Assert
+			require.False(t, advanced)
+			require.NoError(t, set.Err())
+			require.Nil(t, snapshotRef.Value())
+			runtime.KeepAlive(set)
+		})
+	}
+
+	all := ds.Query(cppbridge.DataStorageQuery{
+		StartTimestampMs: 0,
+		EndTimestampMs:   sampleTime,
+		LabelSetIDs:      ids,
+	}, cppbridge.NoDownsampling, nil)
+	require.Equal(t, cppbridge.DataStorageQueryStatusSuccess, all.Status)
+	require.Equal(t, len(ids), all.SerializedData.SeriesRefs().Len())
+
+	for _, tc := range []struct {
+		name       string
+		interval   cppbridge.TimeInterval
+		wantSeries bool
+	}{
+		{name: "all chunks skipped", interval: emptyInterval},
+		{
+			name:       "chunk tail skipped before the next Next call",
+			interval:   cppbridge.TimeInterval{MinT: sampleTime, MaxT: sampleTime},
+			wantSeries: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			snapshot := lss.CreateLabelSetSnapshot()
+			snapshotRef := weak.Make(snapshot)
+			set := querier.NewChunkSeriesSet(snapshot, all.SerializedData, tc.interval)
+
+			// Act
+			advanced := set.Next()
+			runtime.GC()
+
+			// Assert
+			require.Equal(t, tc.wantSeries, advanced)
+			require.Nil(t, snapshotRef.Value())
+			if tc.wantSeries {
+				require.Equal(t, firstMetric, set.At().Labels().Get(labels.MetricName))
+				require.False(t, set.Next())
+			}
+			require.NoError(t, set.Err())
+			runtime.KeepAlive(set)
+		})
+	}
 }

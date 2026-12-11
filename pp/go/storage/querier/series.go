@@ -183,6 +183,8 @@ func NewSeriesSet(
 
 func (s *SeriesSet) Next() bool {
 	if s.serializedData == nil || s.labelCursor.err != nil {
+		s.labelCursor.snapshot = nil
+
 		return false
 	}
 
@@ -193,6 +195,8 @@ func (s *SeriesSet) Next() bool {
 
 	index := len(s.series)
 	if index == s.refs.Len() {
+		s.labelCursor.snapshot = nil
+
 		return false
 	}
 

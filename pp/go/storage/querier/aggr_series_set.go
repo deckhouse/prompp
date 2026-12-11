@@ -55,6 +55,8 @@ func (ss *AggrSeriesSet) Err() error {
 // [storage.SeriesSet] interface implementation.
 func (ss *AggrSeriesSet) Next() bool {
 	if ss.serializedData == nil || ss.labelCursor.err != nil {
+		ss.labelCursor.snapshot = nil
+
 		return false
 	}
 
@@ -65,6 +67,8 @@ func (ss *AggrSeriesSet) Next() bool {
 
 	index := len(ss.series)
 	if index == ss.refs.Len() {
+		ss.labelCursor.snapshot = nil
+
 		return false
 	}
 
