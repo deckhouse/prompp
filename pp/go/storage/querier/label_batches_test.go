@@ -213,6 +213,24 @@ func TestExhaustedLabelSetsReleaseSnapshot(t *testing.T) {
 		})
 	}
 
+	t.Run("empty stale NaN set before iteration", func(t *testing.T) {
+		// Arrange
+		const missingTimestamp = -1
+		snapshot := lss.CreateLabelSetSnapshot()
+		snapshotRef := weak.Make(snapshot)
+		series := querier.NewStaleNaNSeriesSlice(len(ids), missingTimestamp)
+
+		// Act
+		set := querier.NewStaleNaNSeriesSet(series, snapshot, missingTimestamp)
+		runtime.GC()
+
+		// Assert
+		require.Nil(t, snapshotRef.Value())
+		require.False(t, set.Next())
+		require.NoError(t, set.Err())
+		runtime.KeepAlive(set)
+	})
+
 	all := ds.Query(cppbridge.DataStorageQuery{
 		StartTimestampMs: 0,
 		EndTimestampMs:   sampleTime,

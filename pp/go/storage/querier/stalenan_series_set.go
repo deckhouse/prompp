@@ -44,8 +44,13 @@ func NewStaleNaNSeriesSet(
 	snapshot *cppbridge.LabelSetSnapshot,
 	valueNotFoundTimestampValue int64,
 ) *StaleNaNSeriesSet {
+	series = compactStaleNaNSlots(series, valueNotFoundTimestampValue)
+	if len(series) == 0 {
+		return &StaleNaNSeriesSet{}
+	}
+
 	return &StaleNaNSeriesSet{
-		series:      compactStaleNaNSlots(series, valueNotFoundTimestampValue),
+		series:      series,
 		labelCursor: labelBatchCursor{snapshot: snapshot},
 	}
 }
