@@ -31,14 +31,17 @@ func NewChunkSeriesSet(
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
 	serializedData *cppbridge.DataStorageSerializedData,
 	interval cppbridge.TimeInterval,
-) *ChunkSeriesSet {
-	recoder, refs, batch := cppbridge.NewSerializedChunkRecoder(serializedData, labelSetSnapshot, interval)
+) (*ChunkSeriesSet, error) {
+	recoder, refs, batch, err := cppbridge.NewSerializedChunkRecoder(serializedData, labelSetSnapshot, interval)
+	if err != nil {
+		return nil, err
+	}
 
 	return &ChunkSeriesSet{
 		labelSets:    batch,
 		chunkRecoder: recoder,
 		seriesRefs:   refs,
-	}
+	}, nil
 }
 
 // At returns full chunk series. Returned series should be iterable even after Next is called.

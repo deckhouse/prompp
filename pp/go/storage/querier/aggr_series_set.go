@@ -24,6 +24,7 @@ type AggrSeriesSet struct {
 
 	refs   cppbridge.SeriesRefsView
 	series []AggrSeries
+	err    error
 }
 
 // NewAggrSeriesSet creates a set that loads references and labels on its first [AggrSeriesSet.Next].
@@ -46,10 +47,10 @@ func (ss *AggrSeriesSet) At() storage.Series {
 	return &ss.series[len(ss.series)-1]
 }
 
-// Err returns the error of the [AggrSeriesSet] - always nil.
+// Err returns the error that stopped iteration, if any.
 // [storage.SeriesSet] interface implementation.
-func (*AggrSeriesSet) Err() error {
-	return nil
+func (ss *AggrSeriesSet) Err() error {
+	return ss.err
 }
 
 // Next advances the iterator by one and returns false if there are no more values.
@@ -60,8 +61,13 @@ func (ss *AggrSeriesSet) Next() bool {
 	}
 
 	if ss.series == nil {
-		ss.refs, ss.labelSets = ss.serializedData.SeriesRefsWithLabels(ss.labelSetSnapshot)
+		ss.refs, ss.labelSets, ss.err = ss.serializedData.SeriesRefsWithLabels(ss.labelSetSnapshot)
 		ss.labelSetSnapshot = nil
+		if ss.err != nil {
+			ss.serializedData = nil
+			return false
+		}
+
 		ss.series = make([]AggrSeries, 0, ss.refs.Len())
 	}
 

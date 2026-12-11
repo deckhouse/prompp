@@ -410,35 +410,44 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 				return nil
 			}
 
-			set.packLabels(snapshots[shardID], ids, valueNotFoundTimestampValue, maxSeries)
+			if err := set.packLabels(snapshots[shardID], ids, valueNotFoundTimestampValue, maxSeries); err != nil {
+				return fmt.Errorf("pack instant labels for shard %d: %w", shardID, err)
+			}
 
 			return nil
 		},
 	)
 	resources.addTask(tDataStorageQuery)
 	q.head.Enqueue(tDataStorageQuery)
-	_ = tDataStorageQuery.Wait()
+	packErr := tDataStorageQuery.Wait()
 	stats.lap.Mark(stageDataStorageQuery)
 	stats.shards.ObserveMax(shardStageDataStorageQuery, slots, slotDataStorageQuery)
 
 	hasQueries := loadAndQueryWaiter.HasQueriesAfterPrimaryWait()
+	// Other shards may still write to the instant slots, even if packing failed on one shard.
 	err = loadAndQueryWaiter.Wait()
+	if hasQueries || err != nil {
+		stats.lap.Mark(stageDataLoadWait)
+	}
 	if err != nil {
 		SendUnrecoverableError(err)
-		stats.lap.Mark(stageDataLoadWait)
 
-		return storage.ErrSeriesSet(err)
+		return storage.ErrSeriesSet(errors.Join(packErr, err))
+	}
+	if packErr != nil {
+		return storage.ErrSeriesSet(packErr)
 	}
 
 	if hasQueries {
-		stats.lap.Mark(stageDataLoadWait)
 		for shardID, seriesSet := range seriesSets {
 			// Every shard uses [InstantSeriesSet], including shards without matches.
 			set := seriesSet.(*InstantSeriesSet)
 			if set.needsLabels {
-				set.packLabels(
+				if err := set.packLabels(
 					snapshots[shardID], lssQueryResults[shardID].IDs(), valueNotFoundTimestampValue, maxSeries,
-				)
+				); err != nil {
+					return storage.ErrSeriesSet(fmt.Errorf("pack instant labels for shard %d: %w", shardID, err))
+				}
 			}
 		}
 	}
@@ -623,6 +632,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 
 	poolProvider := q.head.PoolProvider()
 	seriesGroups := poolProvider.GetSeriesGroups()
+	defer poolProvider.PutSeriesGroups(seriesGroups)
 	tlss := q.head.CreateTask(
 		lssGroupSeriesByLabelNames,
 		func(shard TShard) error {
@@ -648,7 +658,9 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	q.head.PutTask(tlss)
 
 	seriesSets := poolProvider.GetSeriesSet()
+	defer poolProvider.PutSeriesSet(seriesSets)
 	sNaNSeriesSets := poolProvider.GetSeriesSet()
+	defer poolProvider.PutSeriesSet(sNaNSeriesSets)
 	for shardID, serializedData := range shardedSerializedData {
 		if serializedData == nil {
 			sNaNSeriesSets[shardID] = emptySeriesSet
@@ -657,7 +669,11 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 		}
 
 		result := &staleNaNResults[shardID]
-		labelSets := snapshots[shardID].SerializeSizedLabelSets(lssQueryResults[shardID].IDs(), result.labelBytes)
+		labelSets, err := snapshots[shardID].SerializeSizedLabelSets(lssQueryResults[shardID].IDs(), result.labelBytes)
+		if err != nil {
+			return storage.ErrSeriesSet(fmt.Errorf("pack stale NaN labels for shard %d: %w", shardID, err))
+		}
+
 		sNaNSeriesSets[shardID] = NewStaleNaNSeriesSet(
 			result.series,
 			labelSets,
@@ -676,13 +692,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 		)
 	}
 
-	resultSeriesSets := newManyShardSeriesSets(sortSeries, seriesSets, sNaNSeriesSets)
-
-	poolProvider.PutSeriesSet(sNaNSeriesSets)
-	poolProvider.PutSeriesSet(seriesSets)
-	poolProvider.PutSeriesGroups(seriesGroups)
-
-	return resultSeriesSets
+	return newManyShardSeriesSets(sortSeries, seriesSets, sNaNSeriesSets)
 }
 
 // SwitchFuncOptimize returns hints when the optimization mode and query shape permit optimization.

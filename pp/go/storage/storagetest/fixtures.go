@@ -288,7 +288,7 @@ func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueN
 		return nil, fmt.Errorf("invalid data storage query result status")
 	}
 
-	return querier.NewInstantSeriesSet(instantSeries, snapshot, lssQueryResult.IDs(), valueNotFoundTimestampValue), nil
+	return querier.NewInstantSeriesSet(instantSeries, snapshot, lssQueryResult.IDs(), valueNotFoundTimestampValue)
 }
 
 const (
@@ -353,7 +353,10 @@ func StaleNaNQuery(
 		uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 // it's meant to be that way
 	)
 
-	labelSets := snapshot.SerializeLabelSets(lssQueryResult.IDs())
+	labelSets, err := snapshot.SerializeLabelSets(lssQueryResult.IDs())
+	if err != nil {
+		return nil, err
+	}
 
 	return querier.NewStaleNaNSeriesSet(series, labelSets, valueNotFoundTimestampValue), nil
 }

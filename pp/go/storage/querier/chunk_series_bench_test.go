@@ -94,10 +94,15 @@ func BenchmarkChunkSeriesLifecycle(b *testing.B) {
 				LabelSetIDs:      labelQuery.IDs(),
 			}, cppbridge.NoDownsampling, unsafe.Pointer(&storage.SelectHints{}))
 			require.Equal(b, cppbridge.DataStorageQueryStatusSuccess, query.Status)
-			newSet := func() *ChunkSeriesSet {
-				return NewChunkSeriesSet(snapshot, query.SerializedData, interval)
+			newSet := func(b *testing.B) *ChunkSeriesSet {
+				set, err := NewChunkSeriesSet(snapshot, query.SerializedData, interval)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				return set
 			}
-			set := newSet()
+			set := newSet(b)
 			require.True(b, set.Next())
 			series := set.At()
 			iterator := series.Iterator(nil)
@@ -115,7 +120,7 @@ func BenchmarkChunkSeriesLifecycle(b *testing.B) {
 				b.ReportAllocs()
 
 				for b.Loop() {
-					result := newSet()
+					result := newSet(b)
 
 					for result.Next() {
 						reused = result.At().Iterator(reused)

@@ -2,6 +2,7 @@ package cppbridge
 
 import (
 	"encoding/binary"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -46,7 +47,8 @@ func TestSerializeLabelSetsWithEmptySets(t *testing.T) {
 			}
 
 			// Act
-			batch := snapshot.SerializeSizedLabelSets(tc.ids, total)
+			batch, err := snapshot.SerializeSizedLabelSets(tc.ids, total)
+			require.NoError(t, err)
 
 			// Assert
 			require.Equal(t, len(tc.expected), batch.Len())
@@ -68,20 +70,27 @@ func TestPackedLabelSerializationRejectsMismatchedBuffers(t *testing.T) {
 	refs := []SeriesRef{{SeriesID: id}}
 
 	for _, writer := range []struct {
-		name      string
-		serialize func(uint64)
-		write     func([]byte, []uint64) bool
+		name           string
+		serialize      func(uint64) (SerializedLabelSets, error)
+		serializeEmpty func(uint64) (SerializedLabelSets, error)
+		write          func([]byte, []uint64) bool
 	}{
 		{
 			name:      "IDs",
-			serialize: func(size uint64) { snapshot.SerializeSizedLabelSets(ids, size) },
+			serialize: func(size uint64) (SerializedLabelSets, error) { return snapshot.SerializeSizedLabelSets(ids, size) },
+			serializeEmpty: func(size uint64) (SerializedLabelSets, error) {
+				return snapshot.SerializeSizedLabelSets(nil, size)
+			},
 			write: func(data []byte, offsets []uint64) bool {
 				return primitivesSnapshotSerializeLabelSets(snapshot.pointer, ids, data, offsets)
 			},
 		},
 		{
 			name:      "series references",
-			serialize: func(size uint64) { snapshot.serializeSeriesRefLabels(refs, size) },
+			serialize: func(size uint64) (SerializedLabelSets, error) { return snapshot.serializeSeriesRefLabels(refs, size) },
+			serializeEmpty: func(size uint64) (SerializedLabelSets, error) {
+				return snapshot.serializeSeriesRefLabels(nil, size)
+			},
 			write: func(data []byte, offsets []uint64) bool {
 				return seriesDataSerializeSeriesRefLabels(snapshot.pointer, refs, data, offsets)
 			},
@@ -91,15 +100,25 @@ func TestPackedLabelSerializationRejectsMismatchedBuffers(t *testing.T) {
 			for _, tc := range []struct {
 				name string
 				size uint64
+				err  error
 			}{
-				{name: "zero", size: 0},
-				{name: "short", size: uint64(packedSize - 1)},
-				{name: "long", size: uint64(packedSize + 1)},
+				{name: "zero", size: 0, err: errSerializedLabelSetSizeMismatch},
+				{name: "short", size: uint64(packedSize - 1), err: errSerializedLabelSetSizeMismatch},
+				{name: "long", size: uint64(packedSize + 1), err: errSerializedLabelSetSizeMismatch},
+				{name: "int overflow", size: math.MaxInt + 1, err: errSerializedLabelSetsTooLarge},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					require.PanicsWithValue(t, serializedLabelSetSizeMismatch, func() { writer.serialize(tc.size) })
+					batch, err := writer.serialize(tc.size)
+					require.ErrorIs(t, err, tc.err)
+					require.Zero(t, batch.Len())
 				})
 			}
+
+			t.Run("no series with nonzero size", func(t *testing.T) {
+				batch, err := writer.serializeEmpty(1)
+				require.ErrorIs(t, err, errSerializedLabelSetSizeMismatch)
+				require.Zero(t, batch.Len())
+			})
 
 			t.Run("wrong offset count", func(t *testing.T) {
 				data := make([]byte, packedSize)

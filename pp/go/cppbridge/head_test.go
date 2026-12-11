@@ -127,7 +127,10 @@ func (s *HeadSuite) TestSerializedChunkRecoder() {
 		EndTimestampMs:   timeInterval.MaxT,
 		LabelSetIDs:      []uint32{0, 1},
 	}, cppbridge.NoDownsampling, unsafe.Pointer(&storage.SelectHints{}))
-	recoder, _, _ := cppbridge.NewSerializedChunkRecoder(result.SerializedData, s.lss.CreateLabelSetSnapshot(), timeInterval)
+	recoder, _, _, err := cppbridge.NewSerializedChunkRecoder(
+		result.SerializedData, s.lss.CreateLabelSetSnapshot(), timeInterval,
+	)
+	s.Require().NoError(err)
 
 	// Act
 	chunk1 := recoder.RecodeNextChunk()
@@ -259,7 +262,8 @@ func (s *HeadSuite) TestInstantQuery() {
 		targetTimestamp, seriesIDs,
 		uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 -- native sample slots.
 	)
-	batch := snapshot.SerializeLabelSets(seriesIDs)
+	batch, err := snapshot.SerializeLabelSets(seriesIDs)
+	s.Require().NoError(err)
 
 	// Assert
 	s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
@@ -336,7 +340,8 @@ func (s *HeadSuite) TestQueryStaleNaNSeriesRotatedLSSWithNonExistingSeries() {
 		ids,
 		uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 // it's meant to be that way
 	)
-	batch := snapshot.SerializeLabelSets(ids)
+	batch, err := snapshot.SerializeLabelSets(ids)
+	s.Require().NoError(err)
 
 	// Assert
 	s.Equal([]testStaleNaNSeries{{timestamp: -1, seriesID: 1}, {timestamp: 5, seriesID: 0}}, series)
@@ -372,7 +377,8 @@ func (s *HeadSuite) TestSeriesRefsWithLabels() {
 				LabelSetIDs:      []uint32{longID, skippedID, shortID},
 			}, cppbridge.NoDownsampling, nil)
 			s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
-			refs, batch := result.SerializedData.SeriesRefsWithLabels(snapshot)
+			refs, batch, err := result.SerializedData.SeriesRefsWithLabels(snapshot)
+			s.Require().NoError(err)
 			runtime.GC()
 			runtime.GC()
 

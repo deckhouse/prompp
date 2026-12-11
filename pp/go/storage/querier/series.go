@@ -166,6 +166,7 @@ type SeriesSet struct {
 	refs             cppbridge.SeriesRefsView
 
 	series []Series
+	err    error
 }
 
 // NewSeriesSet creates a set that loads references and labels on its first [SeriesSet.Next].
@@ -188,8 +189,13 @@ func (s *SeriesSet) Next() bool {
 	}
 
 	if s.series == nil {
-		s.refs, s.labelSets = s.serializedData.SeriesRefsWithLabels(s.labelSetSnapshot)
+		s.refs, s.labelSets, s.err = s.serializedData.SeriesRefsWithLabels(s.labelSetSnapshot)
 		s.labelSetSnapshot = nil
+		if s.err != nil {
+			s.serializedData = nil
+			return false
+		}
+
 		s.series = make([]Series, 0, s.refs.Len())
 	}
 
@@ -214,8 +220,8 @@ func (s *SeriesSet) At() storage.Series {
 	return &s.series[len(s.series)-1]
 }
 
-func (*SeriesSet) Err() error {
-	return nil
+func (s *SeriesSet) Err() error {
+	return s.err
 }
 
 func (*SeriesSet) Warnings() annotations.Annotations {

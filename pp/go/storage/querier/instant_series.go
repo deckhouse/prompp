@@ -37,11 +37,13 @@ func NewInstantSeriesSet(
 	snapshot *cppbridge.LabelSetSnapshot,
 	ids []uint32,
 	valueNotFoundTimestampValue int64,
-) *InstantSeriesSet {
+) (*InstantSeriesSet, error) {
 	set := &InstantSeriesSet{instantSeries: instantSeries}
-	set.packLabels(snapshot, ids, valueNotFoundTimestampValue, len(instantSeries))
+	if err := set.packLabels(snapshot, ids, valueNotFoundTimestampValue, len(instantSeries)); err != nil {
+		return nil, err
+	}
 
-	return set
+	return set, nil
 }
 
 // At returns full series. Returned series should be iterable even after Next is called.
@@ -75,7 +77,7 @@ func (*InstantSeriesSet) Warnings() annotations.Annotations {
 // packLabels compacts up to maxSeries populated slots in order after the last native write.
 func (ss *InstantSeriesSet) packLabels(
 	snapshot *cppbridge.LabelSetSnapshot, ids []uint32, missingTimestamp int64, maxSeries int,
-) {
+) error {
 	ss.needsLabels = false
 	slots := ss.instantSeries
 	maxCount := min(maxSeries, len(slots))
@@ -85,9 +87,10 @@ func (ss *InstantSeriesSet) packLabels(
 	}
 
 	if count == len(slots) {
-		ss.labelSets = snapshot.SerializeLabelSets(ids)
+		batch, err := snapshot.SerializeLabelSets(ids)
+		ss.labelSets = batch
 
-		return
+		return err
 	}
 
 	prefixCount := count
@@ -101,7 +104,7 @@ func (ss *InstantSeriesSet) packLabels(
 	if count == 0 {
 		ss.instantSeries = nil
 
-		return
+		return nil
 	}
 
 	ss.instantSeries = slots[:count]
@@ -115,7 +118,10 @@ func (ss *InstantSeriesSet) packLabels(
 		ids = packedIDs
 	}
 
-	ss.labelSets = snapshot.SerializeLabelSets(ids)
+	batch, err := snapshot.SerializeLabelSets(ids)
+	ss.labelSets = batch
+
+	return err
 }
 
 //

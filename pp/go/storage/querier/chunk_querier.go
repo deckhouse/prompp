@@ -3,6 +3,7 @@ package querier
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
@@ -162,11 +163,16 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 			continue
 		}
 
-		resources.chunkSeriesSets[shardID] = NewChunkSeriesSet(
+		set, err := NewChunkSeriesSet(
 			resources.snapshots[shardID],
 			serializedData,
 			cppbridge.TimeInterval{MinT: q.mint, MaxT: q.maxt},
 		)
+		if err != nil {
+			return storage.ErrChunkSeriesSet(fmt.Errorf("pack chunk labels for shard %d: %w", shardID, err))
+		}
+
+		resources.chunkSeriesSets[shardID] = set
 	}
 
 	result := NewMergeShardChunkSeriesSet(resources.chunkSeriesSets)

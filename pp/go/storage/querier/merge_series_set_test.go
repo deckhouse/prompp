@@ -1,6 +1,7 @@
 package querier_test
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -220,6 +221,26 @@ func (s *MergeShardSeriesSetSuite) TestConcatShardSeriesSetScenarios() {
 				assertConcatShardSeriesSetsEqual(s, esets, csets, asets)
 			})
 		})
+	}
+}
+
+func (s *MergeShardSeriesSetSuite) TestShardSetErrorStopsIteration() {
+	shardErr := errors.New("label buffer size mismatch")
+	sets := []storage.SeriesSet{
+		storage.ErrSeriesSet(shardErr),
+		storage.TestSeriesSet(storage.NewListSeries(labels.FromStrings("id", "next"), nil)),
+	}
+	results := []storage.SeriesSet{
+		querier.NewMergeShardSeriesSet(sets),
+		querier.NewMergeManyShardSeriesSets(sets[:1], sets[1:]),
+		querier.NewConcatShardSeriesSet(sets),
+		querier.NewConcatManyShardSeriesSets(sets[:1], sets[1:]),
+	}
+
+	for _, result := range results {
+		s.False(result.Next())
+		s.ErrorIs(result.Err(), shardErr)
+		s.False(result.Next())
 	}
 }
 

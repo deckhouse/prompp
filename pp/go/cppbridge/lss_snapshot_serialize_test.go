@@ -47,7 +47,8 @@ func (s *LabelSetSnapshotSerializeSuite) TestNoMatches() {
 	result := snapshot.Query(selector, false)
 	defer result.Close()
 
-	batch := snapshot.SerializeSizedLabelSets(result.IDs(), 0)
+	batch, err := snapshot.SerializeSizedLabelSets(result.IDs(), 0)
+	s.Require().NoError(err)
 
 	// Assert
 	s.Equal(cppbridge.LSSQueryStatusNoMatch, result.Status())
@@ -93,7 +94,8 @@ func (s *LabelSetSnapshotSerializeSuite) TestSeriesOrder() {
 			result := snapshot.Query(selector, tc.sortSeries)
 			defer result.Close()
 
-			batch := snapshot.SerializeSizedLabelSets(result.IDs(), size)
+			batch, err := snapshot.SerializeSizedLabelSets(result.IDs(), size)
+			s.Require().NoError(err)
 
 			// Assert
 			s.Require().Equal(cppbridge.LSSQueryStatusMatch, result.Status())
@@ -124,8 +126,9 @@ func (s *LabelSetSnapshotSerializeSuite) TestSingleMatchSurvivesQueryClose() {
 	// Act
 	expected := string(labels.FromMap(labelSet).Bytes(nil))
 	result := snapshot.Query(selector, false)
-	batch := snapshot.SerializeSizedLabelSets(result.IDs(), uint64(len(expected)))
+	batch, err := snapshot.SerializeSizedLabelSets(result.IDs(), uint64(len(expected)))
 	result.Close()
+	s.Require().NoError(err)
 	s.Require().Equal(1, batch.Len())
 	got := batch.At(0)
 	runtime.GC()

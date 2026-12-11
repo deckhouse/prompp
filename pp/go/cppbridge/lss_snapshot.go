@@ -1,6 +1,7 @@
 package cppbridge
 
 import (
+	"errors"
 	"math"
 	"runtime"
 	"unsafe"
@@ -9,8 +10,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
-// serializedLabelSetSizeMismatch reports a mismatch between the measured and written label batch.
-const serializedLabelSetSizeMismatch = "cppbridge: serialized label set buffer size mismatch"
+var (
+	// errSerializedLabelSetSizeMismatch reports a mismatch between the measured and written label batch.
+	errSerializedLabelSetSizeMismatch = errors.New("cppbridge: serialized label set buffer size mismatch")
+	// errSerializedLabelSetsTooLarge reports a packed byte size that cannot be represented as a Go slice length.
+	errSerializedLabelSetsTooLarge = errors.New("cppbridge: serialized label sets exceed maximum Go buffer size")
+)
 
 var (
 	snapshotCreate = promauto.NewCounter(
@@ -139,24 +144,28 @@ func (lss *LabelSetSnapshot) CopyAddedSeries(bitsetSeries *BitsetSeries, destina
 
 // SerializeLabelSets returns a Go-owned batch of serialized label sets in the order of ids.
 // The IDs must belong to this snapshot and remain valid until the method returns.
-func (lss *LabelSetSnapshot) SerializeLabelSets(ids []uint32) SerializedLabelSets {
+func (lss *LabelSetSnapshot) SerializeLabelSets(ids []uint32) (SerializedLabelSets, error) {
 	return lss.SerializeSizedLabelSets(ids, lss.SerializedLabelSetsSize(ids))
 }
 
 // SerializeSizedLabelSets writes label sets in the order of ids using their exact packed byte size.
 // The size must have been calculated for those IDs on this snapshot, and the IDs must remain valid during the call.
 // The returned batch is Go-owned and does not retain the IDs or snapshot.
-// SerializeSizedLabelSets panics if size is not exact or does not fit in an int.
-func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) SerializedLabelSets {
+// It returns an error if size is not exact or does not fit in an int.
+func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) (SerializedLabelSets, error) {
 	if len(ids) == 0 {
 		if size != 0 {
-			panic(serializedLabelSetSizeMismatch)
+			return SerializedLabelSets{}, errSerializedLabelSetSizeMismatch
 		}
 
-		return SerializedLabelSets{}
+		return SerializedLabelSets{}, nil
 	}
 
-	data, offsets := allocateSerializedLabelSetBuffers(size, len(ids))
+	data, offsets, err := allocateSerializedLabelSetBuffers(size, len(ids))
+	if err != nil {
+		return SerializedLabelSets{}, err
+	}
+
 	written := primitivesSnapshotSerializeLabelSets(lss.pointer, ids, data, offsets)
 	runtime.KeepAlive(lss)
 	runtime.KeepAlive(ids)
@@ -164,10 +173,10 @@ func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) 
 	runtime.KeepAlive(offsets)
 
 	if !written {
-		panic(serializedLabelSetSizeMismatch)
+		return SerializedLabelSets{}, errSerializedLabelSetSizeMismatch
 	}
 
-	return freezeSerializedLabelSets(data, offsets)
+	return freezeSerializedLabelSets(data, offsets), nil
 }
 
 // SerializedLabelSetsSize returns the exact packed byte size for [LabelSetSnapshot.SerializeSizedLabelSets].
@@ -187,16 +196,20 @@ func (lss *LabelSetSnapshot) SerializedLabelSetsSize(ids []uint32) uint64 {
 // serializeSeriesRefLabels writes label sets in the order of the [SeriesRef] values, without copying their IDs.
 // The size must be the exact encoded size of those label sets on this snapshot, and refs must remain valid during the call.
 // The returned batch is Go-owned and does not retain the refs or snapshot.
-func (lss *LabelSetSnapshot) serializeSeriesRefLabels(refs []SeriesRef, size uint64) SerializedLabelSets {
+func (lss *LabelSetSnapshot) serializeSeriesRefLabels(refs []SeriesRef, size uint64) (SerializedLabelSets, error) {
 	if len(refs) == 0 {
 		if size != 0 {
-			panic(serializedLabelSetSizeMismatch)
+			return SerializedLabelSets{}, errSerializedLabelSetSizeMismatch
 		}
 
-		return SerializedLabelSets{}
+		return SerializedLabelSets{}, nil
 	}
 
-	data, offsets := allocateSerializedLabelSetBuffers(size, len(refs))
+	data, offsets, err := allocateSerializedLabelSetBuffers(size, len(refs))
+	if err != nil {
+		return SerializedLabelSets{}, err
+	}
+
 	written := seriesDataSerializeSeriesRefLabels(lss.pointer, refs, data, offsets)
 	runtime.KeepAlive(lss)
 	runtime.KeepAlive(refs)
@@ -204,10 +217,10 @@ func (lss *LabelSetSnapshot) serializeSeriesRefLabels(refs []SeriesRef, size uin
 	runtime.KeepAlive(offsets)
 
 	if !written {
-		panic(serializedLabelSetSizeMismatch)
+		return SerializedLabelSets{}, errSerializedLabelSetSizeMismatch
 	}
 
-	return freezeSerializedLabelSets(data, offsets)
+	return freezeSerializedLabelSets(data, offsets), nil
 }
 
 // SerializedLabelSets holds an immutable, Go-owned batch of encoded label sets.
@@ -277,13 +290,13 @@ func (r *LSSQueryResult) Status() uint32 {
 }
 
 // allocateSerializedLabelSetBuffers allocates size bytes and seriesCount+1 offsets for a packed label batch.
-// The extra offset holds the end of the last set. The function panics if size does not fit in an int.
-func allocateSerializedLabelSetBuffers(size uint64, seriesCount int) (data []byte, offsets []uint64) {
+// The extra offset holds the end of the last set. The function returns an error if size does not fit in an int.
+func allocateSerializedLabelSetBuffers(size uint64, seriesCount int) (data []byte, offsets []uint64, err error) {
 	if size > math.MaxInt {
-		panic("cppbridge: serialized label sets exceed maximum Go buffer size")
+		return nil, nil, errSerializedLabelSetsTooLarge
 	}
 
-	return make([]byte, int(size)), make([]uint64, seriesCount+1)
+	return make([]byte, int(size)), make([]uint64, seriesCount+1), nil
 }
 
 // freezeSerializedLabelSets wraps successfully filled buffers as an immutable [SerializedLabelSets] without copying.

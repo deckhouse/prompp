@@ -98,18 +98,24 @@ func NewChunkRecoder(
 // The snapshot must be the one used to select the result's series.
 func NewSerializedChunkRecoder(
 	serializedData *DataStorageSerializedData, snapshot *LabelSetSnapshot, timeInterval TimeInterval,
-) (*ChunkRecoder, SeriesRefsView, SerializedLabelSets) {
+) (*ChunkRecoder, SeriesRefsView, SerializedLabelSets, error) {
 	pointer, refs, size := seriesDataSerializedChunkRecoderCtor(
 		serializedData.serializedData,
 		snapshot.pointer,
 		timeInterval,
 	)
-	runtime.KeepAlive(snapshot)
+	batch, err := snapshot.serializeSeriesRefLabels(refs, size)
+	if err != nil {
+		seriesDataChunkRecoderDtor(pointer)
+		runtime.KeepAlive(serializedData)
+
+		return nil, SeriesRefsView{}, SerializedLabelSets{}, err
+	}
+
 	recoder := initializeChunkRecoder(nil, nil, serializedData, pointer)
-	batch := snapshot.serializeSeriesRefLabels(refs, size)
 	runtime.KeepAlive(serializedData)
 
-	return recoder, SeriesRefsView{owner: serializedData, refs: refs}, batch
+	return recoder, SeriesRefsView{owner: serializedData, refs: refs}, batch, nil
 }
 
 func initializeChunkRecoder(
@@ -243,13 +249,17 @@ func (sd *DataStorageSerializedData) SeriesRefs() SeriesRefsView {
 func (sd *DataStorageSerializedData) SeriesRefsWithLabels(snapshot *LabelSetSnapshot) (
 	SeriesRefsView,
 	SerializedLabelSets,
+	error,
 ) {
 	refs, size := seriesDataSerializedDataSeriesRefs(sd.serializedData, snapshot.pointer)
-	batch := snapshot.serializeSeriesRefLabels(refs, size)
+	batch, err := snapshot.serializeSeriesRefLabels(refs, size)
 	runtime.KeepAlive(snapshot)
 	runtime.KeepAlive(sd)
+	if err != nil {
+		return SeriesRefsView{}, SerializedLabelSets{}, err
+	}
 
-	return SeriesRefsView{owner: sd, refs: refs}, batch
+	return SeriesRefsView{owner: sd, refs: refs}, batch, nil
 }
 
 // SeriesRef identifies a series and the first chunk of that series in the serialized result.
