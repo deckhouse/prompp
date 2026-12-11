@@ -127,10 +127,7 @@ func (s *HeadSuite) TestSerializedChunkRecoder() {
 		EndTimestampMs:   timeInterval.MaxT,
 		LabelSetIDs:      []uint32{0, 1},
 	}, cppbridge.NoDownsampling, unsafe.Pointer(&storage.SelectHints{}))
-	recoder, _, _, err := cppbridge.NewSerializedChunkRecoder(
-		result.SerializedData, s.lss.CreateLabelSetSnapshot(), timeInterval,
-	)
-	s.Require().NoError(err)
+	recoder, _ := cppbridge.NewSerializedChunkRecoder(result.SerializedData, timeInterval)
 
 	// Act
 	chunk1 := recoder.RecodeNextChunk()
@@ -262,7 +259,7 @@ func (s *HeadSuite) TestInstantQuery() {
 		targetTimestamp, seriesIDs,
 		uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 -- native sample slots.
 	)
-	batch, err := snapshot.SerializeLabelSets(seriesIDs)
+	batch, err := snapshot.SerializeLabelSetsPrefix(seriesIDs, 1<<10)
 	s.Require().NoError(err)
 
 	// Assert
@@ -340,7 +337,7 @@ func (s *HeadSuite) TestQueryStaleNaNSeriesRotatedLSSWithNonExistingSeries() {
 		ids,
 		uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 // it's meant to be that way
 	)
-	batch, err := snapshot.SerializeLabelSets(ids)
+	batch, err := snapshot.SerializeLabelSetsPrefix(ids, 1<<10)
 	s.Require().NoError(err)
 
 	// Assert
@@ -349,7 +346,7 @@ func (s *HeadSuite) TestQueryStaleNaNSeriesRotatedLSSWithNonExistingSeries() {
 	s.Equal("1", labels.FromSerialized(batch.At(1)).Get("job"))
 }
 
-func (s *HeadSuite) TestSeriesRefsWithLabels() {
+func (s *HeadSuite) TestSeriesRefsLabelBatches() {
 	// Arrange
 	largeValue := strings.Repeat("x", 1<<16)
 	shortID := s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", "short").Build()).LabelSetID
@@ -377,21 +374,22 @@ func (s *HeadSuite) TestSeriesRefsWithLabels() {
 				LabelSetIDs:      []uint32{longID, skippedID, shortID},
 			}, cppbridge.NoDownsampling, nil)
 			s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
-			refs, batch, err := result.SerializedData.SeriesRefsWithLabels(snapshot)
-			s.Require().NoError(err)
+			refs := result.SerializedData.SeriesRefs()
 			runtime.GC()
 			runtime.GC()
 
 			// Assert
 			s.Require().Equal(len(tc.ids), refs.Len())
-			s.Require().Equal(len(tc.values), batch.Len())
 			for i := range refs.Len() {
 				ref := refs.At(i)
 				s.Equal(tc.ids[i], ref.SeriesID)
 
 				ref.SeriesID = skippedID
 				s.NotEqual(ref, refs.At(i))
-				s.Equal(tc.values[i], labels.FromSerialized(batch.At(i)).Get("job"))
+				batch, err := refs.SerializeLabelSetsPrefix(snapshot, i, refs.Len(), 16<<10)
+				s.Require().NoError(err)
+				s.Require().Equal(1, batch.Len())
+				s.Equal(tc.values[i], labels.FromSerialized(batch.At(0)).Get("job"))
 			}
 		})
 	}

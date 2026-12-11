@@ -10,6 +10,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// maxLabelSetWriteStepBytes caps the copy work of a single fastcgo step for an oversized label set.
+const maxLabelSetWriteStepBytes = 64 << 10
+
 var (
 	// errSerializedLabelSetSizeMismatch reports a mismatch between the measured and written label batch.
 	errSerializedLabelSetSizeMismatch = errors.New("cppbridge: serialized label set buffer size mismatch")
@@ -35,6 +38,26 @@ var (
 
 // gcDestroyDetector for field for the GC to destroy the structure.
 var gcDestroyDetector uint64
+
+// serializedLabelSetCursor holds an opaque native cursor with references into the immutable snapshot.
+// It must match the storage size and alignment checked by the native LabelSetCursor.
+type serializedLabelSetCursor [12]uint64
+
+// serializedLabelSetPrefixSize holds either the exact size of count rows or
+// a partial first row size when count is zero.
+type serializedLabelSetPrefixSize struct {
+	count int
+	bytes uint64
+}
+
+// serializedLabelSetWriteStep mirrors the arguments to the native writer for one fragment.
+// A nonzero snapshot resets the cursor; the destination is only borrowed for the duration of the call.
+type serializedLabelSetWriteStep struct {
+	snapshot uintptr
+	data     []byte
+	id       uint32
+	isLast   bool
+}
 
 //
 // LabelSetSnapshot
@@ -142,17 +165,32 @@ func (lss *LabelSetSnapshot) CopyAddedSeries(bitsetSeries *BitsetSeries, destina
 	return idsMapping
 }
 
-// SerializeLabelSets returns a Go-owned batch of serialized label sets in the order of ids.
-// The IDs must belong to this snapshot and remain valid until the method returns.
-func (lss *LabelSetSnapshot) SerializeLabelSets(ids []uint32) (SerializedLabelSets, error) {
-	return lss.SerializeSizedLabelSets(ids, lss.SerializedLabelSetsSize(ids))
+// SerializeLabelSetsPrefix returns the longest prefix fitting maxBytes, or only the first set if that set exceeds it.
+// The caller bounds the number of IDs independently. IDs must belong to this snapshot and remain valid until return.
+// The returned batch is Go-owned and does not retain the IDs or snapshot.
+func (lss *LabelSetSnapshot) SerializeLabelSetsPrefix(ids []uint32, maxBytes uint64) (SerializedLabelSets, error) {
+	if len(ids) == 0 {
+		return SerializedLabelSets{}, nil
+	}
+
+	var cursor serializedLabelSetCursor
+	prefix := primitivesSnapshotLabelSetsPrefixSize(lss.pointer, ids, maxBytes, &cursor)
+	runtime.KeepAlive(lss)
+	runtime.KeepAlive(ids)
+	runtime.KeepAlive(&cursor)
+
+	if prefix.count != 0 {
+		return lss.serializeSizedLabelSets(ids[:prefix.count], prefix.bytes)
+	}
+
+	return lss.serializeOversizedLabelSet(ids[0], prefix.bytes, maxBytes, &cursor)
 }
 
-// SerializeSizedLabelSets writes label sets in the order of ids using their exact packed byte size.
+// serializeSizedLabelSets writes label sets in the order of ids using their exact packed byte size.
 // The size must have been calculated for those IDs on this snapshot, and the IDs must remain valid during the call.
 // The returned batch is Go-owned and does not retain the IDs or snapshot.
 // It returns an error if size is not exact or does not fit in an int.
-func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) (SerializedLabelSets, error) {
+func (lss *LabelSetSnapshot) serializeSizedLabelSets(ids []uint32, size uint64) (SerializedLabelSets, error) {
 	if len(ids) == 0 {
 		if size != 0 {
 			return SerializedLabelSets{}, errSerializedLabelSetSizeMismatch
@@ -179,18 +217,30 @@ func (lss *LabelSetSnapshot) SerializeSizedLabelSets(ids []uint32, size uint64) 
 	return freezeSerializedLabelSets(data, offsets), nil
 }
 
-// SerializedLabelSetsSize returns the exact packed byte size for [LabelSetSnapshot.SerializeSizedLabelSets].
-// The IDs must belong to this snapshot and remain valid until the method returns.
-func (lss *LabelSetSnapshot) SerializedLabelSetsSize(ids []uint32) uint64 {
-	if len(ids) == 0 {
-		return 0
+// serializeOversizedLabelSet finishes sizing the first set from the cursor left by the prefix scan.
+// It then writes the set in bounded steps into a single Go-owned buffer.
+func (lss *LabelSetSnapshot) serializeOversizedLabelSet(
+	id uint32,
+	size, maxBytes uint64,
+	cursor *serializedLabelSetCursor,
+) (SerializedLabelSets, error) {
+	for {
+		added, hasMore := primitivesSnapshotLabelSetSizeStep(cursor)
+		runtime.KeepAlive(lss)
+		runtime.KeepAlive(cursor)
+
+		if size > math.MaxInt || added > math.MaxInt-size {
+			return SerializedLabelSets{}, errSerializedLabelSetsTooLarge
+		}
+
+		size += added
+
+		if !hasMore {
+			break
+		}
 	}
 
-	size := primitivesSnapshotSerializedLabelSetsSize(lss.pointer, ids)
-	runtime.KeepAlive(lss)
-	runtime.KeepAlive(ids)
-
-	return size
+	return lss.writeOversizedLabelSet(id, size, maxBytes, cursor)
 }
 
 // serializeSeriesRefLabels writes label sets in the order of the [SeriesRef] values, without copying their IDs.
@@ -219,6 +269,48 @@ func (lss *LabelSetSnapshot) serializeSeriesRefLabels(refs []SeriesRef, size uin
 	if !written {
 		return SerializedLabelSets{}, errSerializedLabelSetSizeMismatch
 	}
+
+	return freezeSerializedLabelSets(data, offsets), nil
+}
+
+// writeOversizedLabelSet restarts the cursor at the beginning of the set and writes it in bounded fragments.
+// It returns the fragments as one serialized set without copying the output.
+func (lss *LabelSetSnapshot) writeOversizedLabelSet(
+	id uint32,
+	size, maxBytes uint64,
+	cursor *serializedLabelSetCursor,
+) (SerializedLabelSets, error) {
+	data, offsets, err := allocateSerializedLabelSetBuffers(size, 1)
+	if err != nil {
+		return SerializedLabelSets{}, err
+	}
+
+	// A zero byte budget still has to make progress on the oversized first row.
+	stepBytes := int(min(max(1, maxBytes), maxLabelSetWriteStepBytes))
+	step := serializedLabelSetWriteStep{snapshot: lss.pointer, id: id}
+
+	for start := 0; ; {
+		end := start + min(stepBytes, len(data)-start)
+		step.data = data[start:end]
+		step.isLast = end == len(data)
+		written := primitivesSnapshotWriteLabelSetStep(step, cursor)
+		runtime.KeepAlive(lss)
+		runtime.KeepAlive(data)
+		runtime.KeepAlive(cursor)
+
+		if !written {
+			return SerializedLabelSets{}, errSerializedLabelSetSizeMismatch
+		}
+
+		if step.isLast {
+			break
+		}
+
+		step.snapshot = 0
+		start = end
+	}
+
+	offsets[1] = size
 
 	return freezeSerializedLabelSets(data, offsets), nil
 }

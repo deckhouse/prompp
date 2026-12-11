@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/pp/go/storage/storagetest"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/util/annotations"
 )
 
 // mergeSeriesSetMatrix is exercised for happy-path, empty-set, and across-shard order scenarios.
@@ -224,6 +225,23 @@ func (s *MergeShardSeriesSetSuite) TestConcatShardSeriesSetScenarios() {
 	}
 }
 
+func (s *MergeShardSeriesSetSuite) TestChunkMergeStopsOnErrorAfterFirstSeries() {
+	shardErr := errors.New("label buffer size mismatch")
+	first := storage.NewListChunkSeriesFromSamples(labels.FromStrings("id", "first"))
+	second := storage.NewListChunkSeriesFromSamples(labels.FromStrings("id", "second"))
+	set := querier.NewMergeShardChunkSeriesSet([]storage.ChunkSeriesSet{
+		&chunkSetWithLateError{series: first, terminalErr: shardErr},
+		&chunkSetWithLateError{series: second},
+	})
+
+	s.Require().True(set.Next())
+	s.Equal(first.Labels(), set.At().Labels())
+	s.NoError(set.Err())
+	s.False(set.Next())
+	s.ErrorIs(set.Err(), shardErr)
+	s.False(set.Next())
+}
+
 func (s *MergeShardSeriesSetSuite) TestShardSetErrorStopsIteration() {
 	shardErr := errors.New("label buffer size mismatch")
 	sets := []storage.SeriesSet{
@@ -261,6 +279,35 @@ func (s *MergeShardSeriesSetSuite) TestConcatShardSeriesSetPooledBufferReuse() {
 	// Assert
 	s.Require().Len(actual, 20)
 	s.Require().False(concat.Next())
+}
+
+// chunkSetWithLateError returns one chunk series before an optional read error.
+type chunkSetWithLateError struct {
+	series      storage.ChunkSeries
+	terminalErr error
+	reads       int
+}
+
+func (s *chunkSetWithLateError) At() storage.ChunkSeries {
+	return s.series
+}
+
+func (s *chunkSetWithLateError) Err() error {
+	if s.reads > 1 {
+		return s.terminalErr
+	}
+
+	return nil
+}
+
+func (s *chunkSetWithLateError) Next() bool {
+	s.reads++
+
+	return s.reads == 1
+}
+
+func (*chunkSetWithLateError) Warnings() annotations.Annotations {
+	return nil
 }
 
 //

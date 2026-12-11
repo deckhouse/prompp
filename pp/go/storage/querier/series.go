@@ -159,14 +159,12 @@ func (s *Series) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
 
 // SeriesSet enumerates a shard's serialized time series in query order.
 type SeriesSet struct {
-	mint, maxt       int64
-	labelSetSnapshot *cppbridge.LabelSetSnapshot
-	labelSets        cppbridge.SerializedLabelSets
-	serializedData   *cppbridge.DataStorageSerializedData
-	refs             cppbridge.SeriesRefsView
+	mint, maxt     int64
+	labelCursor    labelBatchCursor
+	serializedData *cppbridge.DataStorageSerializedData
+	refs           cppbridge.SeriesRefsView
 
 	series []Series
-	err    error
 }
 
 // NewSeriesSet creates a set that loads references and labels on its first [SeriesSet.Next].
@@ -176,26 +174,20 @@ func NewSeriesSet(
 	serializedData *cppbridge.DataStorageSerializedData,
 ) *SeriesSet {
 	return &SeriesSet{
-		mint:             mint,
-		maxt:             maxt,
-		labelSetSnapshot: labelSetSnapshot,
-		serializedData:   serializedData,
+		mint:           mint,
+		maxt:           maxt,
+		labelCursor:    labelBatchCursor{snapshot: labelSetSnapshot},
+		serializedData: serializedData,
 	}
 }
 
 func (s *SeriesSet) Next() bool {
-	if s.serializedData == nil {
+	if s.serializedData == nil || s.labelCursor.err != nil {
 		return false
 	}
 
 	if s.series == nil {
-		s.refs, s.labelSets, s.err = s.serializedData.SeriesRefsWithLabels(s.labelSetSnapshot)
-		s.labelSetSnapshot = nil
-		if s.err != nil {
-			s.serializedData = nil
-			return false
-		}
-
+		s.refs = s.serializedData.SeriesRefs()
 		s.series = make([]Series, 0, s.refs.Len())
 	}
 
@@ -204,11 +196,18 @@ func (s *SeriesSet) Next() bool {
 		return false
 	}
 
+	if !s.labelCursor.contains(index) {
+		s.labelCursor.loadRefs(s.refs, index)
+		if s.labelCursor.err != nil {
+			return false
+		}
+	}
+
 	ref := s.refs.At(index)
 	s.series = append(s.series, NewSeries(
 		s.mint,
 		s.maxt,
-		labels.FromSerialized(s.labelSets.At(index)),
+		s.labelCursor.at(index),
 		s.serializedData,
 		ref.ChunkRef,
 	))
@@ -221,7 +220,7 @@ func (s *SeriesSet) At() storage.Series {
 }
 
 func (s *SeriesSet) Err() error {
-	return s.err
+	return s.labelCursor.err
 }
 
 func (*SeriesSet) Warnings() annotations.Annotations {

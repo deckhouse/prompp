@@ -15,7 +15,7 @@ import (
 
 // ChunkSeriesSet contains a set of chunked series.
 type ChunkSeriesSet struct {
-	labelSets    cppbridge.SerializedLabelSets
+	labelCursor  labelBatchCursor
 	chunkRecoder *cppbridge.ChunkRecoder
 	seriesRefs   cppbridge.SeriesRefsView
 	nextSeries   int
@@ -26,22 +26,19 @@ type ChunkSeriesSet struct {
 	recoderIsExhausted bool
 }
 
-// NewChunkSeriesSet packs labels in the order of the serialized series, before the recoder trims chunks.
+// NewChunkSeriesSet pairs the recoder with a cursor that loads labels in serialized series order.
 func NewChunkSeriesSet(
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
 	serializedData *cppbridge.DataStorageSerializedData,
 	interval cppbridge.TimeInterval,
-) (*ChunkSeriesSet, error) {
-	recoder, refs, batch, err := cppbridge.NewSerializedChunkRecoder(serializedData, labelSetSnapshot, interval)
-	if err != nil {
-		return nil, err
-	}
+) *ChunkSeriesSet {
+	recoder, refs := cppbridge.NewSerializedChunkRecoder(serializedData, interval)
 
 	return &ChunkSeriesSet{
-		labelSets:    batch,
+		labelCursor:  labelBatchCursor{snapshot: labelSetSnapshot},
 		chunkRecoder: recoder,
 		seriesRefs:   refs,
-	}, nil
+	}
 }
 
 // At returns full chunk series. Returned series should be iterable even after Next is called.
@@ -49,18 +46,27 @@ func (css *ChunkSeriesSet) At() storage.ChunkSeries {
 	return css.chunkSeries
 }
 
-// Err returns the current error - always nil.
-func (*ChunkSeriesSet) Err() error {
-	return nil
+// Err returns the error that stopped iteration, if any.
+func (css *ChunkSeriesSet) Err() error {
+	return css.labelCursor.err
 }
 
 // Next advances the iterator by one and returns false if there are no more values.
 func (css *ChunkSeriesSet) Next() bool {
+	if css.labelCursor.err != nil {
+		return false
+	}
+
 	if css.lastRecodedChunk == nil && !css.nextChunk() {
 		return false
 	}
 
 	seriesID := css.lastRecodedChunk.SeriesId
+	labelSet := css.nextLabels(seriesID)
+	if css.labelCursor.err != nil {
+		return false
+	}
+
 	seriesChunks := make([]chunkSeriesChunk, 1)
 	seriesChunks[0] = newChunkSeriesChunk(*css.lastRecodedChunk)
 
@@ -78,7 +84,7 @@ func (css *ChunkSeriesSet) Next() bool {
 	}
 
 	css.chunkSeries = &ChunkSeries{
-		labelSet: css.nextLabels(seriesID),
+		labelSet: labelSet,
 		chunks:   seriesChunks,
 	}
 
@@ -118,7 +124,14 @@ func (css *ChunkSeriesSet) nextLabels(id uint32) labels.Labels {
 	}
 	css.nextSeries = index + 1
 
-	return labels.FromSerialized(css.labelSets.At(index))
+	if !css.labelCursor.contains(index) {
+		css.labelCursor.loadRefs(css.seriesRefs, index)
+		if css.labelCursor.err != nil {
+			return labels.EmptyLabels()
+		}
+	}
+
+	return css.labelCursor.at(index)
 }
 
 //

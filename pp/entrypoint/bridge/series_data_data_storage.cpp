@@ -49,15 +49,6 @@ using entrypoint::types::QuerierType;
 using entrypoint::types::QuerierVariant;
 using entrypoint::types::QuerierVariantPtr;
 
-namespace {
-
-uint64_t series_ref_label_bytes(const entrypoint::types::SnapshotLSSVariant& snapshot_variant, std::span<const entrypoint::types::SeriesRef> refs) {
-  const auto ids = refs | std::views::transform(&entrypoint::types::SeriesRef::series_id);
-  return std::visit([&ids](const auto& snapshot) { return entrypoint::snapshot_label_serialization::size(snapshot, ids); }, snapshot_variant);
-}
-
-}  // namespace
-
 extern "C" void prompp_series_data_data_storage_ctor(void* args, void* res) {
   struct Arguments {
     bool collect_metrics;
@@ -215,21 +206,18 @@ extern "C" void prompp_series_data_data_storage_query_v2(void* args, void* res) 
 extern "C" void prompp_series_data_serialized_data_series_refs(void* args, void* res) {
   struct Arguments {
     entrypoint::types::SerializedDataPtr serialized_data;
-    entrypoint::types::SnapshotLSSVariantPtr snapshot;
   };
 
   struct Result {
     const entrypoint::types::SeriesRef* refs;
     std::size_t size;
-    uint64_t label_bytes;
   };
-  static_assert(sizeof(Result) == 2 * sizeof(void*) + sizeof(uint64_t) && alignof(Result) == alignof(void*));
-  static_assert(offsetof(Result, refs) == 0 && offsetof(Result, size) == sizeof(void*) && offsetof(Result, label_bytes) == 2 * sizeof(void*));
+  static_assert(sizeof(Result) == 2 * sizeof(void*) && alignof(Result) == alignof(void*));
+  static_assert(offsetof(Result, refs) == 0 && offsetof(Result, size) == sizeof(void*));
 
   const auto in = static_cast<const Arguments*>(args);
   const auto refs = std::visit([](auto& data) { return data.series_refs(); }, *in->serialized_data);
-  const auto label_bytes = in->snapshot && !refs.empty() ? series_ref_label_bytes(*in->snapshot, refs) : 0;
-  new (res) Result{.refs = refs.data(), .size = refs.size(), .label_bytes = label_bytes};
+  new (res) Result{.refs = refs.data(), .size = refs.size()};
 }
 
 extern "C" void prompp_series_data_serialize_series_ref_labels(void* args, void* res) {
@@ -247,6 +235,22 @@ extern "C" void prompp_series_data_serialize_series_ref_labels(void* args, void*
         return entrypoint::snapshot_label_serialization::write(snapshot, ids, {in->data.data(), in->data.size()}, {in->offsets.data(), in->offsets.size()});
       },
       *in->snapshot);
+}
+
+extern "C" void prompp_series_data_series_ref_labels_prefix_size(void* args, void* cursor, void* res) {
+  using entrypoint::snapshot_label_serialization::LabelSetPrefixSize;
+  using entrypoint::snapshot_label_serialization::prefix_size;
+
+  struct Arguments {
+    entrypoint::types::SnapshotLSSVariantPtr snapshot;
+    SliceView<const entrypoint::types::SeriesRef> refs;
+    uint64_t max_bytes;
+  };
+
+  const auto* in = static_cast<const Arguments*>(args);
+  const auto ids = in->refs.span() | std::views::transform(&entrypoint::types::SeriesRef::series_id);
+  *static_cast<LabelSetPrefixSize*>(res) =
+      std::visit([in, &ids, cursor](const auto& snapshot) { return prefix_size(snapshot, ids, in->max_bytes, cursor); }, *in->snapshot);
 }
 
 extern "C" void prompp_series_data_serialized_data_dtor(void* args) {
@@ -379,15 +383,13 @@ extern "C" void prompp_series_data_serialized_chunk_recoder_ctor(void* args, voi
   struct Arguments {
     entrypoint::types::SerializedDataPtr serialized_data;
     PromPP::Primitives::TimeInterval time_interval;
-    entrypoint::types::SnapshotLSSVariantPtr snapshot;
   };
   struct Result {
     ChunkRecoderVariantPtr chunk_recoder;
     const entrypoint::types::SeriesRef* refs;
     std::size_t size;
-    uint64_t label_bytes;
   };
-  static_assert(sizeof(Result) == 3 * sizeof(void*) + sizeof(uint64_t) && alignof(Result) == alignof(void*));
+  static_assert(sizeof(Result) == 3 * sizeof(void*) && alignof(Result) == alignof(void*));
 
   const auto in = static_cast<Arguments*>(args);
   std::visit(
@@ -400,7 +402,6 @@ extern "C" void prompp_series_data_serialized_chunk_recoder_ctor(void* args, voi
                 series_data::decoder::decorator::kNoDownsampling),
             .refs = refs.data(),
             .size = refs.size(),
-            .label_bytes = refs.empty() ? 0 : series_ref_label_bytes(*in->snapshot, refs),
         };
       },
       *in->serialized_data);

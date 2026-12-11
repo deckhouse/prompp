@@ -410,21 +410,19 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 				return nil
 			}
 
-			if err := set.packLabels(snapshots[shardID], ids, valueNotFoundTimestampValue, maxSeries); err != nil {
-				return fmt.Errorf("pack instant labels for shard %d: %w", shardID, err)
-			}
+			set.prepareLabels(snapshots[shardID], valueNotFoundTimestampValue, maxSeries)
 
 			return nil
 		},
 	)
 	resources.addTask(tDataStorageQuery)
 	q.head.Enqueue(tDataStorageQuery)
-	packErr := tDataStorageQuery.Wait()
+	queryErr := tDataStorageQuery.Wait()
 	stats.lap.Mark(stageDataStorageQuery)
 	stats.shards.ObserveMax(shardStageDataStorageQuery, slots, slotDataStorageQuery)
 
 	hasQueries := loadAndQueryWaiter.HasQueriesAfterPrimaryWait()
-	// Other shards may still write to the instant slots, even if packing failed on one shard.
+	// Wait for all writes to the instant slots before compacting the sets that needed loading.
 	err = loadAndQueryWaiter.Wait()
 	if hasQueries || err != nil {
 		stats.lap.Mark(stageDataLoadWait)
@@ -432,10 +430,10 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 	if err != nil {
 		SendUnrecoverableError(err)
 
-		return storage.ErrSeriesSet(errors.Join(packErr, err))
+		return storage.ErrSeriesSet(errors.Join(queryErr, err))
 	}
-	if packErr != nil {
-		return storage.ErrSeriesSet(packErr)
+	if queryErr != nil {
+		return storage.ErrSeriesSet(queryErr)
 	}
 
 	if hasQueries {
@@ -443,11 +441,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 			// Every shard uses [InstantSeriesSet], including shards without matches.
 			set := seriesSet.(*InstantSeriesSet)
 			if set.needsLabels {
-				if err := set.packLabels(
-					snapshots[shardID], lssQueryResults[shardID].IDs(), valueNotFoundTimestampValue, maxSeries,
-				); err != nil {
-					return storage.ErrSeriesSet(fmt.Errorf("pack instant labels for shard %d: %w", shardID, err))
-				}
+				set.prepareLabels(snapshots[shardID], valueNotFoundTimestampValue, maxSeries)
 			}
 		}
 	}
@@ -593,44 +587,33 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	sortSeries bool,
 	mint, maxt int64,
 ) storage.SeriesSet {
-	staleNaNResults := make([]struct {
-		series     []StaleNaNSeries
-		labelBytes uint64
-	}, len(lssQueryResults))
-	for i := range staleNaNResults {
-		if lssQueryResults[i] == nil {
-			continue
-		}
-
-		staleNaNResults[i].series = NewStaleNaNSeriesSlice(lssQueryResults[i].Len(), DefaultNotFoundTimestampValue)
-	}
+	poolProvider := q.head.PoolProvider()
+	sNaNSeriesSets := poolProvider.GetSeriesSet()
+	defer poolProvider.PutSeriesSet(sNaNSeriesSets)
 
 	tds := q.head.CreateTask(
 		dsQueryFirstTimestampsQuerier,
 		func(shard TShard) error {
 			shardID := shard.ShardID()
 			res := lssQueryResults[shardID]
-			if res == nil {
+			if res == nil || shardedSerializedData[shardID] == nil {
+				sNaNSeriesSets[shardID] = emptySeriesSet
 				return nil
 			}
 
-			ids := res.IDs()
-			result := &staleNaNResults[shardID]
+			series := NewStaleNaNSeriesSlice(res.Len(), DefaultNotFoundTimestampValue)
 			shard.DataStorage().QueryStaleNaNSeries(
-				ids,
-				uintptr(unsafe.Pointer(unsafe.SliceData(result.series))), // #nosec G103 -- native series slots.
+				res.IDs(),
+				uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 -- native series slots.
 			)
 
-			if shardedSerializedData[shardID] != nil {
-				result.labelBytes = snapshots[shardID].SerializedLabelSetsSize(ids)
-			}
+			sNaNSeriesSets[shardID] = NewStaleNaNSeriesSet(series, snapshots[shardID], DefaultNotFoundTimestampValue)
 
 			return nil
 		},
 	)
 	q.head.Enqueue(tds)
 
-	poolProvider := q.head.PoolProvider()
 	seriesGroups := poolProvider.GetSeriesGroups()
 	defer poolProvider.PutSeriesGroups(seriesGroups)
 	tlss := q.head.CreateTask(
@@ -659,26 +642,11 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 
 	seriesSets := poolProvider.GetSeriesSet()
 	defer poolProvider.PutSeriesSet(seriesSets)
-	sNaNSeriesSets := poolProvider.GetSeriesSet()
-	defer poolProvider.PutSeriesSet(sNaNSeriesSets)
 	for shardID, serializedData := range shardedSerializedData {
 		if serializedData == nil {
-			sNaNSeriesSets[shardID] = emptySeriesSet
 			seriesSets[shardID] = emptySeriesSet
 			continue
 		}
-
-		result := &staleNaNResults[shardID]
-		labelSets, err := snapshots[shardID].SerializeSizedLabelSets(lssQueryResults[shardID].IDs(), result.labelBytes)
-		if err != nil {
-			return storage.ErrSeriesSet(fmt.Errorf("pack stale NaN labels for shard %d: %w", shardID, err))
-		}
-
-		sNaNSeriesSets[shardID] = NewStaleNaNSeriesSet(
-			result.series,
-			labelSets,
-			DefaultNotFoundTimestampValue,
-		)
 
 		seriesSets[shardID] = NewCrossSeriesSet(
 			serializedData,

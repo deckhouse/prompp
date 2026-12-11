@@ -24,26 +24,23 @@ func NewInstantSeriesSlice(size int, defaultTimestamp int64) []InstantSeries {
 
 // InstantSeriesSet iterates over the populated slots of a shard's instant query.
 type InstantSeriesSet struct {
-	labelSets       cppbridge.SerializedLabelSets
+	labelCursor     labelBatchCursor
 	nextSeriesIndex int
 	instantSeries   []InstantSeries
 	needsLabels     bool
 }
 
 // NewInstantSeriesSet takes ownership of the sample slots after the native query has finished.
-// The IDs must be in slot order and remain valid until this function returns.
+// The slots must contain the snapshot IDs written by the query.
 func NewInstantSeriesSet(
 	instantSeries []InstantSeries,
 	snapshot *cppbridge.LabelSetSnapshot,
-	ids []uint32,
 	valueNotFoundTimestampValue int64,
-) (*InstantSeriesSet, error) {
+) *InstantSeriesSet {
 	set := &InstantSeriesSet{instantSeries: instantSeries}
-	if err := set.packLabels(snapshot, ids, valueNotFoundTimestampValue, len(instantSeries)); err != nil {
-		return nil, err
-	}
+	set.prepareLabels(snapshot, valueNotFoundTimestampValue, len(instantSeries))
 
-	return set, nil
+	return set
 }
 
 // At returns full series. Returned series should be iterable even after Next is called.
@@ -51,19 +48,26 @@ func (ss *InstantSeriesSet) At() storage.Series {
 	return &ss.instantSeries[ss.nextSeriesIndex-1]
 }
 
-// Err the error that iteration as failed with.
-func (*InstantSeriesSet) Err() error {
-	return nil
+// Err returns the error that stopped iteration, if any.
+func (ss *InstantSeriesSet) Err() error {
+	return ss.labelCursor.err
 }
 
 // Next return true if exist there is a next series and false otherwise.
 func (ss *InstantSeriesSet) Next() bool {
 	index := ss.nextSeriesIndex
-	if index >= len(ss.instantSeries) {
+	if index >= len(ss.instantSeries) || ss.labelCursor.err != nil {
 		return false
 	}
 
-	ss.instantSeries[index].LabelSet = labels.FromSerialized(ss.labelSets.At(index))
+	if !ss.labelCursor.contains(index) {
+		ss.loadLabels(index)
+		if ss.labelCursor.err != nil {
+			return false
+		}
+	}
+
+	ss.instantSeries[index].LabelSet = ss.labelCursor.at(index)
 	ss.nextSeriesIndex++
 
 	return true
@@ -74,10 +78,20 @@ func (*InstantSeriesSet) Warnings() annotations.Annotations {
 	return nil
 }
 
-// packLabels compacts up to maxSeries populated slots in order after the last native write.
-func (ss *InstantSeriesSet) packLabels(
-	snapshot *cppbridge.LabelSetSnapshot, ids []uint32, missingTimestamp int64, maxSeries int,
-) error {
+// loadLabels reads the next label prefix from populated slots without borrowing the LSS match list.
+func (ss *InstantSeriesSet) loadLabels(first int) {
+	end := len(ss.instantSeries)
+	rows := ss.instantSeries[first:batchEnd(first, end)]
+	var ids [labelBatchRows]uint32
+	for i := range rows {
+		ids[i] = rows[i].SeriesID
+	}
+
+	ss.labelCursor.loadIDs(ids[:len(rows)], first, end)
+}
+
+// prepareLabels compacts up to maxSeries populated slots in order after the last native write.
+func (ss *InstantSeriesSet) prepareLabels(snapshot *cppbridge.LabelSetSnapshot, missingTimestamp int64, maxSeries int) {
 	ss.needsLabels = false
 	slots := ss.instantSeries
 	maxCount := min(maxSeries, len(slots))
@@ -86,15 +100,7 @@ func (ss *InstantSeriesSet) packLabels(
 		count++
 	}
 
-	if count == len(slots) {
-		batch, err := snapshot.SerializeLabelSets(ids)
-		ss.labelSets = batch
-
-		return err
-	}
-
-	prefixCount := count
-	for i := prefixCount + 1; i < len(slots) && count < maxCount; i++ {
+	for i := count + 1; i < len(slots) && count < maxCount; i++ {
 		if slots[i].Timestamp != missingTimestamp {
 			slots[count] = slots[i]
 			count++
@@ -104,24 +110,11 @@ func (ss *InstantSeriesSet) packLabels(
 	if count == 0 {
 		ss.instantSeries = nil
 
-		return nil
+		return
 	}
 
 	ss.instantSeries = slots[:count]
-	if count == prefixCount {
-		ids = ids[:count]
-	} else {
-		packedIDs := make([]uint32, count)
-		for i := range packedIDs {
-			packedIDs[i] = slots[i].SeriesID
-		}
-		ids = packedIDs
-	}
-
-	batch, err := snapshot.SerializeLabelSets(ids)
-	ss.labelSets = batch
-
-	return err
+	ss.labelCursor.snapshot = snapshot
 }
 
 //

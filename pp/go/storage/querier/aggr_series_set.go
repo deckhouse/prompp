@@ -16,15 +16,13 @@ import (
 // AggrSeriesSet contains a set of aggregated series.
 // [storage.SeriesSet] interface implementation.
 type AggrSeriesSet struct {
-	labelSetSnapshot *cppbridge.LabelSetSnapshot
-	labelSets        cppbridge.SerializedLabelSets
-	serializedData   *cppbridge.DataStorageSerializedData
-	mint             int64
-	maxt             int64
+	labelCursor    labelBatchCursor
+	serializedData *cppbridge.DataStorageSerializedData
+	mint           int64
+	maxt           int64
 
 	refs   cppbridge.SeriesRefsView
 	series []AggrSeries
-	err    error
 }
 
 // NewAggrSeriesSet creates a set that loads references and labels on its first [AggrSeriesSet.Next].
@@ -34,10 +32,10 @@ func NewAggrSeriesSet(
 	mint, maxt int64,
 ) *AggrSeriesSet {
 	return &AggrSeriesSet{
-		labelSetSnapshot: labelSetSnapshot,
-		serializedData:   serializedData,
-		mint:             mint,
-		maxt:             maxt,
+		labelCursor:    labelBatchCursor{snapshot: labelSetSnapshot},
+		serializedData: serializedData,
+		mint:           mint,
+		maxt:           maxt,
 	}
 }
 
@@ -50,24 +48,18 @@ func (ss *AggrSeriesSet) At() storage.Series {
 // Err returns the error that stopped iteration, if any.
 // [storage.SeriesSet] interface implementation.
 func (ss *AggrSeriesSet) Err() error {
-	return ss.err
+	return ss.labelCursor.err
 }
 
 // Next advances the iterator by one and returns false if there are no more values.
 // [storage.SeriesSet] interface implementation.
 func (ss *AggrSeriesSet) Next() bool {
-	if ss.serializedData == nil {
+	if ss.serializedData == nil || ss.labelCursor.err != nil {
 		return false
 	}
 
 	if ss.series == nil {
-		ss.refs, ss.labelSets, ss.err = ss.serializedData.SeriesRefsWithLabels(ss.labelSetSnapshot)
-		ss.labelSetSnapshot = nil
-		if ss.err != nil {
-			ss.serializedData = nil
-			return false
-		}
-
+		ss.refs = ss.serializedData.SeriesRefs()
 		ss.series = make([]AggrSeries, 0, ss.refs.Len())
 	}
 
@@ -76,9 +68,16 @@ func (ss *AggrSeriesSet) Next() bool {
 		return false
 	}
 
+	if !ss.labelCursor.contains(index) {
+		ss.labelCursor.loadRefs(ss.refs, index)
+		if ss.labelCursor.err != nil {
+			return false
+		}
+	}
+
 	ref := ss.refs.At(index)
 	ss.series = append(ss.series, NewAggrSeries(
-		labels.FromSerialized(ss.labelSets.At(index)),
+		ss.labelCursor.at(index),
 		ss.serializedData,
 		ss.mint,
 		ss.maxt,

@@ -785,17 +785,6 @@ void prompp_primitives_lss_query_selector(void* args, void* res);
 void prompp_primitives_snapshot_query(void* args, void* res);
 
 /**
- * @brief calculate the packed byte size of label sets in the snapshot
- *
- * @param args {
- *     snapshot uintptr  // snapshot associated with ids
- *     ids      []uint32 // series ids
- * }
- * @param res uint64 // exact packed size for ids
- */
-void prompp_primitives_snapshot_serialized_label_sets_size(void* args, void* res);
-
-/**
  * @brief serialize matched label sets into caller-owned buffers in id order
  *
  * @param args {
@@ -807,6 +796,47 @@ void prompp_primitives_snapshot_serialized_label_sets_size(void* args, void* res
  * @param res bool // true if both buffers match the required sizes
  */
 void prompp_primitives_snapshot_serialize_label_sets(void* args, void* res);
+
+/**
+ * @brief Size a prefix of the caller-limited IDs without exceeding the packed byte budget.
+ *
+ * @param args {
+ *     snapshot uintptr
+ *     ids      []uint32 // series ids, nonempty
+ *     maxBytes uint64
+ * }
+ * @param cursor [12]uint64 // initialized only when count is zero; borrows the snapshot
+ * @param res {
+ *     count uintptr // count of complete rows
+ *     bytes uint64  // exact prefix size, or partial first row size if count is zero
+ * }
+ */
+void prompp_primitives_snapshot_label_sets_prefix_size(void* args, void* cursor, void* res);
+
+/**
+ * @brief Add the size of the next bounded group of labels in the oversized row.
+ *
+ * @param cursor [12]uint64 // in/out cursor initialized by prefix sizing
+ * @param res {
+ *     bytes   uint64 // encoded bytes for the visited labels
+ *     hasMore bool   // true if sizing is not yet complete
+ * }
+ */
+void prompp_primitives_snapshot_label_set_size_step(void* cursor, void* res);
+
+/**
+ * @brief Fill one fragment of a single oversized row's exact buffer.
+ *
+ * @param args {
+ *     snapshot uintptr // nonzero for the first fragment; keep the snapshot alive through the last fragment
+ *     data     []byte  // exact destination for this fragment, not retained
+ *     id       uint32  // used only for the first fragment
+ *     isLast   bool
+ * }
+ * @param cursor [12]uint64 // in/out cursor, reinitialized on the first fragment
+ * @param res bool // true if all bytes were written and row end agrees with isLast
+ */
+void prompp_primitives_snapshot_write_label_set_step(void* args, void* cursor, void* res);
 
 /**
  * @brief group series by label name ids
@@ -1755,7 +1785,6 @@ void prompp_series_data_data_storage_query_v2(void* args, void* res);
  *
  * @param args {
  *     serializedData uintptr // pointer to serialized data.
- *     snapshot       uintptr // optional snapshot for calculating packed label size
  * }
  *
  * @param res {
@@ -1764,7 +1793,6 @@ void prompp_series_data_data_storage_query_v2(void* args, void* res);
  *         chunk_ref uint32 // index of the first serialized chunk
  *     } // read-only native array, valid until serializedData is destroyed; nil if empty
  *     size uintptr // number of entries
- *     label_bytes uint64 // exact packed size for refs, or zero without a snapshot
  * }
  */
 void prompp_series_data_serialized_data_series_refs(void* args, void* res);
@@ -1781,6 +1809,22 @@ void prompp_series_data_serialized_data_series_refs(void* args, void* res);
  * @param res bool // true if both buffers match the required sizes
  */
 void prompp_series_data_serialize_series_ref_labels(void* args, void* res);
+
+/**
+ * @brief Size a prefix of the caller-limited references without exceeding the packed byte budget.
+ *
+ * @param args {
+ *     snapshot uintptr
+ *     refs     []SeriesRef // nonempty references owned by the serialized data query
+ *     maxBytes uint64
+ * }
+ * @param cursor [12]uint64 // initialized only when count is zero; borrows the snapshot
+ * @param res {
+ *     count uintptr // count of complete rows
+ *     bytes uint64  // exact prefix size, or partial first row size if count is zero
+ * }
+ */
+void prompp_series_data_series_ref_labels_prefix_size(void* args, void* cursor, void* res);
 
 /**
  * @brief Destroy serialized data object.
@@ -1858,7 +1902,7 @@ void prompp_series_data_data_storage_dtor(void* args);
 void prompp_series_data_chunk_recoder_ctor(void* args, void* res);
 
 /**
- * @brief Construct a recoder for serialized chunks and size their packed labels.
+ * @brief Construct a recoder for serialized chunks and return their ordered series references.
  *
  * @param args {
  *     serializedData uintptr // pointer to serialized data
@@ -1866,13 +1910,11 @@ void prompp_series_data_chunk_recoder_ctor(void* args, void* res);
  *        min int64
  *        max int64
  *     }
- *     snapshot uintptr // snapshot associated with the serialized series
  * }
  * @param res {
  *     chunk_recoder uintptr // pointer to chunk recoder
  *     refs          *SeriesRef // read-only native array owned by serializedData
  *     size          uintptr    // number of refs
- *     label_bytes   uint64     // exact packed size for refs
  * }
  */
 void prompp_series_data_serialized_chunk_recoder_ctor(void* args, void* res);

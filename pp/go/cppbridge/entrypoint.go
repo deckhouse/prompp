@@ -1562,23 +1562,6 @@ func primitivesSnapshotQuery(snapshot, selector uintptr, sortSeries bool) *LSSQu
 	return result
 }
 
-func primitivesSnapshotSerializedLabelSetsSize(snapshot uintptr, ids []uint32) uint64 {
-	args := struct {
-		snapshot uintptr
-		ids      []uint32
-	}{snapshot: snapshot, ids: ids}
-	var size uint64
-
-	testGC()
-	fastcgo.UnsafeCall2(
-		C.prompp_primitives_snapshot_serialized_label_sets_size,
-		uintptr(unsafe.Pointer(&args)),
-		uintptr(unsafe.Pointer(&size)),
-	)
-
-	return size
-}
-
 func primitivesSnapshotSerializeLabelSets(snapshot uintptr, ids []uint32, data []byte, offsets []uint64) bool {
 	args := struct {
 		snapshot uintptr
@@ -1597,6 +1580,66 @@ func primitivesSnapshotSerializeLabelSets(snapshot uintptr, ids []uint32, data [
 	fastcgo.UnsafeCall2(
 		C.prompp_primitives_snapshot_serialize_label_sets,
 		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(&written)),
+	)
+
+	return written
+}
+
+// primitivesSnapshotLabelSetsPrefixSize sizes the longest prefix of IDs within the byte budget.
+// If the first set does not fit, it returns the partial size and positions the cursor at the first uncounted label.
+func primitivesSnapshotLabelSetsPrefixSize(
+	snapshot uintptr,
+	ids []uint32,
+	maxBytes uint64,
+	cursor *serializedLabelSetCursor,
+) serializedLabelSetPrefixSize {
+	args := struct {
+		snapshot uintptr
+		ids      []uint32
+		maxBytes uint64
+	}{snapshot: snapshot, ids: ids, maxBytes: maxBytes}
+	var result serializedLabelSetPrefixSize
+
+	testGC()
+	fastcgo.UnsafeCall3(
+		C.prompp_primitives_snapshot_label_sets_prefix_size,
+		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(cursor)),
+		uintptr(unsafe.Pointer(&result)),
+	)
+
+	return result
+}
+
+// primitivesSnapshotLabelSetSizeStep counts a bounded number of labels from the cursor and advances it.
+// It returns the number of encoded bytes added and whether more labels remain.
+func primitivesSnapshotLabelSetSizeStep(cursor *serializedLabelSetCursor) (uint64, bool) {
+	var result struct {
+		bytes   uint64
+		hasMore bool
+	}
+
+	testGC()
+	fastcgo.UnsafeCall2(
+		C.prompp_primitives_snapshot_label_set_size_step,
+		uintptr(unsafe.Pointer(cursor)),
+		uintptr(unsafe.Pointer(&result)),
+	)
+
+	return result.bytes, result.hasMore
+}
+
+// primitivesSnapshotWriteLabelSetStep fills one fragment, resetting the cursor if step supplies a snapshot.
+// It reports whether the fragment was filled and the end of the row agrees with the final-step flag.
+func primitivesSnapshotWriteLabelSetStep(step serializedLabelSetWriteStep, cursor *serializedLabelSetCursor) bool {
+	var written bool
+
+	testGC()
+	fastcgo.UnsafeCall3(
+		C.prompp_primitives_snapshot_write_label_set_step,
+		uintptr(unsafe.Pointer(&step)),
+		uintptr(unsafe.Pointer(cursor)),
 		uintptr(unsafe.Pointer(&written)),
 	)
 
@@ -2521,15 +2564,14 @@ func seriesDataSerializedDataMultiSeriesIteratorDtor(iterator *DataStorageSerial
 	)
 }
 
-func seriesDataSerializedDataSeriesRefs(serializedData, snapshot uintptr) ([]SeriesRef, uint64) {
+// seriesDataSerializedDataSeriesRefs borrows the ordered refs until the serialized data is destroyed.
+func seriesDataSerializedDataSeriesRefs(serializedData uintptr) []SeriesRef {
 	args := struct {
 		serializedData uintptr
-		snapshot       uintptr
-	}{serializedData: serializedData, snapshot: snapshot}
+	}{serializedData: serializedData}
 	var res struct {
-		refs       *SeriesRef
-		size       uintptr
-		labelBytes uint64
+		refs *SeriesRef
+		size uintptr
 	}
 
 	testGC()
@@ -2539,7 +2581,7 @@ func seriesDataSerializedDataSeriesRefs(serializedData, snapshot uintptr) ([]Ser
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return unsafe.Slice(res.refs, res.size), res.labelBytes // #nosec G103 -- serialized data owns the native slice.
+	return unsafe.Slice(res.refs, res.size) // #nosec G103 -- serialized data owns the native slice.
 }
 
 func seriesDataSerializeSeriesRefLabels(snapshot uintptr, refs []SeriesRef, data []byte, offsets []uint64) bool {
@@ -2559,6 +2601,32 @@ func seriesDataSerializeSeriesRefLabels(snapshot uintptr, refs []SeriesRef, data
 	)
 
 	return written
+}
+
+// seriesDataSeriesRefLabelsPrefixSize sizes the longest prefix of [SeriesRef] values within the byte budget.
+// If the first set does not fit, it returns the partial size and positions the cursor at the first uncounted label.
+func seriesDataSeriesRefLabelsPrefixSize(
+	snapshot uintptr,
+	refs []SeriesRef,
+	maxBytes uint64,
+	cursor *serializedLabelSetCursor,
+) serializedLabelSetPrefixSize {
+	args := struct {
+		snapshot uintptr
+		refs     []SeriesRef
+		maxBytes uint64
+	}{snapshot: snapshot, refs: refs, maxBytes: maxBytes}
+	var result serializedLabelSetPrefixSize
+
+	testGC()
+	fastcgo.UnsafeCall3(
+		C.prompp_series_data_series_ref_labels_prefix_size,
+		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(cursor)),
+		uintptr(unsafe.Pointer(&result)),
+	)
+
+	return result
 }
 
 func seriesDataDataStorageTimeInterval(dataStorage uintptr) TimeInterval {
@@ -2731,20 +2799,19 @@ func seriesDataChunkRecoderCtor(lss uintptr, lsIdBatchSize uint32, dataStorage u
 	return res.chunkRecoder
 }
 
+// seriesDataSerializedChunkRecoderCtor creates a recoder and borrows the refs from its serialized data.
 func seriesDataSerializedChunkRecoderCtor(
-	serializedData, snapshot uintptr,
+	serializedData uintptr,
 	timeInterval TimeInterval,
-) (uintptr, []SeriesRef, uint64) {
+) (recoder uintptr, refs []SeriesRef) {
 	args := struct {
 		serializedData uintptr
 		timeInterval   TimeInterval
-		snapshot       uintptr
-	}{serializedData: serializedData, timeInterval: timeInterval, snapshot: snapshot}
+	}{serializedData: serializedData, timeInterval: timeInterval}
 	var res struct {
 		chunkRecoder uintptr
 		refs         *SeriesRef
 		size         uintptr
-		labelBytes   uint64
 	}
 
 	testGC()
@@ -2754,7 +2821,7 @@ func seriesDataSerializedChunkRecoderCtor(
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.chunkRecoder, unsafe.Slice(res.refs, res.size), res.labelBytes
+	return res.chunkRecoder, unsafe.Slice(res.refs, res.size) // #nosec G103 -- serialized data owns the native slice.
 }
 
 func seriesDataChunkRecoderRecodeNextChunk(chunkRecoder uintptr, recodedChunk *RecodedChunk) {

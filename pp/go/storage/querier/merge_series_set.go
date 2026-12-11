@@ -268,13 +268,14 @@ func (*concatShardSeriesSet) Warnings() annotations.Annotations {
 type mergeShardChunkSeriesSet struct {
 	heap       chunkSeriesSetHeap
 	currentSet storage.ChunkSeriesSet
+	err        error
 }
 
 // NewMergeShardChunkSeriesSet returns a implementation of [storage.ChunkSeriesSet]
 // that merges only many local ChunkSeriesSet together.
 // The implementation assumes only our shard-local sets are passed in:
 //   - always no nil sets;
-//   - always no Err()/Warnings() - because shards should not have any errors and warnings;
+//   - no warnings;
 //   - always sorted output sets;
 //   - always no identical label sets across shards.
 func NewMergeShardChunkSeriesSet(sets []storage.ChunkSeriesSet) storage.ChunkSeriesSet {
@@ -286,9 +287,10 @@ func NewMergeShardChunkSeriesSet(sets []storage.ChunkSeriesSet) storage.ChunkSer
 		heap: make(chunkSeriesSetHeap, 0, len(sets)),
 	}
 	for _, set := range sets {
-		// shard series don't have errors and not nil, so we can safely call Next
 		if set.Next() {
 			heap.Push(&s.heap, set)
+		} else if err := set.Err(); err != nil {
+			return storage.ErrChunkSeriesSet(err)
 		}
 	}
 
@@ -300,17 +302,25 @@ func (s *mergeShardChunkSeriesSet) At() storage.ChunkSeries {
 	return s.currentSet.At()
 }
 
-// Err returns the error of the current [ChunkSeries], implement [storage.ChunkSeriesSet] interface.
-// Always returns nil, because shards should not have any errors.
-func (*mergeShardChunkSeriesSet) Err() error {
-	return nil
+// Err returns the shard error that stopped the merge, if any.
+func (s *mergeShardChunkSeriesSet) Err() error {
+	return s.err
 }
 
 // Next advances the iterator by one and returns false if there are no more values,
 // implement [storage.ChunkSeriesSet] interface.
 func (s *mergeShardChunkSeriesSet) Next() bool {
-	if s.currentSet != nil && s.currentSet.Next() {
-		heap.Push(&s.heap, s.currentSet)
+	if s.err != nil {
+		return false
+	}
+
+	if s.currentSet != nil {
+		if s.currentSet.Next() {
+			heap.Push(&s.heap, s.currentSet)
+		} else if err := s.currentSet.Err(); err != nil {
+			s.err = err
+			return false
+		}
 	}
 
 	if len(s.heap) == 0 {

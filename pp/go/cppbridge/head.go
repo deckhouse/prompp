@@ -94,28 +94,16 @@ func NewChunkRecoder(
 	)
 }
 
-// NewSerializedChunkRecoder returns the recoder, its ordered [SeriesRefsView], and Go-owned packed labels.
-// The snapshot must be the one used to select the result's series.
+// NewSerializedChunkRecoder returns the recoder and its ordered [SeriesRefsView].
 func NewSerializedChunkRecoder(
-	serializedData *DataStorageSerializedData, snapshot *LabelSetSnapshot, timeInterval TimeInterval,
-) (*ChunkRecoder, SeriesRefsView, SerializedLabelSets, error) {
-	pointer, refs, size := seriesDataSerializedChunkRecoderCtor(
-		serializedData.serializedData,
-		snapshot.pointer,
-		timeInterval,
-	)
-	batch, err := snapshot.serializeSeriesRefLabels(refs, size)
-	if err != nil {
-		seriesDataChunkRecoderDtor(pointer)
-		runtime.KeepAlive(serializedData)
-
-		return nil, SeriesRefsView{}, SerializedLabelSets{}, err
-	}
+	serializedData *DataStorageSerializedData, timeInterval TimeInterval,
+) (*ChunkRecoder, SeriesRefsView) {
+	pointer, refs := seriesDataSerializedChunkRecoderCtor(serializedData.serializedData, timeInterval)
 
 	recoder := initializeChunkRecoder(nil, nil, serializedData, pointer)
 	runtime.KeepAlive(serializedData)
 
-	return recoder, SeriesRefsView{owner: serializedData, refs: refs}, batch, nil
+	return recoder, SeriesRefsView{owner: serializedData, refs: refs}
 }
 
 func initializeChunkRecoder(
@@ -238,28 +226,10 @@ func NewDataStorageSerializedData(ds *DataStorage) *DataStorageSerializedData {
 
 // SeriesRefs returns a read-only [SeriesRefsView] that keeps sd alive.
 func (sd *DataStorageSerializedData) SeriesRefs() SeriesRefsView {
-	refs, _ := seriesDataSerializedDataSeriesRefs(sd.serializedData, 0)
+	refs := seriesDataSerializedDataSeriesRefs(sd.serializedData)
 	runtime.KeepAlive(sd)
 
 	return SeriesRefsView{owner: sd, refs: refs}
-}
-
-// SeriesRefsWithLabels returns [DataStorageSerializedData.SeriesRefs] and Go-owned labels in that order.
-// The snapshot must be the one used to select the result's series.
-func (sd *DataStorageSerializedData) SeriesRefsWithLabels(snapshot *LabelSetSnapshot) (
-	SeriesRefsView,
-	SerializedLabelSets,
-	error,
-) {
-	refs, size := seriesDataSerializedDataSeriesRefs(sd.serializedData, snapshot.pointer)
-	batch, err := snapshot.serializeSeriesRefLabels(refs, size)
-	runtime.KeepAlive(snapshot)
-	runtime.KeepAlive(sd)
-	if err != nil {
-		return SeriesRefsView{}, SerializedLabelSets{}, err
-	}
-
-	return SeriesRefsView{owner: sd, refs: refs}, batch, nil
 }
 
 // SeriesRef identifies a series and the first chunk of that series in the serialized result.
@@ -286,6 +256,37 @@ func (v SeriesRefsView) At(index int) SeriesRef {
 // Len returns the number of references in the view.
 func (v SeriesRefsView) Len() int {
 	return len(v.refs)
+}
+
+// SerializeLabelSetsPrefix packs the longest prefix of [start, end) fitting maxBytes, or only the first
+// set if it exceeds the budget. The caller bounds the number of references independently.
+// The snapshot must be the one used to select the series. The returned batch does not retain the snapshot or view.
+func (v SeriesRefsView) SerializeLabelSetsPrefix(
+	snapshot *LabelSetSnapshot,
+	start, end int,
+	maxBytes uint64,
+) (SerializedLabelSets, error) {
+	refs := v.refs[start:end]
+	if len(refs) == 0 {
+		return SerializedLabelSets{}, nil
+	}
+
+	var cursor serializedLabelSetCursor
+	prefix := seriesDataSeriesRefLabelsPrefixSize(snapshot.pointer, refs, maxBytes, &cursor)
+	runtime.KeepAlive(&cursor)
+
+	var batch SerializedLabelSets
+	var err error
+	if prefix.count == 0 {
+		batch, err = snapshot.serializeOversizedLabelSet(refs[0].SeriesID, prefix.bytes, maxBytes, &cursor)
+	} else {
+		batch, err = snapshot.serializeSeriesRefLabels(refs[:prefix.count], prefix.bytes)
+	}
+
+	runtime.KeepAlive(snapshot)
+	runtime.KeepAlive(v.owner)
+
+	return batch, err
 }
 
 // DataStorageSerializedDataSamplesIteratorControlBlock mirrors the native current sample and remaining count.

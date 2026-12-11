@@ -139,7 +139,6 @@ void prompp_series_data_data_storage_query_v2(void* args, void* res);
  *
  * @param args {
  *     serializedData uintptr // pointer to serialized data.
- *     snapshot       uintptr // optional snapshot for calculating packed label size
  * }
  *
  * @param res {
@@ -148,7 +147,6 @@ void prompp_series_data_data_storage_query_v2(void* args, void* res);
  *         chunk_ref uint32 // index of the first serialized chunk
  *     } // read-only native array, valid until serializedData is destroyed; nil if empty
  *     size uintptr // number of entries
- *     label_bytes uint64 // exact packed size for refs, or zero without a snapshot
  * }
  */
 void prompp_series_data_serialized_data_series_refs(void* args, void* res);
@@ -165,6 +163,22 @@ void prompp_series_data_serialized_data_series_refs(void* args, void* res);
  * @param res bool // true if both buffers match the required sizes
  */
 void prompp_series_data_serialize_series_ref_labels(void* args, void* res);
+
+/**
+ * @brief Size a prefix of the caller-limited references without exceeding the packed byte budget.
+ *
+ * @param args {
+ *     snapshot uintptr
+ *     refs     []SeriesRef // nonempty references owned by the serialized data query
+ *     maxBytes uint64
+ * }
+ * @param cursor [12]uint64 // initialized only when count is zero; borrows the snapshot
+ * @param res {
+ *     count uintptr // count of complete rows
+ *     bytes uint64  // exact prefix size, or partial first row size if count is zero
+ * }
+ */
+void prompp_series_data_series_ref_labels_prefix_size(void* args, void* cursor, void* res);
 
 /**
  * @brief Destroy serialized data object.
@@ -242,7 +256,7 @@ void prompp_series_data_data_storage_dtor(void* args);
 void prompp_series_data_chunk_recoder_ctor(void* args, void* res);
 
 /**
- * @brief Construct a recoder for serialized chunks and size their packed labels.
+ * @brief Construct a recoder for serialized chunks and return their ordered series references.
  *
  * @param args {
  *     serializedData uintptr // pointer to serialized data
@@ -250,13 +264,11 @@ void prompp_series_data_chunk_recoder_ctor(void* args, void* res);
  *        min int64
  *        max int64
  *     }
- *     snapshot uintptr // snapshot associated with the serialized series
  * }
  * @param res {
  *     chunk_recoder uintptr // pointer to chunk recoder
  *     refs          *SeriesRef // read-only native array owned by serializedData
  *     size          uintptr    // number of refs
- *     label_bytes   uint64     // exact packed size for refs
  * }
  */
 void prompp_series_data_serialized_chunk_recoder_ctor(void* args, void* res);
