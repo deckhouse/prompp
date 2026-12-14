@@ -236,9 +236,9 @@ func (s *MergeShardSeriesSetSuite) TestChunkMergeStopsOnErrorAfterFirstSeries() 
 
 	s.Require().True(set.Next())
 	s.Equal(first.Labels(), set.At().Labels())
-	s.NoError(set.Err())
+	s.Require().NoError(set.Err())
 	s.False(set.Next())
-	s.ErrorIs(set.Err(), shardErr)
+	s.Require().ErrorIs(set.Err(), shardErr)
 	s.False(set.Next())
 }
 
@@ -257,7 +257,7 @@ func (s *MergeShardSeriesSetSuite) TestShardSetErrorStopsIteration() {
 
 	for _, result := range results {
 		s.False(result.Next())
-		s.ErrorIs(result.Err(), shardErr)
+		s.Require().ErrorIs(result.Err(), shardErr)
 		s.False(result.Next())
 	}
 }

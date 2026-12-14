@@ -301,12 +301,13 @@ func federationBenchLabels(id int) (labels.Labels, dto.MetricType) {
 	var name string
 	typ := dto.MetricType_UNTYPED
 
-	if id < federationBenchSeries {
+	switch {
+	case id < federationBenchSeries:
 		name = [...]string{"federate_bench_cpu", "federate_bench_memory", "federate_bench_io"}[id%3]
-	} else if id%2 == 0 {
+	case id%2 == 0:
 		name = "federate_bench_latency"
 		typ = dto.MetricType_HISTOGRAM
-	} else {
+	default:
 		name = "federate_bench_distribution"
 		typ = dto.MetricType_GAUGE_HISTOGRAM
 	}
@@ -452,7 +453,7 @@ func newFederationBenchHistogramStorage(b *testing.B, logger log.Logger) *tsdb.D
 			sample.CounterResetHint = histogram.GaugeType
 		}
 
-		_, err := app.AppendHistogram(0, seriesLabels, federationBenchNow, sample, nil)
+		_, err = app.AppendHistogram(0, seriesLabels, federationBenchNow, sample, nil)
 		require.NoError(b, err)
 	}
 
