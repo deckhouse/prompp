@@ -1,6 +1,7 @@
 package querier
 
 import (
+	"runtime"
 	"testing"
 	"unsafe"
 
@@ -16,10 +17,15 @@ import (
 func TestChunkSeriesSetRetainsSeriesAfterAdvancement(t *testing.T) {
 	// Arrange
 	lss := cppbridge.NewQueryableLssStorage()
-	seriesIDs := []uint32{
-		lss.FindOrEmplace(model.NewLabelSetBuilder().Set(labels.MetricName, "first").Build()).LabelSetID,
-		lss.FindOrEmplace(model.NewLabelSetBuilder().Set(labels.MetricName, "second").Build()).LabelSetID,
+	insert := func(name string) uint32 {
+		return lss.FindOrEmplace(model.NewLabelSetBuilder().Set(labels.MetricName, name).Build()).LabelSetID
 	}
+	secondID := insert("second")
+	beforeID := insert("before")
+	middleID := insert("middle")
+	firstID := insert("first")
+	insert("absent")
+	seriesIDs := []uint32{firstID, secondID}
 	expected := [][]chunkSeriesTestSample{
 		make([]chunkSeriesTestSample, 2*cppbridge.MaxPointsInChunk+3),
 		make([]chunkSeriesTestSample, cppbridge.MaxPointsInChunk+5),
@@ -37,20 +43,36 @@ func TestChunkSeriesSetRetainsSeriesAfterAdvancement(t *testing.T) {
 		}
 	}
 
+	selector, status := lss.QuerySelector([]model.LabelMatcher{
+		{Name: labels.MetricName, Value: ".+", MatcherType: model.MatcherTypeRegexpMatch},
+	})
+	require.Equal(t, cppbridge.LSSQueryStatusMatch, status)
+	snapshot := lss.CreateLabelSetSnapshot()
+	labelQuery := snapshot.Query(selector, true)
+	t.Cleanup(labelQuery.Close)
+	require.Equal(t, cppbridge.LSSQueryStatusMatch, labelQuery.Status())
+
 	interval := cppbridge.TimeInterval{
 		MinT: expected[0][0].timestamp,
 		MaxT: expected[1][len(expected[1])-1].timestamp,
 	}
+	// Serialize out-of-window chunks for "before" and "middle", so the recoder skips them.
+	dataStorage.Encode(beforeID, interval.MinT-1, 0)
+	dataStorage.Encode(middleID, interval.MinT-1, 0)
+
 	query := dataStorage.Query(cppbridge.DataStorageQuery{
-		StartTimestampMs: interval.MinT,
+		StartTimestampMs: interval.MinT - 1,
 		EndTimestampMs:   interval.MaxT,
-		LabelSetIDs:      seriesIDs,
+		LabelSetIDs:      labelQuery.IDs(),
 	}, cppbridge.NoDownsampling, unsafe.Pointer(&storage.SelectHints{}))
 	require.Equal(t, cppbridge.DataStorageQueryStatusSuccess, query.Status)
-	recoder := cppbridge.NewSerializedChunkRecoder(query.SerializedData, interval)
-	set := NewChunkSeriesSet(lss.CreateLabelSetSnapshot(), recoder)
+	labelQuery.Close()
+	set := NewChunkSeriesSet(snapshot, query.SerializedData, interval)
+	runtime.GC()
+
 	require.True(t, set.Next())
 	first := set.At()
+	retainedValue := first.Labels().Get(labels.MetricName)
 	iterator := first.Iterator(nil)
 	var retained []chunks.Meta
 
@@ -64,12 +86,14 @@ func TestChunkSeriesSetRetainsSeriesAfterAdvancement(t *testing.T) {
 	advanced := set.Next()
 	second := set.At()
 	exhausted := !set.Next()
+	runtime.GC()
 
 	// Assert
 	require.True(t, advanced)
 	require.True(t, exhausted)
 	require.NoError(t, set.Err())
 	require.Equal(t, "first", first.Labels().Get(labels.MetricName))
+	require.Equal(t, "first", retainedValue)
 	require.Equal(t, "second", second.Labels().Get(labels.MetricName))
 	require.Len(t, retained, 3)
 

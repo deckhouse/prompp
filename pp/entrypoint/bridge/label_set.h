@@ -3,20 +3,6 @@ extern "C" {
 #endif
 
 /**
- * @brief get length label set by series id
- *
- * @param args {
- *     lss    uintptr // pointer to constructed lss;
- *     ls_id  uint32  // series id
- * }
- *
- * @param res {
- *     length int     // length of label set
- * }
- */
-void prompp_label_set_length(void* args, void* res);
-
-/**
  * @brief get label set by series id
  *
  * @param args {
@@ -29,32 +15,6 @@ void prompp_label_set_length(void* args, void* res);
  * }
  */
 void prompp_label_set_serialize_from_snapshot(void* args, void* res);
-
-/**
- * @brief get serialized label set buffer length by series id
- *
- * @param args {
- *     snapshot   uintptr                      // pointer to constructed snapshot
- *     labelSetID uint32                       // series id
- * }
- *
- * @param res {
- *     length     uint32                       // serialized buffer length
- * }
- */
-void prompp_label_set_serialize_from_snapshot_length(void* args, void* res);
-
-/**
- * @brief serialize label set into buffer by series id
- *
- * @param args {
- *     snapshot   uintptr                      // pointer to constructed snapshot
- *     buffer     [] byte                      // allocated buffer
- *     labelSetID uint32                       // series id
- * }
- *
- */
-void prompp_label_set_serialize_from_snapshot_to_buffer(void* args);
 
 /**
  * @brief free label set returned by prompp_label_set_serialize_from_snapshot

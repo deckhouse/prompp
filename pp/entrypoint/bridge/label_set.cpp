@@ -1,7 +1,6 @@
 #include "label_set.h"
 
 #include "bare_bones/iterator.h"
-#include "bare_bones/varint.h"
 #include "entrypoint/types/lss.h"
 #include "primitives/go_model.h"
 #include "primitives/go_slice.h"
@@ -10,20 +9,6 @@ using entrypoint::types::LssVariantPtr;
 using entrypoint::types::SnapshotLSSVariantPtr;
 using PromPP::Primitives::Go::Slice;
 using PromPP::Primitives::Go::SliceView;
-
-void prompp_label_set_length(void* args, void* res) {
-  struct Arguments {
-    LssVariantPtr lss;
-    uint32_t series_id;
-  };
-  struct Result {
-    size_t length;
-  };
-
-  auto in = static_cast<Arguments*>(args);
-
-  std::visit([in, res](auto& lss) { new (res) Result{.length = lss[in->series_id].size()}; }, *in->lss);
-}
 
 extern "C" void prompp_label_set_serialize_from_snapshot(void* args, void* res) {
   using PromPP::Primitives::Go::Label;
@@ -48,59 +33,6 @@ extern "C" void prompp_label_set_serialize_from_snapshot(void* args, void* res) 
         std::ranges::transform(in_label_set, std::back_inserter(out_label_set), [](const auto& label) PROMPP(lambda_inline) {
           return Label({.name = String{label.first}, .value = String{label.second}});
         });
-      },
-      *in->snapshot);
-}
-
-extern "C" void prompp_label_set_serialize_from_snapshot_length(void* args, void* res) {
-  using BareBones::Encoding::VarInt;
-
-  struct Arguments {
-    SnapshotLSSVariantPtr snapshot;
-    uint32_t series_id;
-  };
-
-  struct Result {
-    uint32_t length;
-  };
-
-  auto in = static_cast<Arguments*>(args);
-  auto out = static_cast<Result*>(res);
-
-  std::visit(
-      [in, out](auto& snapshot) {
-        uint32_t length = 0;
-        for (const auto label_set = snapshot[in->series_id]; auto label : label_set) {
-          length += VarInt::length(label.first.size()) + label.first.size() + VarInt::length(label.second.size()) + label.second.size();
-        }
-        out->length = length;
-      },
-      *in->snapshot);
-}
-
-extern "C" void prompp_label_set_serialize_from_snapshot_to_buffer(void* args) {
-  using BareBones::Encoding::VarInt;
-
-  struct Arguments {
-    SnapshotLSSVariantPtr snapshot;
-    Slice<uint8_t> buffer;
-    uint32_t series_id;
-  };
-
-  auto in = static_cast<Arguments*>(args);
-
-  std::visit(
-      [in](auto& snapshot) {
-        auto buffer = in->buffer.data();
-        for (const auto label_set = snapshot[in->series_id]; auto label : label_set) {
-          buffer += VarInt::write(buffer, static_cast<uint64_t>(label.first.size()));
-          std::memcpy(buffer, label.first.data(), label.first.size());
-          buffer += label.first.size();
-
-          buffer += VarInt::write(buffer, static_cast<uint64_t>(label.second.size()));
-          std::memcpy(buffer, label.second.data(), label.second.size());
-          buffer += label.second.size();
-        }
       },
       *in->snapshot);
 }

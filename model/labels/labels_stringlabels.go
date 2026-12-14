@@ -16,6 +16,7 @@
 package labels
 
 import (
+	"encoding/binary"
 	"slices"
 	"strings"
 	"unsafe"
@@ -28,27 +29,6 @@ import (
 // Names are in order.
 type Labels struct {
 	data string
-}
-
-func decodeSize(data string, index int) (int, int) {
-	// Fast-path for common case of a single byte, value 0..127.
-	b := data[index]
-	index++
-	if b < 0x80 {
-		return int(b), index
-	}
-	size := int(b & 0x7F)
-	for shift := uint(7); ; shift += 7 {
-		// Just panic if we go of the end of data, since all Labels strings are constructed internally and
-		// malformed data indicates a bug, or memory corruption.
-		b := data[index]
-		index++
-		size |= int(b&0x7F) << shift
-		if b < 0x80 {
-			break
-		}
-	}
-	return size, index
 }
 
 func decodeString(data string, index int) (string, int) {
@@ -335,11 +315,9 @@ func Compare(a, b Labels) int {
 		shorter, longer = b.data, a.data
 	}
 	i := 0
-	// First, go 8 bytes at a time. Data strings are expected to be 8-byte aligned.
-	sp := unsafe.Pointer(unsafe.StringData(shorter))
-	lp := unsafe.Pointer(unsafe.StringData(longer))
+	// A label set can start at any byte in a packed shard buffer.
 	for ; i < len(shorter)-8; i += 8 {
-		if *(*uint64)(unsafe.Add(sp, i)) != *(*uint64)(unsafe.Add(lp, i)) {
+		if binary.LittleEndian.Uint64([]byte(shorter[i:i+8])) != binary.LittleEndian.Uint64([]byte(longer[i:i+8])) {
 			break
 		}
 	}

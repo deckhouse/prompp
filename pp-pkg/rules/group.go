@@ -543,6 +543,16 @@ func (g *Group) RestoreForState(ts time.Time) {
 		}
 
 		sset, err := alertRule.QueryForStateSeries(g.opts.Context, q)
+		var seriesByLabels map[string]storage.Series
+		if err == nil {
+			seriesByLabels = make(map[string]storage.Series, alertRule.ActiveAlertsCount())
+			for sset.Next() {
+				series := sset.At()
+				seriesByLabels[series.Labels().DropMetricName().String()] = series
+			}
+			err = sset.Err()
+		}
+
 		if err != nil {
 			level.Error(g.logger).Log(
 				"msg", "Failed to restore 'for' state",
@@ -554,12 +564,6 @@ func (g *Group) RestoreForState(ts time.Time) {
 			// So the best we can do is mark the rule as restored and let it eventually fire.
 			alertRule.SetRestored(true)
 			continue
-		}
-
-		// While not technically the same number of series we expect, it's as good of an approximation as any.
-		seriesByLabels := make(map[string]storage.Series, alertRule.ActiveAlertsCount())
-		for sset.Next() {
-			seriesByLabels[sset.At().Labels().DropMetricName().String()] = sset.At()
 		}
 
 		// No results for this alert rule.

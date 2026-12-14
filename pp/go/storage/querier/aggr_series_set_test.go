@@ -78,6 +78,8 @@ func (s *AggrSeriesSetSuite) query(
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.AggrSeriesSet{}
 	}

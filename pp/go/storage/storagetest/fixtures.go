@@ -166,7 +166,9 @@ type SamplesMap map[uint32][]cppbridge.Sample
 func GetSamplesFromSerializedData(serializedData *cppbridge.DataStorageSerializedData) SamplesMap {
 	result := make(SamplesMap)
 
-	for _, ref := range serializedData.SeriesRefs() {
+	refs := serializedData.SeriesRefs()
+	for i := range refs.Len() {
+		ref := refs.At(i)
 		iterator := cppbridge.NewDataStorageSerializedDataSamplesIterator(serializedData, ref.ChunkRef)
 		for ; iterator.HasData(); iterator.Next() {
 			result[ref.SeriesID] = append(result[ref.SeriesID], cppbridge.Sample{
@@ -259,6 +261,7 @@ func IterateSeriesSet(seriesSet promstorage.SeriesSet, iterator chunkenc.Iterato
 	return iterator
 }
 
+// InstantQuery queries and materializes an instant series result without retaining the native label query.
 func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueNotFoundTimestampValue int64, matchers ...model.LabelMatcher) (*querier.InstantSeriesSet, error) {
 	selector, snapshot, err := lss.QuerySelector(0, matchers)
 	if err != nil {
@@ -269,19 +272,23 @@ func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueN
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.InstantSeriesSet{}, nil
 	}
 
 	instantSeries := querier.NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
-	dsQueryResult := ds.InstantQuery(targetTimestamp, lssQueryResult.IDs(), uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))))
+	dsQueryResult := ds.InstantQuery(
+		targetTimestamp, lssQueryResult.IDs(),
+		uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 -- native sample slots.
+	)
 	if dsQueryResult.Status != cppbridge.DataStorageQueryStatusSuccess {
 		return nil, fmt.Errorf("invalid data storage query result status")
 	}
 
-	runtime.KeepAlive(lssQueryResult)
-	return querier.NewInstantSeriesSet(snapshot, valueNotFoundTimestampValue, instantSeries), nil
+	return querier.NewInstantSeriesSet(instantSeries, snapshot, valueNotFoundTimestampValue), nil
 }
 
 const (
@@ -333,6 +340,8 @@ func StaleNaNQuery(
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.StaleNaNSeriesSet{}, nil
 	}

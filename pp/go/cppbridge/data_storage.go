@@ -156,19 +156,25 @@ func (ds *DataStorage) Query(query DataStorageQuery, downsamplingMs int64, selec
 	}
 }
 
-// InstantQuery finds, for each series in labelSetIDs, the sample closest to (at or before) targetTimestamp
-// and writes it into the C-shared samples slice (pointed to by samples), in the same order as labelSetIDs.
-func (ds *DataStorage) InstantQuery(targetTimestamp int64, labelSetIDs []uint32, samples uintptr) DataStorageQueryResult {
+// InstantQuery writes the closest sample at or before targetTimestamp for each ID into the native-layout sample slice.
+// The caller must keep the IDs and sample slots valid through [DataStorage.QueryFinal] if loading is needed.
+func (ds *DataStorage) InstantQuery(
+	targetTimestamp int64,
+	labelSetIDs []uint32,
+	samples uintptr,
+) InstantQueryResult {
 	r := seriesDataDataStorageInstantQuery(ds.dataStorage, labelSetIDs, targetTimestamp, samples)
 	runtime.KeepAlive(ds)
+	runtime.KeepAlive(labelSetIDs)
+
 	return r
 }
 
-// QueryStaleNaNSeries fills the first sample timestamp (Prometheus ms) and the series id for each
-// series in seriesIDs directly into the C-shared series slice (pointed to by series).
+// QueryStaleNaNSeries writes the first sample timestamp and ID for each series into the native-layout series slice.
 func (ds *DataStorage) QueryStaleNaNSeries(seriesIDs []uint32, series uintptr) {
 	seriesDataDataStorageQueryStaleNaNSeries(ds.dataStorage, seriesIDs, series)
 	runtime.KeepAlive(ds)
+	runtime.KeepAlive(seriesIDs)
 }
 
 func (ds *DataStorage) QueryFinal(queriers []uintptr) {

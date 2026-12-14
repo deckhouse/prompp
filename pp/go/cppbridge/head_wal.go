@@ -154,12 +154,11 @@ func (d *HeadWalDecoder) Decode(segment []byte, innerSeries *InnerSeries) error 
 	return err
 }
 
-// DecodeToDataStorage decodes a segment into a data storage.
-//
-//revive:disable-next-line:confusing-results // returns createTimestamp, encodeTimestamp, error.
-
-func (d *HeadWalDecoder) DecodeToDataStorage(segment []byte, dataStorage *DataStorage) (int64, int64, error) {
-	createTimestamp, encodeTimestamp, err := headWalDecoderDecodeToDataStorage(d.decoder, segment, dataStorage.dataStorage)
+// DecodeToDataStorage decodes a segment into a data storage and returns its creation and encoding timestamps.
+func (d *HeadWalDecoder) DecodeToDataStorage(
+	segment []byte, dataStorage *DataStorage,
+) (createTimestamp, encodeTimestamp int64, err error) {
+	createTimestamp, encodeTimestamp, err = headWalDecoderDecodeToDataStorage(d.decoder, segment, dataStorage.dataStorage)
 	runtime.KeepAlive(d)
 	runtime.KeepAlive(dataStorage)
 	return createTimestamp, encodeTimestamp, err

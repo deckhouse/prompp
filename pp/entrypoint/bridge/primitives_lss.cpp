@@ -1,6 +1,8 @@
 #include "primitives_lss.h"
 
+#include <algorithm>
 #include <limits>
+#include <string_view>
 
 #include "bare_bones/bitset.h"
 #include "bare_bones/vector.h"
@@ -11,6 +13,7 @@
 #include "series_index/querier/label_values_querier.h"
 #include "series_index/querier/series_operations.h"
 #include "series_index/queryable_encoding_bimap.h"
+#include "snapshot_label_serialization.hpp"
 
 using GoLabelMatchers = PromPP::Primitives::Go::SliceView<PromPP::Prometheus::LabelMatcherTrait<PromPP::Primitives::Go::String>>;
 using GoSliceOfString = PromPP::Primitives::Go::Slice<PromPP::Primitives::Go::String>;
@@ -105,7 +108,6 @@ extern "C" void prompp_primitives_lss_find_or_emplace_builder(void* args, void* 
 
 struct LssQueryResult {
   PromPP::Primitives::Go::Slice<uint32_t> matches;
-  PromPP::Primitives::Go::Slice<uint16_t> label_set_lengths;
   uint32_t status;
 };
 
@@ -142,11 +144,6 @@ extern "C" void prompp_primitives_snapshot_query(void* args, void* res) {
     SelectorPtr selector;
     bool sort_series;
   };
-  struct Result {
-    PromPP::Primitives::Go::Slice<uint32_t> matches;
-    PromPP::Primitives::Go::Slice<uint16_t> label_set_lengths{};
-    uint32_t status;
-  };
 
   const auto in = static_cast<Arguments*>(args);
   auto& snapshot_variant = *in->snapshot;
@@ -156,17 +153,74 @@ extern "C" void prompp_primitives_snapshot_query(void* args, void* res) {
     std::visit([&query_result](const auto& snapshot) { snapshot.sorting_index().sort(query_result.series_ids); }, snapshot_variant);
   }
 
-  const auto out = new (res) Result{
+  new (res) LssQueryResult{
       .matches = std::move(query_result.series_ids),
       .status = static_cast<uint32_t>(query_result.status),
   };
-  out->label_set_lengths.reserve(out->matches.size());
-  std::visit(
-      [&out](const auto& snapshot) {
-        std::ranges::transform(out->matches, std::back_inserter(out->label_set_lengths),
-                               [&snapshot](const auto ls_id) PROMPP(lambda_inline) { return static_cast<uint16_t>(snapshot[ls_id].size()); });
+}
+
+extern "C" void prompp_primitives_snapshot_serialize_label_sets(void* args, void* res) {
+  using PromPP::Primitives::Go::SliceView;
+
+  struct Arguments {
+    SnapshotLSSVariantPtr snapshot;
+    SliceView<const uint32_t> ids;
+    SliceView<uint8_t> data;
+    SliceView<uint64_t> offsets;
+  };
+
+  auto* in = static_cast<Arguments*>(args);
+  *static_cast<bool*>(res) = std::visit(
+      [in](const auto& snapshot) {
+        return entrypoint::snapshot_label_serialization::write(snapshot, in->ids, {in->data.data(), in->data.size()}, {in->offsets.data(), in->offsets.size()});
       },
-      snapshot_variant);
+      *in->snapshot);
+}
+
+extern "C" void prompp_primitives_snapshot_label_sets_prefix_size(void* args, void* cursor, void* res) {
+  using entrypoint::snapshot_label_serialization::LabelSetPrefixSize;
+  using entrypoint::snapshot_label_serialization::prefix_size;
+
+  struct Arguments {
+    SnapshotLSSVariantPtr snapshot;
+    PromPP::Primitives::Go::SliceView<const uint32_t> ids;
+    uint64_t max_bytes;
+  };
+
+  const auto* in = static_cast<const Arguments*>(args);
+  *static_cast<LabelSetPrefixSize*>(res) =
+      std::visit([in, cursor](const auto& snapshot) { return prefix_size(snapshot, in->ids, in->max_bytes, cursor); }, *in->snapshot);
+}
+
+extern "C" void prompp_primitives_snapshot_label_set_size_step(void* cursor, void* res) {
+  using entrypoint::snapshot_label_serialization::LabelSetCursor;
+  using entrypoint::snapshot_label_serialization::LabelSetSizeStep;
+  using entrypoint::snapshot_label_serialization::size_step;
+
+  *static_cast<LabelSetSizeStep*>(res) = size_step(*static_cast<LabelSetCursor*>(cursor));
+}
+
+extern "C" void prompp_primitives_snapshot_write_label_set_step(void* args, void* cursor, void* res) {
+  using entrypoint::snapshot_label_serialization::LabelSetCursor;
+  using entrypoint::snapshot_label_serialization::write_step;
+
+  struct Arguments {
+    SnapshotLSSVariantPtr snapshot;
+    PromPP::Primitives::Go::SliceView<uint8_t> data;
+    uint32_t id;
+    bool is_last;
+  };
+
+  auto* in = static_cast<Arguments*>(args);
+  if (in->snapshot) {
+    std::visit(
+        [in, cursor](const auto& snapshot) {
+          const auto row = snapshot[in->id];
+          new (cursor) LabelSetCursor{.label = row.begin(), .remaining_labels = row.size()};
+        },
+        *in->snapshot);
+  }
+  *static_cast<bool*>(res) = write_step(*static_cast<LabelSetCursor*>(cursor), {in->data.data(), in->data.size()}, in->is_last);
 }
 
 struct GroupSeriesByLabelNamesResult {
