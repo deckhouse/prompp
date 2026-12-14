@@ -136,9 +136,6 @@ var selectFuncOptimize = defaultOptimizeType
 // emptySelectHints is an empty select hints, it's used when no optimization is needed.
 var emptySelectHints = &storage.SelectHints{}
 
-// emptySeriesSet is an empty series set.
-var emptySeriesSet = &SeriesSet{}
-
 //
 // Querier
 //
@@ -345,7 +342,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 	resources, err := beginSelectQuery(ctx, q.head, q.metrics, operationSelectInstant)
 	if err != nil {
 		if errors.Is(err, locker.ErrSemaphoreClosed) {
-			return emptySeriesSet
+			return storage.EmptySeriesSet()
 		}
 
 		logger.Warnf("[QUERIER]: select instant failed on the capture of the read lock query: %s", err)
@@ -462,7 +459,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 	resources, err := beginSelectQuery(ctx, q.head, q.metrics, operationSelectRange)
 	if err != nil {
 		if errors.Is(err, locker.ErrSemaphoreClosed) {
-			return emptySeriesSet
+			return storage.EmptySeriesSet()
 		}
 
 		logger.Warnf("[QUERIER]: select range failed on the capture of the read lock query: %s", err)
@@ -547,7 +544,7 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeAggrSeriesSet(
 			continue
 		}
 
-		seriesSets[shardID] = emptySeriesSet
+		seriesSets[shardID] = storage.EmptySeriesSet()
 	}
 
 	return newShardSeriesSet(seriesSets, sortSeries)
@@ -572,7 +569,7 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeSeriesSet(
 			continue
 		}
 
-		seriesSets[shardID] = emptySeriesSet
+		seriesSets[shardID] = storage.EmptySeriesSet()
 	}
 
 	return newShardSeriesSet(seriesSets, sortSeries)
@@ -597,7 +594,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 			shardID := shard.ShardID()
 			res := lssQueryResults[shardID]
 			if res == nil || shardedSerializedData[shardID] == nil {
-				sNaNSeriesSets[shardID] = emptySeriesSet
+				sNaNSeriesSets[shardID] = storage.EmptySeriesSet()
 				return nil
 			}
 
@@ -644,7 +641,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	defer poolProvider.PutSeriesSet(seriesSets)
 	for shardID, serializedData := range shardedSerializedData {
 		if serializedData == nil {
-			seriesSets[shardID] = emptySeriesSet
+			seriesSets[shardID] = storage.EmptySeriesSet()
 			continue
 		}
 

@@ -50,7 +50,7 @@ func NewMergeShardSeriesSet(sets []storage.SeriesSet) storage.SeriesSet {
 //   - always no identical label sets across shards.
 func NewMergeManyShardSeriesSets(ssets ...[]storage.SeriesSet) storage.SeriesSet {
 	if len(ssets) == 0 {
-		return emptySeriesSet
+		return storage.EmptySeriesSet()
 	}
 
 	length := 0
@@ -200,7 +200,7 @@ func NewConcatShardSeriesSet(sets []storage.SeriesSet) storage.SeriesSet {
 // NewConcatManyShardSeriesSets concatenates several groups of shard-local sets, see [NewConcatShardSeriesSet].
 func NewConcatManyShardSeriesSets(ssets ...[]storage.SeriesSet) storage.SeriesSet {
 	if len(ssets) == 0 {
-		return emptySeriesSet
+		return storage.EmptySeriesSet()
 	}
 
 	length := 0
