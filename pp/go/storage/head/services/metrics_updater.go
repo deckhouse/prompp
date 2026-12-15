@@ -10,9 +10,12 @@ import (
 	"github.com/prometheus/prometheus/pp/go/util"
 )
 
-// HeadStatus holds information about number of series from [Head].
+// HeadStatus provides the marked series and LSS entry counts for an active [Head].
 type HeadStatus interface {
-	// NumSeries returns number of series.
+	// ActiveNumSeries returns the number of series marked active.
+	ActiveNumSeries() uint64
+
+	// NumSeries returns the number of entries in the main label set storages, including unmarked series.
 	NumSeries() uint64
 }
 
@@ -32,10 +35,11 @@ type MetricsUpdater[
 	queryHeadStatus func(ctx context.Context, head THead, limit int) (THeadStatus, error)
 
 	// [Head] metrics for an active head.
-	memoryInUse *prometheus.GaugeVec
-	series      prometheus.Gauge
-	walSize     *prometheus.GaugeVec
-	queueSize   *prometheus.GaugeVec
+	memoryInUse  *prometheus.GaugeVec
+	series       prometheus.Gauge
+	activeSeries prometheus.Gauge
+	walSize      *prometheus.GaugeVec
+	queueSize    *prometheus.GaugeVec
 }
 
 // NewMetricsUpdater init new [MetricsUpdater].
@@ -66,6 +70,10 @@ func NewMetricsUpdater[
 		series: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_head_series",
 			Help: "Total number of series in the head block.",
+		}),
+		activeSeries: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "prompp_head_active_series",
+			Help: "Number of series marked active in the current head.",
 		}),
 		walSize: factory.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -105,11 +113,12 @@ func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ct
 
 	status, err := s.queryHeadStatus(ctx, ahead, 0)
 	if err != nil {
-		// error may be only head is rotated, skip
+		// Keep both series gauges at their last published values.
 		return
 	}
 
 	s.series.Set(float64(status.NumSeries()))
+	s.activeSeries.Set(float64(status.ActiveNumSeries()))
 
 	for shardID, size := range ahead.RangeQueueSize() {
 		s.queueSize.With(prometheus.Labels{"shard_id": strconv.Itoa(shardID)}).Set(float64(size))

@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/model"
 	"github.com/prometheus/prometheus/pp/go/storage"
@@ -19,6 +20,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
 	"github.com/prometheus/prometheus/pp/go/storage/head/task"
+	"github.com/prometheus/prometheus/pp/go/storage/querier"
 )
 
 type RotatorSuite struct {
@@ -84,10 +86,7 @@ func (*RotatorSuite) nameIDGenerator(n uint64) string {
 
 func (s *RotatorSuite) addLabelSetToHead(h *storage.Head) {
 	for sd := range h.RangeShards() {
-		sd.LSSWithRLock(func(target, _ *cppbridge.LabelSetStorage) error {
-			target.FindOrEmplace(model.LabelSetFromMap(map[string]string{"_name__": fmt.Sprintf("test0%d", sd.ShardID())}))
-			return nil
-		})
+		s.touchSeries(sd, rotatorSeriesName(sd.ShardID()))
 
 		s.Require().NoError(sd.WalCommit())
 		s.Require().NoError(sd.WalFlush())
@@ -225,15 +224,19 @@ func (s *RotatorSuite) TestRotate() {
 }
 
 func (s *RotatorSuite) TestCopySeriesOnRotate() {
-	trigger := make(chan struct{}, 1)
-	start := make(chan struct{})
-	mediator := &mock.MediatorMock{
-		CFunc: func() <-chan struct{} {
-			close(start)
-			return trigger
-		},
-	}
+	s.Run("with shrink", func() {
+		s.checkCopySeriesOnRotate(shard.CopyLSSWithShrink)
+	})
+	s.Run("without shrink", func() {
+		s.checkCopySeriesOnRotate(shard.CopyAddedSeries)
+	})
+}
 
+func (s *RotatorSuite) checkCopySeriesOnRotate(copyShard func(source, destination *shard.Shard)) {
+	s.T().Helper()
+
+	// Arrange
+	ctx := s.T().Context()
 	segmentWriters := make([]*mock.SegmentWriterMock, shardsCount)
 	for shardID := range shardsCount {
 		segmentWriters[shardID] = &mock.SegmentWriterMock{
@@ -256,6 +259,10 @@ func (s *RotatorSuite) TestCopySeriesOnRotate() {
 		keeper.NewKeeper[storage.Head](2, removedHeadNotifier),
 		func(*storage.Head) error { return nil },
 	)
+	assert := s.Assert()
+	s.T().Cleanup(func() {
+		assert.NoError(proxyHead.Close())
+	})
 
 	headBuilder := &mock.HeadBuilderMock[
 		*task.Generic[*shard.PerGoroutineShard],
@@ -275,68 +282,79 @@ func (s *RotatorSuite) TestCopySeriesOnRotate() {
 	rotator := services.NewRotator(
 		proxyHead,
 		headBuilder,
-		mediator,
+		singleTickMediator{},
 		cfg,
 		headInformer,
-		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](shard.CopyLSSWithShrink),
+		head.CopyAddedSeries[*shard.Shard, *shard.PerGoroutineShard](copyShard),
 		rotatedTrigger,
 		nil,
 	)
 
-	aHead := proxyHead.Get()
-	s.addLabelSetToHead(aHead)
-	expectedNumSeries := s.getNumSeriesFromHead(aHead)
+	checkGauges := s.newSeriesGaugeCheck(proxyHead)
+	oldHead := proxyHead.Get()
 
-	done := make(chan struct{})
+	// Act and assert: export the empty head, then the active series on both shards.
+	checkGauges(ctx, 0, 0)
+	s.addLabelSetToHead(oldHead)
+	checkGauges(ctx, shardsCount, shardsCount)
 
-	s.T().Run("execute", func(t *testing.T) {
-		t.Parallel()
+	// Act
+	s.Require().NoError(rotator.Execute(ctx))
 
-		err := rotator.Execute(s.baseCtx)
-		close(done)
-		s.NoError(err)
-	})
+	// Assert: the copied series are present but inactive, even with marks on the rotated head.
+	s.Require().Equal(uint64(1), rotatedCounter)
+	activeHead := proxyHead.Get()
+	s.Equal(uint64(1), activeHead.Generation())
+	s.Equal(s.nameIDGenerator(rotatedCounter), activeHead.ID())
+	s.Equal(headInformer.SetActiveStatusCalls()[0].HeadID, activeHead.ID())
 
-	s.T().Run("tick", func(t *testing.T) {
-		t.Parallel()
+	rotatedHeads := proxyHead.Heads()
+	s.Require().Len(rotatedHeads, 1)
+	s.Equal(oldHead.ID(), rotatedHeads[0].ID())
+	s.Equal(headInformer.SetRotatedStatusCalls()[0].HeadID, rotatedHeads[0].ID())
+	s.True(rotatedHeads[0].IsReadOnly())
 
-		<-start
-		trigger <- struct{}{}
-		close(trigger)
-		<-done
+	rotatedStatus, err := querier.QueryHeadStatus(ctx, rotatedHeads[0], 0)
+	s.Require().NoError(err)
+	s.Equal(uint64(shardsCount), rotatedStatus.ActiveNumSeries())
+	checkGauges(ctx, 0, shardsCount)
 
-		s.Require().NoError(proxyHead.Close())
+	// Touch an inherited label set: only the active count should go up.
+	activeShard := activeHead.Shards()[0]
+	s.touchSeries(activeShard, rotatorSeriesName(activeShard.ShardID()))
+	checkGauges(ctx, 1, shardsCount)
 
-		s.Equal(uint64(1), rotatedCounter)
-		aHead := proxyHead.Get()
-		s.Equal(uint64(1), aHead.Generation())
-		s.Equal(s.nameIDGenerator(rotatedCounter), aHead.ID())
-		s.Equal(headInformer.SetActiveStatusCalls()[0].HeadID, aHead.ID())
-		actualNumSeries := s.getNumSeriesFromHead(aHead)
-		s.Equal(expectedNumSeries, actualNumSeries)
+	// Both values would change on success; a failed status refresh must publish neither.
+	s.touchSeries(activeShard, "test_new_series")
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	checkGauges(canceledCtx, 1, shardsCount)
+	checkGauges(ctx, 2, shardsCount+1)
 
-		for _, segmentWriter := range segmentWriters {
-			if !s.Len(segmentWriter.WriteCalls(), 3) {
-				return
-			}
-			if !s.Len(segmentWriter.FlushCalls(), 3) {
-				return
-			}
-			if !s.Len(segmentWriter.SyncCalls(), 3) {
-				return
-			}
-
-			for _, call := range segmentWriter.WriteCalls() {
-				s.Equal(uint32(0), call.Segment.Samples())
-			}
+	for _, segmentWriter := range segmentWriters {
+		if !s.Len(segmentWriter.WriteCalls(), 3) {
+			return
+		}
+		if !s.Len(segmentWriter.FlushCalls(), 3) {
+			return
+		}
+		if !s.Len(segmentWriter.SyncCalls(), 3) {
+			return
 		}
 
-		rHeads := proxyHead.Heads()
-		s.Len(rHeads, 1)
-		s.Equal(s.nameIDGenerator(rotatedCounter-1), rHeads[0].ID())
-		s.Equal(headInformer.SetRotatedStatusCalls()[0].HeadID, rHeads[0].ID())
-		s.True(rHeads[0].IsReadOnly())
-	})
+		for _, call := range segmentWriter.WriteCalls() {
+			s.Equal(uint32(0), call.Segment.Samples())
+		}
+	}
+}
+
+func (s *RotatorSuite) touchSeries(sd *shard.Shard, name string) {
+	s.T().Helper()
+	s.Require().NoError(sd.LSSWithLock(func(target, _ *cppbridge.LabelSetStorage) error {
+		target.FindOrEmplace(model.LabelSetFromMap(map[string]string{labels.MetricName: name}))
+
+		return nil
+	}))
 }
 
 //
@@ -352,4 +370,8 @@ type testWal struct {
 // MaxWrittenItemIndex returns the max item index written to the wal.
 func (w *testWal) MaxWrittenItemIndex() uint32 {
 	return w.maxWrittenItemIndex
+}
+
+func rotatorSeriesName(shardID uint16) string {
+	return fmt.Sprintf("test0%d", shardID)
 }
