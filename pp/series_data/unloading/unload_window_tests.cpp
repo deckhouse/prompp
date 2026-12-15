@@ -1,14 +1,15 @@
 // Shard.UnloadUnusedSeriesData runs the Unloader in three steps:
 //   shared lock:    create_snapshot() remembers (ls_id, chunk_id = open chunk index, trim_bytes) per series
-//   no lock:        the snapshot is written to disk; commits and MergeOutOfOrderChunks keep running
+//   no lock:        the snapshot is written to disk; commits, queries and MergeOutOfOrderChunks keep running
 //   exclusive lock: the snapshot is indexed, then unload() trims trim_bytes from chunk #chunk_id
-// These tests change the storage inside that window the way a commit, an outdated merge or a query with a load does,
-// and check against a reference storage that gets the same samples and is never unloaded.
+// These tests change the storage inside that window the way a commit or an outdated merge does, and check against a
+// reference storage that gets the same samples and is never unloaded. Pins set by queries are covered in unloader_tests.cpp.
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <deque>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <set>
@@ -27,6 +28,7 @@ namespace {
 using series_data::Decoder;
 using series_data::EncodingType;
 using series_data::OutdatedChunkMerger;
+using series_data::encoder::Sample;
 using series_data::encoder::SampleList;
 using series_data::unloading::Loader;
 using series_data::unloading::Unloader;
@@ -35,18 +37,6 @@ using Storage = series_data::DataStorage<>;
 using Snapshot = BareBones::ShrinkedToFitOStringStream;
 
 constexpr int64_t kStep = 15'000;
-
-SampleList decode_series(const Storage& storage, uint32_t ls_id) {
-  SampleList samples;
-  for (const auto& chunk_data : storage.chunks(ls_id)) {
-    Decoder::create_decode_iterator(chunk_data, [&samples](auto&& begin, auto&& end) {
-      for (auto it = begin; it != end; ++it) {
-        samples.emplace_back(*it);
-      }
-    });
-  }
-  return samples;
-}
 
 class UnloadWindowFixture : public testing::Test {
  protected:
@@ -87,6 +77,12 @@ class UnloadWindowFixture : public testing::Test {
     load(ls_ids, snapshots, indexed_count);
   }
 
+  [[nodiscard]] static SampleList decode_series(const Storage& storage, uint32_t ls_id) {
+    SampleList samples;
+    Decoder::decode_series(storage, ls_id, [&samples](const Sample& sample) { samples.emplace_back(sample); });
+    return samples;
+  }
+
   void expect_matches_reference() {
     // Merge outdated samples that came after the last periodic merge; the Loader has merged those of loaded series.
     merge();
@@ -95,14 +91,10 @@ class UnloadWindowFixture : public testing::Test {
       ASSERT_FALSE(storage_.unloaded_series_bitmap.is_set(ls_id)) << "ls_id " << ls_id;
       const auto expected = decode_series(reference_, ls_id);
       const auto actual = decode_series(storage_, ls_id);
-      size_t first_mismatch = 0;
-      while (first_mismatch < std::min(expected.size(), actual.size()) && expected[first_mismatch] == actual[first_mismatch]) {
-        ++first_mismatch;
-      }
-      ASSERT_TRUE(first_mismatch == expected.size() && expected.size() == actual.size())
-          << "ls_id " << ls_id << ": expected " << expected.size() << " samples, got " << actual.size() << ", first mismatch at " << first_mismatch
-          << (first_mismatch < expected.size() ? " expected ts=" + std::to_string(expected[first_mismatch].timestamp) : std::string{})
-          << (first_mismatch < actual.size() ? " actual ts=" + std::to_string(actual[first_mismatch].timestamp) : std::string{});
+      const auto [expected_it, actual_it] = std::ranges::mismatch(expected, actual);
+      ASSERT_TRUE(expected_it == expected.end() && actual_it == actual.end())
+          << "ls_id " << ls_id << ": expected " << expected.size() << " samples, got " << actual.size() << ", first mismatch at "
+          << std::distance(expected.begin(), expected_it);
     }
   }
 };
@@ -198,149 +190,106 @@ TEST_F(UnloadWindowFixture, AppendsAndFinalizationBetweenSnapshotAndUnload) {
   expect_matches_reference();
 }
 
-// A query in the window pins the series. Its load is a no-op, whether it comes before or after unload(), since the series
-// is not unloaded yet; the merge in the window may then rewrite it, so unload() must leave it alone.
-TEST_F(UnloadWindowFixture, SeriesQueriedInWindowIsNotTrimmed) {
-  for (const bool load_before_unload : {true, false}) {
-    SCOPED_TRACE(load_before_unload ? "load before unload" : "load after unload");
-    // Arrange
-    Storage storage;
-    series_data::Encoder<> encoder{storage};
-    OutdatedChunkMerger<series_data::Encoder<>> merger{encoder};
-    Unloader<> unloader{storage};
-    std::deque<Snapshot> snapshots(1);
-    for (uint32_t i = 0; i < 100; ++i) {
-      encoder.encode(0, (i + 1) * kStep, static_cast<double>(i) * 1.5);
-    }
-    const auto expected = decode_series(storage, 0);
-    const auto load = [&](size_t indexed_count) {
-      Loader loader(storage, std::vector<uint32_t>{0}, 1);
-      for (size_t i = 0; i < indexed_count; ++i) {
-        loader.load_next(snapshots[i].span<uint8_t>());
-      }
-      loader.load_finalize();
-    };
+// Hours of 15s scrapes over many series, with everything that runs concurrently with an unload cycle in production:
+// out-of-order samples, periodic merges, and queries that pin series and load them back. Each unload cycle's unload()
+// comes a random number of scrapes after its create_snapshot(), so merges and queries also land inside the window.
+// As in production, indexed snapshots are never dropped.
+class RandomizedUnloadWindowFixture : public UnloadWindowFixture {
+ protected:
+  static constexpr uint32_t kSeries = 400;
+  static constexpr uint32_t kScrapes = 1000;
+  static constexpr uint32_t kFirstOutdatedScrape = 10;
+  static constexpr uint32_t kOutdatedOneIn = 200;   // chance of an out-of-order sample per series and scrape
+  static constexpr uint32_t kMaxOutdatedAge = 300;  // in scrapes
+  static constexpr uint32_t kMergeEvery = 5;
+  static constexpr uint32_t kUnloadEvery = 37;
+  static constexpr uint32_t kUnloadOneIn = 4;  // chance per scrape that a pending unload() runs
+  static constexpr uint32_t kQueryEvery = 23;
+  static constexpr uint32_t kSeriesPerQuery = 8;
+  static constexpr uint32_t kScrapesPerHour = 240;
 
-    // Act
-    unloader.create_snapshot(snapshots.back());
-    storage.pinned_series_bitmap.set(0);
-    if (load_before_unload) {
-      load(0);
-      unloader.unload();
-    } else {
-      unloader.unload();
-      load(1);
-    }
+  std::mt19937 rng_{2026};
+  std::vector<std::set<int64_t>> outdated_timestamps_ = std::vector<std::set<int64_t>>(kSeries);
+  std::deque<Snapshot> snapshots_;
+  bool unload_pending_ = false;
 
-    // Assert
-    EXPECT_FALSE(storage.unloaded_series_bitmap.is_set(0));
-    EXPECT_EQ(expected, decode_series(storage, 0));
+  [[nodiscard]] uint32_t below(uint32_t n) { return std::uniform_int_distribution<uint32_t>(0, n - 1)(rng_); }
+  [[nodiscard]] bool one_in(uint32_t n) { return below(n) == 0; }
+
+  // Every third series is constant in even hours, so it gets uint32 constant chunks that a merge can split.
+  [[nodiscard]] static bool is_constant(uint32_t ls_id, uint32_t scrape) { return ls_id % 3 == 0 && (scrape / kScrapesPerHour) % 2 == 0; }
+
+  [[nodiscard]] double value(uint32_t ls_id, uint32_t scrape) {
+    return is_constant(ls_id, scrape) ? 1000.0 + ls_id % 5 : std::uniform_real_distribution<double>(0, 1e6)(rng_);
   }
-}
 
-// Same two orders for a series that an earlier cycle has unloaded already.
-TEST_F(UnloadWindowFixture, PreviouslyUnloadedSeriesQueriedInWindow) {
-  for (const bool load_before_unload : {true, false}) {
-    SCOPED_TRACE(load_before_unload ? "load before unload" : "load after unload");
-    // Arrange
-    Storage storage;
-    series_data::Encoder<> encoder{storage};
-    Unloader<> unloader{storage};
-    std::deque<Snapshot> snapshots(1);
-    SampleList expected;
-    for (uint32_t i = 0; i < 100; ++i) {
-      encoder.encode(0, (i + 1) * kStep, static_cast<double>(i) * 1.5);
-    }
-    unloader.create_snapshot(snapshots.back());
-    unloader.unload();
-    for (uint32_t i = 100; i < 200; ++i) {
-      encoder.encode(0, (i + 1) * kStep, static_cast<double>(i) * 1.5);
-    }
-    for (uint32_t i = 0; i < 200; ++i) {
-      expected.emplace_back((i + 1) * kStep, static_cast<double>(i) * 1.5);
-    }
-    // Act
-    unloader.create_snapshot(snapshots.emplace_back());
-    storage.pinned_series_bitmap.set(0);
-    const auto load = [&](size_t indexed_count) {
-      Loader loader(storage, std::vector<uint32_t>{0}, 1);
-      for (size_t i = 0; i < indexed_count; ++i) {
-        loader.load_next(snapshots[i].span<uint8_t>());
-      }
-      loader.load_finalize();
-    };
-    if (load_before_unload) {
-      load(1);
-      unloader.unload();
-    } else {
-      unloader.unload();
-      load(2);
-    }
-
-    // Assert
-    EXPECT_FALSE(storage.unloaded_series_bitmap.is_set(0));
-    EXPECT_EQ(expected, decode_series(storage, 0));
-  }
-}
-
-// Randomized: hours of 15s scrapes over many series, outdated samples, periodic merges, unload cycles whose snapshot
-// and unload are a few scrapes and merges apart, and queries that load a few series back, sometimes inside the window.
-// As in production, indexed snapshots are never dropped: a pinned series is not selected again, so its old snapshot
-// bytes are never read twice.
-TEST_F(UnloadWindowFixture, RandomizedUnloadWindow) {
-  // Arrange
-  constexpr uint32_t kSeries = 400;
-  constexpr uint32_t kSteps = 1000;
-  std::mt19937 rng(2026);
-  std::vector<std::set<int64_t>> outdated_timestamps(kSeries);
-  std::deque<Snapshot> snapshots;
-  bool pending = false;
-
-  // Act
-  for (uint32_t step = 0; step < kSteps; ++step) {
+  void scrape_all(uint32_t scrape) {
     for (uint32_t ls_id = 0; ls_id < kSeries; ++ls_id) {
-      const int64_t ts = static_cast<int64_t>(step + 1) * kStep;
-      const bool constant_hour = (ls_id % 3 == 0) && (step / 240) % 2 == 0;
-      const double value = constant_hour ? 1000.0 + ls_id % 5 : std::uniform_real_distribution<double>(0, 1e6)(rng);
-      encode(ls_id, ts, value);
-      if (step > 10 && rng() % 200 == 0) {
-        const int64_t back = static_cast<int64_t>(1 + rng() % std::min<uint32_t>(step, 300)) * kStep;
-        if (const int64_t outdated_ts = ts - back + 1 + static_cast<int64_t>(rng() % 5); outdated_timestamps[ls_id].insert(outdated_ts).second) {
-          encode(ls_id, outdated_ts, constant_hour ? 1000.0 + ls_id % 5 : 3.0);
-        }
+      encode(ls_id, (scrape + 1) * kStep, value(ls_id, scrape));
+      if (scrape > kFirstOutdatedScrape && one_in(kOutdatedOneIn)) {
+        encode_outdated(ls_id, scrape);
       }
     }
+  }
 
-    if (step % 5 == 0) {
+  // A sample off the scrape grid, up to kMaxOutdatedAge scrapes old, at a timestamp the series has not had yet.
+  void encode_outdated(uint32_t ls_id, uint32_t scrape) {
+    const int64_t age = (1 + below(std::min(scrape, kMaxOutdatedAge))) * kStep;
+    const int64_t timestamp = (scrape + 1) * kStep - age + 1 + below(5);
+    if (outdated_timestamps_[ls_id].insert(timestamp).second) {
+      encode(ls_id, timestamp, is_constant(ls_id, scrape) ? 1000.0 + ls_id % 5 : 3.0);
+    }
+  }
+
+  void start_unload() {
+    unloader_.create_snapshot(snapshots_.emplace_back());
+    unload_pending_ = true;
+  }
+
+  void finish_unload() {
+    unloader_.unload();
+    unload_pending_ = false;
+  }
+
+  [[nodiscard]] size_t indexed_snapshots() const { return snapshots_.size() - (unload_pending_ ? 1 : 0); }
+
+  void query_random_series() {
+    std::set<uint32_t> queried;
+    while (queried.size() < kSeriesPerQuery) {
+      queried.insert(below(kSeries));
+    }
+    for (const auto ls_id : queried) {
+      storage_.pinned_series_bitmap.set(ls_id);
+    }
+    load({queried.begin(), queried.end()}, snapshots_, indexed_snapshots());
+  }
+};
+
+TEST_F(RandomizedUnloadWindowFixture, MatchesReference) {
+  // Act
+  for (uint32_t scrape = 0; scrape < kScrapes; ++scrape) {
+    scrape_all(scrape);
+
+    if (scrape % kMergeEvery == 0) {
       merge();
     }
 
-    if (!pending && step % 37 == 0) {
-      unloader_.create_snapshot(snapshots.emplace_back());
-      pending = true;
-    } else if (pending && rng() % 4 == 0) {
-      pending = false;
-      unloader_.unload();
+    if (!unload_pending_ && scrape % kUnloadEvery == 0) {
+      start_unload();
+    } else if (unload_pending_ && one_in(kUnloadOneIn)) {
+      finish_unload();
     }
 
-    if (step % 23 == 0) {
-      std::vector<uint32_t> queried;
-      for (uint32_t i = 0; i < 8; ++i) {
-        const uint32_t ls_id = rng() % kSeries;
-        storage_.pinned_series_bitmap.set(ls_id);
-        queried.push_back(ls_id);
-      }
-      std::ranges::sort(queried);
-      queried.erase(std::ranges::unique(queried).begin(), queried.end());
-      load(queried, snapshots, snapshots.size() - (pending ? 1 : 0));
+    if (scrape % kQueryEvery == 0) {
+      query_random_series();
     }
+  }
+  if (unload_pending_) {
+    finish_unload();
   }
 
   // Assert
-  if (pending) {
-    unloader_.unload();
-  }
-  load_all(snapshots, snapshots.size());
+  load_all(snapshots_, snapshots_.size());
   expect_matches_reference();
 }
 
