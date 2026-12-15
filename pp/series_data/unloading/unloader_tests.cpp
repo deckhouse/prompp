@@ -53,13 +53,13 @@ TEST_F(UnloaderFixture, NoUnloadableSeries) {
   EXPECT_EQ(0U, storage_.unloaded_series_bitmap.popcount());
 }
 
-TEST_F(UnloaderFixture, DontUnloadQueriedSeries) {
+TEST_F(UnloaderFixture, DontUnloadPinnedSeries) {
   // Arrange
   encoder_.encode(0, 1, 1.0);
   encoder_.encode(0, 2, 2.0);
   encoder_.encode(0, 3, 3.0);
 
-  storage_.queried_series_bitmap.set(0);
+  storage_.pinned_series_bitmap.set(0);
 
   // Act
   unloader_.create_snapshot(stream_);
@@ -70,12 +70,11 @@ TEST_F(UnloaderFixture, DontUnloadQueriedSeries) {
   EXPECT_EQ(0U, storage_.unloaded_series_bitmap.popcount());
 }
 
-TEST_F(UnloaderFixture, CreateSnapshotMarksSelectedSeriesAsUnloaded) {
+TEST_F(UnloaderFixture, CreateSnapshotLeavesStorageUntouched) {
   // Arrange
   encoder_.encode(0, 1, 1.0);
   encoder_.encode(0, 2, 2.0);
   encoder_.encode(0, 3, 3.0);
-  encoder_.encode(1, 1, 1.0);
 
   const auto& encoder_stream = storage_.get_asc_integer_stream<DataChunk::Type::kOpen>(storage_.open_chunks[0].encoder.external_index);
   const uint32_t chunk_stream_size = encoder_stream.size_in_bits();
@@ -84,14 +83,13 @@ TEST_F(UnloaderFixture, CreateSnapshotMarksSelectedSeriesAsUnloaded) {
   unloader_.create_snapshot(stream_);
 
   // Assert
+  EXPECT_NE(stream_.view(), kEmptySnapshot);
   EXPECT_EQ(chunk_stream_size, encoder_stream.size_in_bits());
-  EXPECT_EQ(1U, storage_.unloaded_series_bitmap.popcount());
-  EXPECT_TRUE(storage_.unloaded_series_bitmap.is_set(0));
+  EXPECT_EQ(0U, storage_.unloaded_series_bitmap.popcount());
 }
 
-// The snapshot is indexed before unload(), so a series queried in between but not loaded back yet is trimmed anyway:
-// the pending load reads this snapshot, and an untrimmed stream would get its bytes twice.
-TEST_F(UnloaderFixture, UnloadQueriedSeriesStillMarkedAfterCreateSnapshot) {
+// A query or the out-of-order merge between create_snapshot and unload() pins the series, and it may have been rewritten.
+TEST_F(UnloaderFixture, DontUnloadSeriesPinnedAfterCreateSnapshot) {
   // Arrange
   encoder_.encode(0, 1, 1.0);
   encoder_.encode(0, 2, 2.0);
@@ -102,33 +100,34 @@ TEST_F(UnloaderFixture, UnloadQueriedSeriesStillMarkedAfterCreateSnapshot) {
 
   // Act
   unloader_.create_snapshot(stream_);
-  storage_.queried_series_bitmap.set(0);
-  unloader_.unload();
-
-  // Assert
-  EXPECT_EQ(chunk_stream_size % 8, encoder_stream.size_in_bits());
-  EXPECT_TRUE(storage_.unloaded_series_bitmap.is_set(0));
-}
-
-// A cleared mark means the Loader brought the series back after create_snapshot; unload() leaves it alone.
-TEST_F(UnloaderFixture, DontUnloadSeriesLoadedBackAfterCreateSnapshot) {
-  // Arrange
-  encoder_.encode(0, 1, 1.0);
-  encoder_.encode(0, 2, 2.0);
-  encoder_.encode(0, 3, 3.0);
-
-  const auto& encoder_stream = storage_.get_asc_integer_stream<DataChunk::Type::kOpen>(storage_.open_chunks[0].encoder.external_index);
-  const uint32_t chunk_stream_size = encoder_stream.size_in_bits();
-
-  // Act
-  unloader_.create_snapshot(stream_);
-  storage_.queried_series_bitmap.set(0);
-  storage_.unloaded_series_bitmap.reset(0);
+  storage_.pinned_series_bitmap.set(0);
   unloader_.unload();
 
   // Assert
   EXPECT_EQ(chunk_stream_size, encoder_stream.size_in_bits());
   EXPECT_EQ(0U, storage_.unloaded_series_bitmap.popcount());
+}
+
+// A series unloaded by an earlier cycle and queried in the window is loaded after unload(), from this snapshot too,
+// so it is trimmed even though it is pinned.
+TEST_F(UnloaderFixture, UnloadPreviouslyUnloadedSeriesPinnedAfterCreateSnapshot) {
+  // Arrange
+  encoder_.encode(0, 1, 1.0);
+  encoder_.encode(0, 2, 2.0);
+  encoder_.encode(0, 3, 3.0);
+  storage_.unloaded_series_bitmap.set(0);
+
+  const auto& encoder_stream = storage_.get_asc_integer_stream<DataChunk::Type::kOpen>(storage_.open_chunks[0].encoder.external_index);
+  const uint32_t chunk_stream_size = encoder_stream.size_in_bits();
+
+  // Act
+  unloader_.create_snapshot(stream_);
+  storage_.pinned_series_bitmap.set(0);
+  unloader_.unload();
+
+  // Assert
+  EXPECT_EQ(chunk_stream_size % 8, encoder_stream.size_in_bits());
+  EXPECT_TRUE(storage_.unloaded_series_bitmap.is_set(0));
 }
 
 class UnloaderTestFixture : public ::testing::Test {
@@ -191,7 +190,7 @@ TEST_F(UnloaderTestFixture, UnloadOpenChunk) {
 
 TEST_F(UnloaderSelectionTestFixture, UnloadAfterQuery) {
   // Arrange
-  storage_.queried_series_bitmap.set({0, 1, 3});
+  storage_.pinned_series_bitmap.set({0, 1, 3});
   const uint32_t chunk_stream_size_in_bits =
       storage_.get_asc_integer_stream<DataChunk::Type::kOpen>(storage_.open_chunks[2].encoder.external_index).size_in_bits();
   // Act

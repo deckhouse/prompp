@@ -2526,7 +2526,7 @@ func seriesDataDataStorageNonEmptyQuants(dataStorage uintptr, quantDuration int6
 	return res.quants
 }
 
-func seriesDataDataStorageQueriedSeriesBitsetSize(dataStorage uintptr) uint32 {
+func seriesDataDataStoragePinnedSeriesBitsetSize(dataStorage uintptr) uint32 {
 	args := struct {
 		dataStorage uintptr
 	}{dataStorage}
@@ -2536,7 +2536,7 @@ func seriesDataDataStorageQueriedSeriesBitsetSize(dataStorage uintptr) uint32 {
 
 	testGC()
 	fastcgo.UnsafeCall2(
-		C.prompp_series_data_data_storage_queried_series_bitset_size,
+		C.prompp_series_data_data_storage_pinned_series_bitset_size,
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)
@@ -2544,36 +2544,36 @@ func seriesDataDataStorageQueriedSeriesBitsetSize(dataStorage uintptr) uint32 {
 	return res.size
 }
 
-func seriesDataDataStorageQueriedSeriesBitset(dataStorage uintptr, queriedSeriesBitset []byte) []byte {
+func seriesDataDataStoragePinnedSeriesBitset(dataStorage uintptr, pinnedSeriesBitset []byte) []byte {
 	args := struct {
 		dataStorage uintptr
 	}{dataStorage}
 	res := struct {
-		queriedSeriesBitset []byte
-	}{queriedSeriesBitset}
+		pinnedSeriesBitset []byte
+	}{pinnedSeriesBitset}
 
 	testGC()
 	fastcgo.UnsafeCall2(
-		C.prompp_series_data_data_storage_queried_series_bitset,
+		C.prompp_series_data_data_storage_pinned_series_bitset,
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.queriedSeriesBitset
+	return res.pinnedSeriesBitset
 }
 
-func seriesDataDataStorageQueriedSeriesSetBitset(dataStorage uintptr, queriedSeriesBitset []byte) bool {
+func seriesDataDataStoragePinnedSeriesSetBitset(dataStorage uintptr, pinnedSeriesBitset []byte) bool {
 	args := struct {
-		dataStorage         uintptr
-		queriedSeriesBitset []byte
-	}{dataStorage, queriedSeriesBitset}
+		dataStorage        uintptr
+		pinnedSeriesBitset []byte
+	}{dataStorage, pinnedSeriesBitset}
 	res := struct {
 		result bool
 	}{}
 
 	testGC()
 	fastcgo.UnsafeCall2(
-		C.prompp_series_data_data_storage_queried_series_set_bitset,
+		C.prompp_series_data_data_storage_pinned_series_set_bitset,
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)

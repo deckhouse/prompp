@@ -15,14 +15,12 @@ class Unloader {
  public:
   explicit Unloader(Storage& storage) : storage_(storage) {}
 
-  // create_snapshot runs under a shared lock and unload() later under an exclusive one, with the snapshot written to disk in
-  // between and no lock held. The snapshot stores, per series, the open chunk index and the byte count to trim, so nothing may
-  // move chunks or rewrite the stream prefix of a selected series until unload(). The series are therefore marked in
-  // unloaded_series_bitmap right here: OutdatedChunkMerger::merge() skips marked series (the per-series merge(ls_id) does not, but
-  // only the Loader calls it, and the Loader clears the mark first), and the encoder only appends to the open
-  // chunk, finalizes it with the same stream or moves the stream into kAscIntegerThenValuesGorilla, all of which keep the
-  // chunk index and the stream prefix. If the snapshot is never unloaded, the marks stay; the series are simply snapshotted
-  // again by the next unload cycle, or loaded back on the next query.
+  // create_snapshot runs under a shared lock, the snapshot is then written to disk with no lock held, and unload() runs later
+  // under the exclusive lock that also indexes the snapshot. The snapshot stores, per series, the open chunk index and the byte
+  // count to trim, and unload() applies them as they are. Appends keep them valid: the encoder only appends to the open chunk,
+  // finalizes it under the same index with the same stream, or moves the stream into kAscIntegerThenValuesGorilla, keeping its
+  // prefix. Whatever may rewrite chunks pins the series first: queriers, and OutdatedChunkMerger for every series it merges into.
+  // So the selection made here under the shared lock is only a hint, and unload() checks the pins again.
   template <class Stream>
   void create_snapshot(Stream& stream) {
     unloaded_chunks_.clear();
@@ -30,15 +28,12 @@ class Unloader {
     SnapshotWriter::write_to(stream, SnapshotChunkRange{storage_, unloaded_chunks_});
   }
 
-  // Must run after the snapshot has been indexed, under the same exclusive lock.
+  // Must run under the exclusive lock that also indexes the snapshot, so that no query sees one without the other.
   void unload() {
     for (const auto chunk : unloaded_chunks_) {
-      // A cleared mark means the Loader ran for this series after create_snapshot: it was queried and loaded back from the
-      // snapshots indexed before this one, so the data is fully in memory and the Loader may have merged its outdated
-      // samples. A series that is still marked was not touched, and is trimmed even if it was queried meanwhile: this
-      // snapshot is indexed already, so a pending load will read it back, and skipping the trim would load its bytes twice.
-      if (storage_.unloaded_series_bitmap.is_set(chunk.ls_id)) {
+      if (can_trim(chunk.ls_id)) {
         get_chunk_stream(storage_, chunk.ls_id, chunk.chunk_id).trim_lower_bytes(chunk.trim_bytes);
+        storage_.unloaded_series_bitmap.set(chunk.ls_id);
       }
     }
 
@@ -92,7 +87,7 @@ class Unloader {
 
   void select_chunks_to_unload() noexcept {
     for (uint32_t ls_id = 0; ls_id < storage_.open_chunks.size(); ++ls_id) {
-      if (storage_.queried_series_bitmap.is_set_atomic(ls_id)) {
+      if (storage_.pinned_series_bitmap.is_set_atomic(ls_id)) {
         continue;
       }
 
@@ -111,8 +106,15 @@ class Unloader {
           .trim_bytes = static_cast<uint16_t>(BareBones::Bit::to_bytes(bitseq.size_in_bits())),
           .chunk_id = static_cast<uint8_t>(storage_.get_open_chunk_index(ls_id)),
       });
-      storage_.unloaded_series_bitmap.set_atomic(ls_id);
     }
+  }
+
+  // A series pinned after create_snapshot may have been rewritten, so it is not trimmed. Its bytes in the indexed snapshot stay
+  // unused, since a pinned series is never unloaded and therefore never loaded again. The exception is a series still unloaded
+  // by an earlier cycle: the merger skips it and the Loader, which clears the mark, has not run for it yet, so its chunks are as
+  // snapshotted. A pending load for it reads this snapshot too, so it must be trimmed, or its bytes would be loaded twice.
+  [[nodiscard]] PROMPP(inline) bool can_trim(uint32_t ls_id) const noexcept {
+    return !storage_.pinned_series_bitmap.is_set(ls_id) || storage_.unloaded_series_bitmap.is_set(ls_id);
   }
 };
 }  // namespace series_data::unloading

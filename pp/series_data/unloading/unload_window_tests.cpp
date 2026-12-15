@@ -109,8 +109,9 @@ class UnloadWindowFixture : public testing::Test {
 
 // Series 0: hour 1 is a uint32 constant chunk, hour 2 an unloadable gorilla chunk. While the snapshot is written,
 // outdated samples land in hour 1 and the merge splits the 240-sample constant chunk in two, so the snapshot's chunk_id
-// would point at a constant chunk, whose external_index union holds the constant (1000), not a stream index.
-TEST_F(UnloadWindowFixture, MergeDoesNotSplitFinalizedChunkBetweenSnapshotAndUnload) {
+// now points at a constant chunk, whose external_index union holds the constant (1000), not a stream index. The merge
+// pins the series, so unload() leaves it alone.
+TEST_F(UnloadWindowFixture, MergeSplittingFinalizedChunkBetweenSnapshotAndUnloadPinsSeries) {
   // Arrange
   for (uint32_t ls_id = 1; ls_id <= 3; ++ls_id) {
     for (uint32_t i = 0; i < 300; ++i) {
@@ -138,14 +139,15 @@ TEST_F(UnloadWindowFixture, MergeDoesNotSplitFinalizedChunkBetweenSnapshotAndUnl
   unloader_.unload();
 
   // Assert
-  EXPECT_EQ(1U, finalized_count(0));
-  EXPECT_TRUE(storage_.unloaded_series_bitmap.is_set(0));
+  EXPECT_EQ(2U, finalized_count(0));
+  EXPECT_TRUE(storage_.pinned_series_bitmap.is_set(0));
+  EXPECT_FALSE(storage_.unloaded_series_bitmap.is_set(0));
   load_all(snapshots, snapshots.size());
   expect_matches_reference();
 }
 
-// Same window, but the outdated samples land in the open gorilla chunk, which the merge would re-encode.
-TEST_F(UnloadWindowFixture, MergeDoesNotRewriteOpenChunkBetweenSnapshotAndUnload) {
+// Same window, but the outdated samples land in the open gorilla chunk, which the merge re-encodes.
+TEST_F(UnloadWindowFixture, MergeRewritingOpenChunkBetweenSnapshotAndUnloadPinsSeries) {
   // Arrange
   std::mt19937 rng(7);
   for (uint32_t i = 0; i < 100; ++i) {
@@ -162,6 +164,8 @@ TEST_F(UnloadWindowFixture, MergeDoesNotRewriteOpenChunkBetweenSnapshotAndUnload
   unloader_.unload();
 
   // Assert
+  EXPECT_TRUE(storage_.pinned_series_bitmap.is_set(0));
+  EXPECT_FALSE(storage_.unloaded_series_bitmap.is_set(0));
   load_all(snapshots, snapshots.size());
   expect_matches_reference();
 }
@@ -194,46 +198,44 @@ TEST_F(UnloadWindowFixture, AppendsAndFinalizationBetweenSnapshotAndUnload) {
   expect_matches_reference();
 }
 
-// A query in the window that is loaded back before unload(): the Loader reads only the snapshots indexed so far,
-// clears the mark and may merge, so unload() must leave the series alone.
-TEST_F(UnloadWindowFixture, SeriesLoadedBackBeforeUnloadIsNotTrimmed) {
-  // Arrange
-  for (uint32_t i = 0; i < 100; ++i) {
-    encode(0, (i + 1) * kStep, static_cast<double>(i) * 1.5);
+// A query in the window pins the series. Its load is a no-op, whether it comes before or after unload(), since the series
+// is not unloaded yet; the merge in the window may then rewrite it, so unload() must leave it alone.
+TEST_F(UnloadWindowFixture, SeriesQueriedInWindowIsNotTrimmed) {
+  for (const bool load_before_unload : {true, false}) {
+    SCOPED_TRACE(load_before_unload ? "load before unload" : "load after unload");
+    // Arrange
+    Storage storage;
+    series_data::Encoder<> encoder{storage};
+    OutdatedChunkMerger<series_data::Encoder<>> merger{encoder};
+    Unloader<> unloader{storage};
+    std::deque<Snapshot> snapshots(1);
+    for (uint32_t i = 0; i < 100; ++i) {
+      encoder.encode(0, (i + 1) * kStep, static_cast<double>(i) * 1.5);
+    }
+    const auto expected = decode_series(storage, 0);
+    const auto load = [&](size_t indexed_count) {
+      Loader loader(storage, std::vector<uint32_t>{0}, 1);
+      for (size_t i = 0; i < indexed_count; ++i) {
+        loader.load_next(snapshots[i].span<uint8_t>());
+      }
+      loader.load_finalize();
+    };
+
+    // Act
+    unloader.create_snapshot(snapshots.back());
+    storage.pinned_series_bitmap.set(0);
+    if (load_before_unload) {
+      load(0);
+      unloader.unload();
+    } else {
+      unloader.unload();
+      load(1);
+    }
+
+    // Assert
+    EXPECT_FALSE(storage.unloaded_series_bitmap.is_set(0));
+    EXPECT_EQ(expected, decode_series(storage, 0));
   }
-  std::deque<Snapshot> snapshots(1);
-
-  // Act
-  unloader_.create_snapshot(snapshots.back());
-  storage_.queried_series_bitmap.set(0);
-  load({0}, snapshots, 0);
-  encode(0, 50 * kStep + 1, -1.0);
-  merge();
-  unloader_.unload();
-
-  // Assert
-  EXPECT_FALSE(storage_.unloaded_series_bitmap.is_set(0));
-  expect_matches_reference();
-}
-
-// A query in the window whose load comes after unload(): the snapshot is indexed by then and the load reads it, so the
-// series must be trimmed, or its bytes would come back twice.
-TEST_F(UnloadWindowFixture, SeriesQueriedButNotLoadedBeforeUnloadIsTrimmed) {
-  // Arrange
-  for (uint32_t i = 0; i < 100; ++i) {
-    encode(0, (i + 1) * kStep, static_cast<double>(i) * 1.5);
-  }
-  std::deque<Snapshot> snapshots(1);
-
-  // Act
-  unloader_.create_snapshot(snapshots.back());
-  storage_.queried_series_bitmap.set(0);
-  unloader_.unload();
-
-  // Assert
-  EXPECT_TRUE(storage_.unloaded_series_bitmap.is_set(0));
-  load({0}, snapshots, 1);
-  expect_matches_reference();
 }
 
 // Same two orders for a series that an earlier cycle has unloaded already.
@@ -259,7 +261,7 @@ TEST_F(UnloadWindowFixture, PreviouslyUnloadedSeriesQueriedInWindow) {
     }
     // Act
     unloader.create_snapshot(snapshots.emplace_back());
-    storage.queried_series_bitmap.set(0);
+    storage.pinned_series_bitmap.set(0);
     const auto load = [&](size_t indexed_count) {
       Loader loader(storage, std::vector<uint32_t>{0}, 1);
       for (size_t i = 0; i < indexed_count; ++i) {
@@ -283,7 +285,7 @@ TEST_F(UnloadWindowFixture, PreviouslyUnloadedSeriesQueriedInWindow) {
 
 // Randomized: hours of 15s scrapes over many series, outdated samples, periodic merges, unload cycles whose snapshot
 // and unload are a few scrapes and merges apart, and queries that load a few series back, sometimes inside the window.
-// As in production, indexed snapshots are never dropped: a queried series is not selected again, so its old snapshot
+// As in production, indexed snapshots are never dropped: a pinned series is not selected again, so its old snapshot
 // bytes are never read twice.
 TEST_F(UnloadWindowFixture, RandomizedUnloadWindow) {
   // Arrange
@@ -325,7 +327,7 @@ TEST_F(UnloadWindowFixture, RandomizedUnloadWindow) {
       std::vector<uint32_t> queried;
       for (uint32_t i = 0; i < 8; ++i) {
         const uint32_t ls_id = rng() % kSeries;
-        storage_.queried_series_bitmap.set(ls_id);
+        storage_.pinned_series_bitmap.set(ls_id);
         queried.push_back(ls_id);
       }
       std::ranges::sort(queried);

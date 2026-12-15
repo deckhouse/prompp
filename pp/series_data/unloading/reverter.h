@@ -29,7 +29,7 @@ class LoadReverter {
 
   void revert() noexcept {
     for (const auto& meta : source_sizes_) {
-      if (!storage_.queried_series_bitmap.is_set(meta.ls_id)) {
+      if (!storage_.pinned_series_bitmap.is_set(meta.ls_id)) {
         revert_chunk(meta);
       }
     }
