@@ -96,3 +96,65 @@ load 1m
 		})
 	}
 }
+
+func TestErrorsAndAnnotationsEquivalence(t *testing.T) {
+	// Arrange
+	// x{i="1"} and x{i="2"}, a and b have samples in far apart parts of the range.
+	storage := promqltest.LoadedStorage(t, `
+load 1m
+	x{i="1"} 0+1x100 _x500
+	x{i="2"} _x500 0+1x100
+	a{i="1"} 1x100 _x500
+	b{i="1"} _x500 1x100
+	y{i="1"} 0+1x600
+	y{i="2"} 0+2x600
+	c 1x100 _x400 2x100
+`)
+	t.Cleanup(func() { _ = storage.Close() })
+	inner := promqltest.NewTestEngine(t, false, 0, 1_000_000)
+	bounds := denseBounds()
+	engine := New(inner, func() []int64 { return bounds }, Options{})
+	engine.defaults.MergeFactor = 0
+	engine.defaults.MinBlocks = 0
+	start, end := time.Unix(0, 0), time.Unix(0, 0).Add(10*time.Hour)
+
+	for _, tc := range []struct {
+		query         string
+		expectedSplit bool
+	}{
+		{query: `label_replace(x, "i", "", "i", ".*")`},
+		{query: `-{__name__=~"a|b"}`},
+		{query: `rate({__name__=~"a|b"}[5m])`},
+		{query: `-sum by (__name__) ({__name__=~"a|b"})`},
+		{query: `rate(sum by (__name__) ({__name__=~"a|b"})[5m:])`},
+		{query: `-count_values("__name__", c)`},
+		{query: "sum(\n  rate(y[5m])\n)", expectedSplit: true},
+		{query: "op_top(1,\n  rate(y[5m])\n)", expectedSplit: true},
+		{query: "rate(y[5m] @ end())\n  + rate(y[5m])", expectedSplit: true},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			expected, err := inner.NewRangeQuery(context.Background(), storage, nil, tc.query, start, end, 30*time.Second)
+			require.NoError(t, err)
+			defer expected.Close()
+			actual, err := engine.NewRangeQuery(withHeader(context.Background()), storage, nil, tc.query, start, end, 30*time.Second)
+			require.NoError(t, err)
+			defer actual.Close()
+			_, isSplit := actual.(*splitQuery)
+
+			// Act
+			expectedRes := expected.Exec(context.Background())
+			actualRes := actual.Exec(context.Background())
+
+			// Assert
+			require.Equal(t, tc.expectedSplit, isSplit)
+			require.Equal(t, expectedRes.Err, actualRes.Err)
+			expectedWarnings, expectedInfos := expectedRes.Warnings.AsStrings(tc.query, 0, 0)
+			actualWarnings, actualInfos := actualRes.Warnings.AsStrings(tc.query, 0, 0)
+			require.ElementsMatch(t, expectedWarnings, actualWarnings)
+			require.ElementsMatch(t, expectedInfos, actualInfos)
+			if expectedRes.Err == nil {
+				require.Equal(t, expectedRes.Value.String(), actualRes.Value.String())
+			}
+		})
+	}
+}

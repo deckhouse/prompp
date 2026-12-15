@@ -51,15 +51,20 @@ type stubQuery struct {
 	qs         string
 	start, end int64
 	samples    *stats.QuerySamples
-	closed     atomic.Bool
+	timers     *stats.QueryTimers
+	closes     atomic.Int32
 	canceled   atomic.Bool
 }
 
 func (q *stubQuery) Exec(ctx context.Context) *promql.Result { return q.engine.exec(ctx, q) }
-func (q *stubQuery) Close()                                  { q.closed.Store(true) }
+func (q *stubQuery) Close()                                  { q.closes.Add(1) }
 func (*stubQuery) Statement() parser.Statement               { return nil }
 func (q *stubQuery) Stats() *stats.Statistics {
-	return &stats.Statistics{Timers: stats.NewQueryTimers(), Samples: q.samples}
+	timers := q.timers
+	if timers == nil {
+		timers = stats.NewQueryTimers()
+	}
+	return &stats.Statistics{Timers: timers, Samples: q.samples}
 }
 func (q *stubQuery) Cancel()        { q.canceled.Store(true) }
 func (q *stubQuery) String() string { return q.qs }
@@ -136,6 +141,10 @@ func TestEngineDoesNotSplit(t *testing.T) {
 		{name: "parse error", query: `rate(x[5m]`, start: 0, end: 12 * time.Hour},
 		{name: "matrix type", query: `x[5m]`, start: 0, end: 12 * time.Hour},
 		{name: "varying aggregation parameter", query: `topk(scalar(y), x)`, start: 0, end: 12 * time.Hour},
+		{name: "label_replace", query: `label_replace(x, "id", "", "id", ".*")`, start: 0, end: 12 * time.Hour},
+		{name: "name drop over many names", query: `rate({__name__=~"x|y"}[5m])`, start: 0, end: 12 * time.Hour},
+		{name: "only fixed selectors", query: `y @ end()`, start: 0, end: 12 * time.Hour},
+		{name: "only fixed range selectors", query: `rate(y[5m] @ 100) + max_over_time(x[1h:] @ end())`, start: 0, end: 12 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Arrange
@@ -289,9 +298,162 @@ func TestEngineCloseAndCancel(t *testing.T) {
 
 	// Assert
 	for _, sub := range inner.queries {
-		require.True(t, sub.canceled.Load())
-		require.True(t, sub.closed.Load())
+		// The inner engine sets the cancel function of a running query without a lock, so the
+		// split query cancels only its own context.
+		require.False(t, sub.canceled.Load())
+		require.Equal(t, int32(1), sub.closes.Load())
 	}
+}
+
+func TestEngineCancelStopsSubQueries(t *testing.T) {
+	// Arrange
+	var once sync.Once
+	started := make(chan struct{})
+	inner := &stubEngine{exec: func(ctx context.Context, _ *stubQuery) *promql.Result {
+		once.Do(func() { close(started) })
+		<-ctx.Done()
+		return &promql.Result{Err: promql.ErrQueryCanceled("expression evaluation")}
+	}}
+	engine := newStubSplitEngine(inner, 2, nil)
+	q := newRangeQuery(t, engine, `rate(x[5m])`)
+	go func() {
+		<-started
+		q.Cancel()
+	}()
+
+	// Act
+	res := q.Exec(context.Background())
+
+	// Assert
+	var errCanceled promql.ErrQueryCanceled
+	require.ErrorAs(t, res.Err, &errCanceled)
+}
+
+func TestEngineMergeClosesSubQueriesOnce(t *testing.T) {
+	// Arrange
+	inner := &stubEngine{exec: func(_ context.Context, q *stubQuery) *promql.Result {
+		return &promql.Result{Value: promql.Matrix{{
+			Metric: labels.FromStrings("s", "a"),
+			Floats: []promql.FPoint{{T: q.start, F: 1}},
+		}}}
+	}}
+	engine := newStubSplitEngine(inner, 4, nil)
+	q := newRangeQuery(t, engine, `rate(x[5m])`)
+
+	// Act
+	res := q.Exec(context.Background())
+	closedByMerge := make([]int32, 0, len(inner.queries))
+	for _, sub := range inner.queries {
+		closedByMerge = append(closedByMerge, sub.closes.Load())
+	}
+	q.Close()
+
+	// Assert
+	require.NoError(t, res.Err)
+	require.Len(t, res.Value.(promql.Matrix)[0].Floats, len(inner.queries))
+	for i, sub := range inner.queries {
+		require.Equal(t, int32(1), closedByMerge[i], "sub-query %d", i)
+		require.Equal(t, int32(1), sub.closes.Load(), "sub-query %d", i)
+	}
+}
+
+func TestEngineSharedTimeout(t *testing.T) {
+	// Arrange
+	const subQueryTime = 30 * time.Millisecond
+	inner := &stubEngine{exec: func(ctx context.Context, _ *stubQuery) *promql.Result {
+		select {
+		case <-time.After(subQueryTime):
+			return &promql.Result{Value: promql.Matrix{}}
+		case <-ctx.Done():
+			return &promql.Result{Err: promql.ErrQueryTimeout("expression evaluation")}
+		}
+	}}
+	bounds := everyBound(0, 10*24*time.Hour, 2*time.Hour)
+	// Each sub-query takes less than the timeout, all six of them in turn take more.
+	engine := New(inner, func() []int64 { return bounds }, Options{Timeout: 2 * subQueryTime})
+	engine.defaults.MergeFactor = 4
+	q := newRangeQuery(t, engine, `rate(x[5m])`)
+	q.(*splitQuery).limit = 1
+
+	// Act
+	started := time.Now()
+	res := q.Exec(context.Background())
+	elapsed := time.Since(started)
+
+	// Assert
+	var errTimeout promql.ErrQueryTimeout
+	require.ErrorAs(t, res.Err, &errTimeout)
+	require.Less(t, elapsed, 6*subQueryTime)
+}
+
+func TestEngineMaxSamples(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		maxSamples int
+		expectErr  bool
+	}{
+		// Each of the 6 sub-queries returns 10 samples.
+		{name: "under the limit", maxSamples: 60},
+		{name: "over the limit", maxSamples: 59, expectErr: true},
+		{name: "each sub-query under the limit", maxSamples: 11, expectErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			inner := &stubEngine{exec: func(_ context.Context, q *stubQuery) *promql.Result {
+				points := make([]promql.FPoint, 10)
+				for i := range points {
+					points[i] = promql.FPoint{T: q.start + int64(i), F: 1}
+				}
+				return &promql.Result{Value: promql.Matrix{{Metric: labels.FromStrings("s", "a"), Floats: points}}}
+			}}
+			bounds := everyBound(0, 10*24*time.Hour, 2*time.Hour)
+			engine := New(inner, func() []int64 { return bounds }, Options{MaxSamples: tc.maxSamples})
+			engine.defaults.MergeFactor = 4
+			q := newRangeQuery(t, engine, `rate(x[5m])`)
+			defer q.Close()
+
+			// Act
+			res := q.Exec(context.Background())
+
+			// Assert
+			if !tc.expectErr {
+				require.NoError(t, res.Err)
+				require.Len(t, res.Value.(promql.Matrix)[0].Floats, 60)
+				return
+			}
+			var errSamples promql.ErrTooManySamples
+			require.ErrorAs(t, res.Err, &errSamples)
+		})
+	}
+}
+
+func TestEngineStatsTimers(t *testing.T) {
+	// Arrange
+	inner := &stubEngine{exec: func(_ context.Context, q *stubQuery) *promql.Result {
+		qt := stats.NewQueryTimers()
+		qt.GetTimer(stats.ExecQueueTime).Add(time.Second)
+		qt.GetTimer(stats.QueryPreparationTime).Add(2 * time.Second)
+		qt.GetTimer(stats.InnerEvalTime).Add(3 * time.Second)
+		qt.GetTimer(stats.ResultSortTime).Add(4 * time.Second)
+		q.timers = qt
+		return &promql.Result{Value: promql.Matrix{}}
+	}}
+	engine := newStubSplitEngine(inner, 4, nil)
+	q := newRangeQuery(t, engine, `rate(x[5m])`)
+
+	// Act
+	res := q.Exec(context.Background())
+	st := q.Stats()
+
+	// Assert
+	require.NoError(t, res.Err)
+	n := float64(len(inner.queries))
+	require.InDelta(t, n*1, st.Timers.GetTimer(stats.ExecQueueTime).Duration(), 1e-6)
+	require.InDelta(t, n*2, st.Timers.GetTimer(stats.QueryPreparationTime).Duration(), 1e-6)
+	require.InDelta(t, n*3, st.Timers.GetTimer(stats.InnerEvalTime).Duration(), 1e-6)
+	require.GreaterOrEqual(t, st.Timers.GetTimer(stats.ResultSortTime).Duration(), n*4)
+	require.Positive(t, st.Timers.GetTimer(stats.ExecTotalTime).Duration())
+	require.Positive(t, st.Timers.GetTimer(stats.EvalTotalTime).Duration())
 }
 
 func TestEngineMergesResults(t *testing.T) {
@@ -393,7 +555,7 @@ func TestEngineSubQueryCreationError(t *testing.T) {
 	// Assert
 	require.ErrorIs(t, err, errCreate)
 	for _, sub := range inner.queries {
-		require.True(t, sub.closed.Load())
+		require.Equal(t, int32(1), sub.closes.Load())
 	}
 }
 

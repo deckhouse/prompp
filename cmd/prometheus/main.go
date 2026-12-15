@@ -1209,7 +1209,12 @@ func main() {
 	cfg.web.QueryEngine = queryEngine
 	// PP_CHANGES.md: split range queries by block bounds.
 	cfg.web.QueryRangeSplitBounds = blockBoundsFn
-	cfg.web.QueryRangeSplit = querysplit.Options{SeriesCount: adapter.HeadSeriesCount}
+	cfg.web.QueryRangeSplit = querysplit.Options{
+		SeriesCount:        adapter.HeadSeriesCount,
+		Timeout:            time.Duration(cfg.queryTimeout),
+		MaxSamples:         cfg.queryMaxSamples,
+		DelayedNameRemoval: cfg.promqlEnableDelayedNameRemoval,
+	}
 	cfg.web.ScrapeManager = scrapeManager
 	cfg.web.RuleManager = ruleManager
 	cfg.web.Notifier = notifierManager

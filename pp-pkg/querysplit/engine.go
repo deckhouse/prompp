@@ -44,6 +44,16 @@ type Options struct {
 	// LookbackDelta is the default lookback delta of the inner engine. It is used when the
 	// query options do not set a lookback delta.
 	LookbackDelta time.Duration
+	// Timeout is the query timeout of the inner engine. A split query obeys it as a whole: all
+	// sub-queries and the merge share one deadline. Zero means no timeout of the split query.
+	Timeout time.Duration
+	// MaxSamples is the maximum number of samples of one query of the inner engine. The results
+	// of the sub-queries that a split query keeps until the merge, and the merged result, are
+	// limited by it as a whole. Zero means no limit.
+	MaxSamples int
+	// DelayedNameRemoval is true when the inner engine drops the metric names at the last step
+	// of a query.
+	DelayedNameRemoval bool
 	// Registerer registers the split metrics. Nil disables the metrics.
 	Registerer prometheus.Registerer
 }
@@ -51,17 +61,35 @@ type Options struct {
 // SeriesCountFunc returns the number of head series that match the label matchers.
 type SeriesCountFunc func(ctx context.Context, matchers []*labels.Matcher) (int, error)
 
+// exprQueryEngine is an engine that creates a range query from a parsed expression. The nodes of
+// the expression keep their positions in the original query string, so the annotations of the
+// sub-queries point into the string of the request. [promql.Engine] implements it.
+type exprQueryEngine interface {
+	NewRangeQueryFromExpr(
+		ctx context.Context,
+		q storage.Queryable,
+		opts promql.QueryOpts,
+		qs string,
+		expr parser.Expr,
+		start, end time.Time,
+		interval time.Duration,
+	) (promql.Query, error)
+}
+
 // Engine is a [promql.QueryEngine] that splits range queries near the persisted block bounds.
 // It splits only the queries of the requests with [Header]. It runs the sub-queries concurrently
 // on the inner engine and merges their results. Instant queries go to the inner engine without
 // changes.
 type Engine struct {
-	inner         promql.QueryEngine
-	bounds        BoundsFunc
-	defaults      Settings
-	seriesCount   SeriesCountFunc
-	lookbackDelta time.Duration
-	metrics       *metrics
+	inner              promql.QueryEngine
+	bounds             BoundsFunc
+	defaults           Settings
+	seriesCount        SeriesCountFunc
+	lookbackDelta      time.Duration
+	timeout            time.Duration
+	maxSamples         int
+	delayedNameRemoval bool
+	metrics            *metrics
 }
 
 var _ promql.QueryEngine = (*Engine)(nil)
@@ -74,12 +102,15 @@ func New(inner promql.QueryEngine, bounds BoundsFunc, opts Options) *Engine {
 	}
 
 	return &Engine{
-		inner:         inner,
-		bounds:        bounds,
-		defaults:      defaultSettings,
-		seriesCount:   opts.SeriesCount,
-		lookbackDelta: lookbackDelta,
-		metrics:       newMetrics(opts.Registerer),
+		inner:              inner,
+		bounds:             bounds,
+		defaults:           defaultSettings,
+		seriesCount:        opts.SeriesCount,
+		lookbackDelta:      lookbackDelta,
+		timeout:            opts.Timeout,
+		maxSamples:         opts.MaxSamples,
+		delayedNameRemoval: opts.DelayedNameRemoval,
+		metrics:            newMetrics(opts.Registerer),
 	}
 }
 
@@ -115,27 +146,72 @@ func (e *Engine) NewRangeQuery(
 		return e.inner.NewRangeQuery(ctx, q, opts, qs, start, end, interval)
 	}
 
-	subQS := expr.String()
 	sq := &splitQuery{
-		qs:       qs,
-		stmt:     &parser.EvalStmt{Expr: expr, Start: start, End: end, Interval: interval},
-		ranges:   ranges,
-		subs:     make([]promql.Query, 0, len(ranges)),
-		modifier: modifier,
-		limit:    s.Parallelism,
+		qs:         qs,
+		stmt:       &parser.EvalStmt{Expr: expr, Start: start, End: end, Interval: interval},
+		ranges:     ranges,
+		subs:       make([]promql.Query, 0, len(ranges)),
+		modifier:   modifier,
+		limit:      s.Parallelism,
+		timeout:    e.timeout,
+		maxSamples: e.maxSamples,
 	}
 	for _, r := range ranges {
-		sub, err := e.inner.NewRangeQuery(ctx, q, opts, subQS, time.UnixMilli(r.start), time.UnixMilli(r.end), interval)
+		sub, err := e.newSubQuery(ctx, q, opts, qs, start, end, r, interval)
 		if err != nil {
 			sq.Close()
 			return nil, err
 		}
 
-		sq.subs = append(sq.subs, sub)
+		sq.subs = append(sq.subs, &subQuery{Query: sub})
 	}
 
 	e.metrics.split(len(ranges))
 	return sq, nil
+}
+
+// newSubQuery creates the sub-query of a split query for the sub-range r. Each sub-query gets its
+// own copy of the expression, because the inner engine changes it.
+func (e *Engine) newSubQuery(
+	ctx context.Context,
+	q storage.Queryable,
+	opts promql.QueryOpts,
+	qs string,
+	start, end time.Time,
+	r subRange,
+	interval time.Duration,
+) (promql.Query, error) {
+	subStart, subEnd := time.UnixMilli(r.start), time.UnixMilli(r.end)
+	expr, _, err := parseForSplit(qs, start.UnixMilli(), end.UnixMilli(), interval.Milliseconds())
+	if err != nil {
+		return nil, err
+	}
+
+	if inner, ok := e.inner.(exprQueryEngine); ok {
+		return inner.NewRangeQueryFromExpr(ctx, q, opts, qs, expr, subStart, subEnd, interval)
+	}
+
+	// The annotations of the sub-queries point into the printed expression here.
+	return e.inner.NewRangeQuery(ctx, q, opts, expr.String(), subStart, subEnd, interval)
+}
+
+// parseForSplit parses qs and rewrites it for the sub-queries of the range [start, end]. It takes
+// off a top-level op_top and returns it as the result modifier: op_top selects series by all
+// points of the range, so the merged result gets it. It replaces @ start() and @ end() with the
+// timestamps of the range.
+func parseForSplit(qs string, start, end, step int64) (parser.Expr, func(promql.Matrix) promql.Matrix, error) {
+	expr, err := parser.ParseExpr(qs)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	expr, modifier, err := promql.ExtractOptTop(expr, start, end, step)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	resolveStartEnd(expr, start, end)
+	return expr, modifier, nil
 }
 
 // settings returns the split settings of the request: the default settings with the settings from
@@ -186,7 +262,8 @@ func (e *Engine) plan(
 		return nil, nil, nil
 	}
 
-	expr, err := parser.ParseExpr(qs)
+	startMs, endMs, stepMs := start.UnixMilli(), end.UnixMilli(), interval.Milliseconds()
+	expr, modifier, err := parseForSplit(qs, startMs, endMs, stepMs)
 	if err != nil {
 		return nil, nil, nil
 	}
@@ -195,15 +272,7 @@ func (e *Engine) plan(
 		return nil, nil, nil
 	}
 
-	if hasVaryingAggregationParam(expr) {
-		return nil, nil, nil
-	}
-
-	startMs, endMs, stepMs := start.UnixMilli(), end.UnixMilli(), interval.Milliseconds()
-
-	// op_top selects series by all points of the range, so the merged result gets it.
-	expr, modifier, err := promql.ExtractOptTop(expr, startMs, endMs, stepMs)
-	if err != nil {
+	if hasVaryingAggregationParam(expr) || mayJoinSeries(expr, e.delayedNameRemoval) {
 		return nil, nil, nil
 	}
 
@@ -212,7 +281,13 @@ func (e *Engine) plan(
 		lookbackDelta = opts.LookbackDelta()
 	}
 
-	window := lookbackWindow(expr, lookbackDelta).Milliseconds()
+	w, moving := lookbackWindow(expr, lookbackDelta)
+	// All selectors read data around fixed times: each sub-query would read the same data.
+	if !moving {
+		return nil, nil, nil
+	}
+
+	window := w.Milliseconds()
 	bounds := e.bounds()
 	// A query over a few blocks gets little from the parallel run, but it pays for the
 	// extra index lookups of each sub-query.
@@ -225,6 +300,5 @@ func (e *Engine) plan(
 		return nil, nil, nil
 	}
 
-	resolveStartEnd(expr, startMs, endMs)
 	return ranges, expr, modifier
 }

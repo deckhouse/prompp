@@ -14,6 +14,7 @@ func TestLookbackWindow(t *testing.T) {
 		name     string
 		query    string
 		expected time.Duration
+		fixed    bool
 	}{
 		{name: "instant selector", query: `x`, expected: 5 * time.Minute},
 		{name: "range selector", query: `rate(x[10m])`, expected: 10 * time.Minute},
@@ -22,16 +23,19 @@ func TestLookbackWindow(t *testing.T) {
 		{name: "negative offset", query: `rate(x[5m] offset -1h)`, expected: 5 * time.Minute},
 		{name: "subquery offset", query: `max_over_time(x[1h:1m] offset 1d)`, expected: 25*time.Hour + 5*time.Minute},
 		{name: "@ modifier", query: `rate(x[5m]) + max_over_time(y[1d] @ 1700000000)`, expected: 5 * time.Minute},
-		{name: "@ end()", query: `x @ end()`, expected: 0},
-		{name: "@ on subquery", query: `max_over_time(x[1d:1m] @ start())`, expected: 0},
+		{name: "@ end()", query: `x @ end()`, expected: 0, fixed: true},
+		{name: "@ on subquery", query: `max_over_time(x[1d:1m] @ start())`, expected: 0, fixed: true},
+		{name: "fixed selector in a subquery", query: `max_over_time((x @ 100)[1h:1m])`, expected: time.Hour, fixed: true},
 		{name: "widest selector", query: `x + rate(y[1h])`, expected: time.Hour},
-		{name: "no selectors", query: `time()`, expected: 0},
+		{name: "no selectors", query: `time()`, expected: 0, fixed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expr, err := parser.ParseExpr(tc.query)
 			require.NoError(t, err)
 
-			require.Equal(t, tc.expected, lookbackWindow(expr, 5*time.Minute))
+			window, moving := lookbackWindow(expr, 5*time.Minute)
+			require.Equal(t, tc.expected, window)
+			require.Equal(t, !tc.fixed, moving)
 		})
 	}
 }
