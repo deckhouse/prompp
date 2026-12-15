@@ -73,7 +73,7 @@ class UnloadWindowFixture : public testing::Test {
 
   // What Shard.LoadAndQuerySeriesData does for the given series: a Loader over every indexed snapshot, in order.
   // Only the first indexed_count snapshots are indexed; the rest are still being written.
-  void load(std::vector<uint32_t> ls_ids, const std::deque<Snapshot>& snapshots, size_t indexed_count) {
+  void load(const std::vector<uint32_t>& ls_ids, const std::deque<Snapshot>& snapshots, size_t indexed_count) {
     Loader loader(storage_, ls_ids, ls_ids.size());
     for (size_t i = 0; i < indexed_count; ++i) {
       loader.load_next(snapshots[i].span<uint8_t>());
@@ -84,7 +84,7 @@ class UnloadWindowFixture : public testing::Test {
   void load_all(const std::deque<Snapshot>& snapshots, size_t indexed_count) {
     std::vector<uint32_t> ls_ids(storage_.open_chunks.size());
     std::iota(ls_ids.begin(), ls_ids.end(), 0);
-    load(std::move(ls_ids), snapshots, indexed_count);
+    load(ls_ids, snapshots, indexed_count);
   }
 
   void expect_matches_reference() {
@@ -330,7 +330,7 @@ TEST_F(UnloadWindowFixture, RandomizedUnloadWindow) {
       }
       std::ranges::sort(queried);
       queried.erase(std::ranges::unique(queried).begin(), queried.end());
-      load(std::move(queried), snapshots, snapshots.size() - (pending ? 1 : 0));
+      load(queried, snapshots, snapshots.size() - (pending ? 1 : 0));
     }
   }
 
