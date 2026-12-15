@@ -70,7 +70,28 @@ TEST_F(UnloaderFixture, DontUnloadQueriedSeries) {
   EXPECT_EQ(0U, storage_.unloaded_series_bitmap.popcount());
 }
 
-TEST_F(UnloaderFixture, DontUnloadQueriedSeriesAfterCreateSnapshot) {
+TEST_F(UnloaderFixture, CreateSnapshotMarksSelectedSeriesAsUnloaded) {
+  // Arrange
+  encoder_.encode(0, 1, 1.0);
+  encoder_.encode(0, 2, 2.0);
+  encoder_.encode(0, 3, 3.0);
+  encoder_.encode(1, 1, 1.0);
+
+  const auto& encoder_stream = storage_.get_asc_integer_stream<DataChunk::Type::kOpen>(storage_.open_chunks[0].encoder.external_index);
+  const uint32_t chunk_stream_size = encoder_stream.size_in_bits();
+
+  // Act
+  unloader_.create_snapshot(stream_);
+
+  // Assert
+  EXPECT_EQ(chunk_stream_size, encoder_stream.size_in_bits());
+  EXPECT_EQ(1U, storage_.unloaded_series_bitmap.popcount());
+  EXPECT_TRUE(storage_.unloaded_series_bitmap.is_set(0));
+}
+
+// The snapshot is indexed before unload(), so a series queried in between but not loaded back yet is trimmed anyway:
+// the pending load reads this snapshot, and an untrimmed stream would get its bytes twice.
+TEST_F(UnloaderFixture, UnloadQueriedSeriesStillMarkedAfterCreateSnapshot) {
   // Arrange
   encoder_.encode(0, 1, 1.0);
   encoder_.encode(0, 2, 2.0);
@@ -82,6 +103,27 @@ TEST_F(UnloaderFixture, DontUnloadQueriedSeriesAfterCreateSnapshot) {
   // Act
   unloader_.create_snapshot(stream_);
   storage_.queried_series_bitmap.set(0);
+  unloader_.unload();
+
+  // Assert
+  EXPECT_EQ(chunk_stream_size % 8, encoder_stream.size_in_bits());
+  EXPECT_TRUE(storage_.unloaded_series_bitmap.is_set(0));
+}
+
+// A cleared mark means the Loader brought the series back after create_snapshot; unload() leaves it alone.
+TEST_F(UnloaderFixture, DontUnloadSeriesLoadedBackAfterCreateSnapshot) {
+  // Arrange
+  encoder_.encode(0, 1, 1.0);
+  encoder_.encode(0, 2, 2.0);
+  encoder_.encode(0, 3, 3.0);
+
+  const auto& encoder_stream = storage_.get_asc_integer_stream<DataChunk::Type::kOpen>(storage_.open_chunks[0].encoder.external_index);
+  const uint32_t chunk_stream_size = encoder_stream.size_in_bits();
+
+  // Act
+  unloader_.create_snapshot(stream_);
+  storage_.queried_series_bitmap.set(0);
+  storage_.unloaded_series_bitmap.reset(0);
   unloader_.unload();
 
   // Assert

@@ -30,6 +30,11 @@ class Encoder {
       if (storage_.queried_series_bitmap.size() <= ls_id) {
         storage_.queried_series_bitmap.resize(ls_id + 1);
       }
+
+      // Unloader::create_snapshot marks series with set_atomic under a shared lock, so the bitmap must never grow there.
+      if (storage_.unloaded_series_bitmap.size() <= ls_id) {
+        storage_.unloaded_series_bitmap.resize(ls_id + 1);
+      }
     }
 
     encode(ls_id, timestamp, value, storage_.open_chunks[ls_id]);

@@ -73,6 +73,10 @@ class GenericBitset {
 
   [[nodiscard]] PROMPP(inline) bool is_set(uint32_t v) const noexcept { return v < size() && (data_[v >> 6] & (1ull << (v & 0x3F))) != 0; }
 
+  [[nodiscard]] PROMPP(inline) bool is_set_atomic(uint32_t v) const noexcept {
+    return v < size() && (std::atomic_ref{const_cast<uint64_t&>(data_[v >> 6])}.load(std::memory_order_relaxed) & (1ull << (v & 0x3F))) != 0;
+  }
+
   PROMPP(inline) void set(uint32_t v) noexcept {
     if (v >= size()) [[unlikely]] {
       resize(v + 1);
