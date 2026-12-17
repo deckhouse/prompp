@@ -753,8 +753,12 @@ func (h *Handler) Run(ctx context.Context, listeners []net.Listener, webConfig s
 	}
 	av1 := route.New().
 		WithInstrumentation(h.metrics.instrumentHandlerWithPrefix("/api/v1")).
-		WithInstrumentation(setPathWithPrefix(apiPath + "/v1")).
-		WithInstrumentation(querysplit.Instrument) // PP_CHANGES.md: split range queries by block bounds
+		WithInstrumentation(setPathWithPrefix(apiPath + "/v1"))
+	// PP_CHANGES.md: split range queries by block bounds. The header is read only when the split
+	// is enabled.
+	if h.options.QueryRangeSplitBounds != nil {
+		av1 = av1.WithInstrumentation(querysplit.Instrument)
+	}
 	h.apiV1.Register(av1)
 
 	mux.Handle(apiPath+"/v1/", http.StripPrefix(apiPath+"/v1", av1))

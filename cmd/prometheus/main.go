@@ -183,6 +183,7 @@ type flagConfig struct {
 	UseBlockManagerStorage  bool
 
 	labelReplaceCacheSize      int
+	queryRangeSplitEnabled     bool
 	labelReplaceRegexCacheSize int
 
 	featureList   []string
@@ -298,6 +299,11 @@ func (c *flagConfig) DisableBlockManagerStorage() {
 // EnableNewUI serves the Mantine-based web UI instead of the old React app.
 func (c *flagConfig) EnableNewUI() {
 	c.web.UseOldUI = false
+}
+
+// EnableQueryRangeSplit allows the X-PromPP-Query-Split request header to split range queries.
+func (c *flagConfig) EnableQueryRangeSplit() {
+	c.queryRangeSplitEnabled = true
 }
 
 // SetLabelReplaceCacheSize sets the capacity of the label_replace result cache.
@@ -1207,8 +1213,11 @@ func main() {
 	cfg.web.Storage = fanoutStorage
 	cfg.web.ExemplarStorage = localStorage
 	cfg.web.QueryEngine = queryEngine
-	// PP_CHANGES.md: split range queries by block bounds.
-	cfg.web.QueryRangeSplitBounds = blockBoundsFn
+	// PP_CHANGES.md: split range queries by block bounds. Without the feature flag the bounds
+	// stay nil, and the server ignores the split header.
+	if cfg.queryRangeSplitEnabled {
+		cfg.web.QueryRangeSplitBounds = blockBoundsFn
+	}
 	cfg.web.QueryRangeSplit = querysplit.Options{
 		SeriesCount:        adapter.HeadSeriesCount,
 		Timeout:            time.Duration(cfg.queryTimeout),

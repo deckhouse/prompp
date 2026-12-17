@@ -207,6 +207,9 @@ func (noopFlagConfig) DisableBlockManagerStorage() {}
 // EnableNewUI implements FlagConfig.
 func (noopFlagConfig) EnableNewUI() {}
 
+// EnableQueryRangeSplit implements FlagConfig.
+func (noopFlagConfig) EnableQueryRangeSplit() {}
+
 // SetLabelReplaceCacheSize implements FlagConfig.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}
 

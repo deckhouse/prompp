@@ -128,6 +128,7 @@ load 1m
 		{query: `-sum by (__name__) ({__name__=~"a|b"})`},
 		{query: `rate(sum by (__name__) ({__name__=~"a|b"})[5m:])`},
 		{query: `-count_values("__name__", c)`},
+		{query: `-(y * on (i) group_left (__name__) {__name__=~"a|b"})`},
 		{query: "sum(\n  rate(y[5m])\n)", expectedSplit: true},
 		{query: "op_top(1,\n  rate(y[5m])\n)", expectedSplit: true},
 		{query: "rate(y[5m] @ end())\n  + rate(y[5m])", expectedSplit: true},

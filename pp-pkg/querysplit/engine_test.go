@@ -267,6 +267,28 @@ func TestEngineFirstErrorCancelsOtherSubQueries(t *testing.T) {
 	require.Equal(t, errLimit, res.Err)
 }
 
+func TestEngineSubQueryPanicGoesToCaller(t *testing.T) {
+	// Arrange
+	var canceled atomic.Int32
+	inner := &stubEngine{exec: func(ctx context.Context, q *stubQuery) *promql.Result {
+		if q.start == 0 {
+			panic("boom")
+		}
+		<-ctx.Done()
+		canceled.Add(1)
+		return &promql.Result{Err: promql.ErrQueryCanceled("expression evaluation")}
+	}}
+	engine := newStubSplitEngine(inner, 6, nil)
+	q := newRangeQuery(t, engine, `rate(x[5m])`)
+
+	// Act
+	exec := func() { q.Exec(context.Background()) }
+
+	// Assert
+	require.Panics(t, exec)
+	require.Equal(t, int32(5), canceled.Load())
+}
+
 func TestEngineTimeoutStopsSubQueries(t *testing.T) {
 	// Arrange
 	inner := &stubEngine{exec: func(ctx context.Context, _ *stubQuery) *promql.Result {

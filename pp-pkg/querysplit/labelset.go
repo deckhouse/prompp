@@ -1,6 +1,8 @@
 package querysplit
 
 import (
+	"slices"
+
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 )
@@ -219,6 +221,14 @@ func (a *nameAnalyzer) binary(n *parser.BinaryExpr) nameSet {
 		return lhs.union(rhs)
 
 	default:
+		// group_left(__name__) and group_right(__name__) copy the metric name of the "one" side
+		// to the output series.
+		if m := n.VectorMatching; m != nil && slices.Contains(m.Include, labels.MetricName) {
+			if m.Card == parser.CardManyToOne {
+				return rhs
+			}
+			return lhs
+		}
 		return oneName("")
 	}
 }

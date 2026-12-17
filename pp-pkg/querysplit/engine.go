@@ -222,7 +222,9 @@ func (e *Engine) settings(ctx context.Context) Settings {
 		return Settings{}
 	}
 
-	return e.defaults.overlay(h)
+	s := e.defaults.overlay(h)
+	s.Parallelism = min(s.Parallelism, MaxParallelism)
+	return s
 }
 
 // enoughSeries reports whether the selectors of expr match at least minSeries head series. A query

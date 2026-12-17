@@ -3,8 +3,11 @@ package querysplit
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -18,6 +21,9 @@ import (
 
 // env is the environment of the query errors, as in the errors of [promql.Engine].
 const env = "query execution"
+
+// errSubQueryPanic stops the other sub-queries after a panic in a sub-query.
+var errSubQueryPanic = errors.New("panic in a sub-query")
 
 // subStageTimers are the stages of query execution that each sub-query passes. The split query
 // reports their sums over the sub-queries.
@@ -71,8 +77,19 @@ func (q *splitQuery) Exec(ctx context.Context) *promql.Result {
 	m := newMerger(q.subs, q.maxSamples)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(q.limit)
+	var subPanic atomic.Pointer[string]
 	for i, sub := range q.subs {
-		g.Go(func() error {
+		g.Go(func() (err error) {
+			// A panic in this goroutine would stop the process. Stop the other sub-queries and
+			// keep the panic for the goroutine of Exec.
+			defer func() {
+				if p := recover(); p != nil {
+					msg := fmt.Sprintf("%v\n\n%s", p, debug.Stack())
+					subPanic.CompareAndSwap(nil, &msg)
+					err = errSubQueryPanic
+				}
+			}()
+
 			// A sub-query checks the context itself and returns the engine error for it.
 			res := sub.Exec(gctx)
 			if res.Err != nil {
@@ -86,6 +103,12 @@ func (q *splitQuery) Exec(ctx context.Context) *promql.Result {
 	err := g.Wait()
 	q.evalTime = time.Since(evalStart)
 	q.mergeTime = m.time
+
+	// The unsplit query panics in the goroutine of the caller, where the HTTP server handles it.
+	// Do the same.
+	if msg := subPanic.Load(); msg != nil {
+		panic(*msg)
+	}
 
 	if err != nil {
 		return &promql.Result{Err: err, Warnings: m.warnings}

@@ -99,6 +99,7 @@ func TestEngineHeaderSettings(t *testing.T) {
 		{name: "no header"},
 		{name: "empty header", header: &Settings{}, expectedSplit: true, expectedParallelism: DefaultParallelism},
 		{name: "header with parallelism", header: &Settings{Parallelism: 2}, expectedSplit: true, expectedParallelism: 2},
+		{name: "header with too large parallelism", header: &Settings{Parallelism: 1000}, expectedSplit: true, expectedParallelism: MaxParallelism},
 		{name: "header turns the split off", header: &Settings{Parallelism: 1}},
 		{name: "header with few blocks", header: &Settings{MinBlocks: 20}},
 	} {
