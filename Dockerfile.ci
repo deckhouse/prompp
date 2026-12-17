@@ -73,6 +73,3 @@ RUN go install github.com/prometheus/promu@latest
 # goyacc for generating promql/parser (make test, make build)
 ARG GOYACC_VERSION=v0.6.0
 RUN go install golang.org/x/tools/cmd/goyacc@${GOYACC_VERSION}
-
-# minio for getting perf test data
-RUN wget -O /usr/local/bin/mcli "https://dl.min.io/client/mc/release/linux-${GO_ARCH}/mc" && chmod +x /usr/local/bin/mcli
