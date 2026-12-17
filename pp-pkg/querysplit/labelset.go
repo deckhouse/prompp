@@ -222,8 +222,8 @@ func (a *nameAnalyzer) binary(n *parser.BinaryExpr) nameSet {
 
 	default:
 		// group_left(__name__) and group_right(__name__) copy the metric name of the "one" side
-		// to the output series.
-		if m := n.VectorMatching; m != nil && slices.Contains(m.Include, labels.MetricName) {
+		// to the output series. A comparison with bool drops the name after that.
+		if m := n.VectorMatching; m != nil && !n.ReturnBool && slices.Contains(m.Include, labels.MetricName) {
 			if m.Card == parser.CardManyToOne {
 				return rhs
 			}

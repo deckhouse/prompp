@@ -21,8 +21,8 @@ const DefaultParallelism = 4
 
 // MaxParallelism is the maximum number of sub-queries of one query that run at the same time. A
 // larger value from Header is lowered to it. Each running sub-query takes a slot of the query
-// concurrency limit of the engine (--query.max-concurrency, 20 by default), so one request must
-// not take all of them.
+// concurrency limit of the engine (--query.max-concurrency, 20 by default), so with the default
+// limit one request does not take all of them.
 const MaxParallelism = 16
 
 // Settings are the split settings of one query. A zero field takes the default value.

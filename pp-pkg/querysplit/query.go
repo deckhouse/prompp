@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"runtime/debug"
 	"sort"
 	"sync"
@@ -24,6 +25,23 @@ const env = "query execution"
 
 // errSubQueryPanic stops the other sub-queries after a panic in a sub-query.
 var errSubQueryPanic = errors.New("panic in a sub-query")
+
+// subQueryPanic is the value of a panic in a sub-query goroutine with the stack of that goroutine.
+type subQueryPanic struct {
+	value any
+	stack []byte
+}
+
+// Error implements error.
+func (p *subQueryPanic) Error() string {
+	return fmt.Sprintf("panic in a sub-query: %v\n\n%s", p.value, p.stack)
+}
+
+// Unwrap returns the panic value if it is an error.
+func (p *subQueryPanic) Unwrap() error {
+	err, _ := p.value.(error)
+	return err
+}
 
 // subStageTimers are the stages of query execution that each sub-query passes. The split query
 // reports their sums over the sub-queries.
@@ -77,15 +95,14 @@ func (q *splitQuery) Exec(ctx context.Context) *promql.Result {
 	m := newMerger(q.subs, q.maxSamples)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(q.limit)
-	var subPanic atomic.Pointer[string]
+	var subPanic atomic.Pointer[subQueryPanic]
 	for i, sub := range q.subs {
 		g.Go(func() (err error) {
 			// A panic in this goroutine would stop the process. Stop the other sub-queries and
 			// keep the panic for the goroutine of Exec.
 			defer func() {
 				if p := recover(); p != nil {
-					msg := fmt.Sprintf("%v\n\n%s", p, debug.Stack())
-					subPanic.CompareAndSwap(nil, &msg)
+					subPanic.CompareAndSwap(nil, &subQueryPanic{value: p, stack: debug.Stack()})
 					err = errSubQueryPanic
 				}
 			}()
@@ -106,8 +123,12 @@ func (q *splitQuery) Exec(ctx context.Context) *promql.Result {
 
 	// The unsplit query panics in the goroutine of the caller, where the HTTP server handles it.
 	// Do the same.
-	if msg := subPanic.Load(); msg != nil {
-		panic(*msg)
+	if p := subPanic.Load(); p != nil {
+		// net/http handles this value in a special way, so keep it as it is.
+		if p.value == http.ErrAbortHandler { //nolint:errorlint // the panic value is compared, as in net/http
+			panic(p.value)
+		}
+		panic(p)
 	}
 
 	if err != nil {
@@ -243,8 +264,8 @@ func newMerger(subs []promql.Query, maxSamples int) *merger {
 // addWarnings adds the warnings of a failed sub-query.
 func (m *merger) addWarnings(warnings annotations.Annotations) {
 	m.mtx.Lock()
+	defer m.mtx.Unlock()
 	m.warnings.Merge(warnings)
-	m.mtx.Unlock()
 }
 
 // add adds the result of the sub-query i and merges the results that are ready. It returns an
