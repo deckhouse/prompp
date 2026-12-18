@@ -23,7 +23,7 @@ func (ng *Engine) NewRangeQueryFromExpr(
 	start, end time.Time,
 	interval time.Duration,
 ) (Query, error) {
-	pExpr, qry := ng.newQuery(q, qs, opts, start, end, interval)
+	stmt, qry := ng.newQuery(q, qs, opts, start, end, interval)
 	finishQueue, err := ng.queueActive(ctx, qry)
 	if err != nil {
 		return nil, err
@@ -35,8 +35,13 @@ func (ng *Engine) NewRangeQueryFromExpr(
 	if expr.Type() != parser.ValueTypeVector && expr.Type() != parser.ValueTypeScalar {
 		return nil, fmt.Errorf("invalid expression type %q for range query, must be Scalar or instant Vector", parser.DocumentedType(expr.Type()))
 	}
-	*pExpr = PreprocessExpr(expr, start, end)
-	*pExpr, qry.resultModifier, err = ExtractOptTop(*pExpr, start.UnixMilli(), end.UnixMilli(), interval.Milliseconds())
+	stmt.Expr = PreprocessExpr(expr, start, end)
+	stmt.Expr, qry.resultModifier, err = ExtractOptTop(
+		stmt.Expr,
+		start.UnixMilli(),
+		end.UnixMilli(),
+		interval.Milliseconds(),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract op function: %w", err)
 	}
