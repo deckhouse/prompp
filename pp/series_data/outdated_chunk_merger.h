@@ -38,6 +38,9 @@ class OutdatedChunkMerger {
   }
 
   void merge(uint32_t ls_id, const OutdatedChunk& chunk) {
+    // The merge moves chunks and rewrites streams that an unload snapshot taken earlier may refer to, see Unloader.
+    encoder_.storage().pinned_series_bitmap.set(ls_id);
+
     auto decoded_samples = decode_samples(chunk);
 
     SamplesSpan samples{decoded_samples.begin(), decoded_samples.end()};
@@ -65,15 +68,15 @@ class OutdatedChunkMerger {
 
     EncodeIterator(Encoder& encoder, chunk::DataChunk& chunk, uint32_t ls_id) : encoder_(&encoder), chunk_(&chunk), ls_id_(ls_id) {}
 
-    [[nodiscard]] PROMPP_ALWAYS_INLINE EncodeIterator& operator*() noexcept { return *this; }
-    [[nodiscard]] PROMPP_ALWAYS_INLINE EncodeIterator& operator=(const encoder::Sample& sample) noexcept {
+    [[nodiscard]] PROMPP(inline) EncodeIterator& operator*() noexcept { return *this; }
+    [[nodiscard]] PROMPP(inline) EncodeIterator& operator=(const encoder::Sample& sample) noexcept {
       encoder_->encode(ls_id_, sample.timestamp, sample.value, *chunk_);
       return *this;
     }
-    [[nodiscard]] PROMPP_ALWAYS_INLINE EncodeIterator& operator++() noexcept { return *this; }
-    [[nodiscard]] PROMPP_ALWAYS_INLINE EncodeIterator operator++(int) noexcept { return *this; }
+    [[nodiscard]] PROMPP(inline) EncodeIterator& operator++() noexcept { return *this; }
+    [[nodiscard]] PROMPP(inline) EncodeIterator operator++(int) noexcept { return *this; }
 
-    [[nodiscard]] PROMPP_ALWAYS_INLINE bool operator==(const IteratorSentinel&) const noexcept { return false; }
+    [[nodiscard]] PROMPP(inline) bool operator==(const IteratorSentinel&) const noexcept { return false; }
 
    private:
     Encoder* encoder_;
@@ -94,19 +97,19 @@ class OutdatedChunkMerger {
 
     const encoder::Sample& operator*() const noexcept { return **iterator_; }
 
-    PROMPP_ALWAYS_INLINE OutdatedSampleIterator& operator++() noexcept {
+    PROMPP(inline) OutdatedSampleIterator& operator++() noexcept {
       skip_non_unique_samples();
       ++*iterator_;
       return *this;
     }
 
-    PROMPP_ALWAYS_INLINE OutdatedSampleIterator operator++(int) noexcept {
+    PROMPP(inline) OutdatedSampleIterator operator++(int) noexcept {
       auto result = *this;
       this->operator++();
       return result;
     }
 
-    [[nodiscard]] PROMPP_ALWAYS_INLINE bool operator==(const IteratorSentinel&) const noexcept {
+    [[nodiscard]] PROMPP(inline) bool operator==(const IteratorSentinel&) const noexcept {
       return *iterator_ == end_ || (*iterator_)->timestamp >= max_timestamp_;
     }
 

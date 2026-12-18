@@ -58,6 +58,25 @@ func FuzzDecodeFrame(f *testing.F) {
 		f.Add(frame)
 	}
 
+	f.Add([]byte(""))
+	f.Add([]byte("x"))
+	f.Add([]byte("\x03"))
+	f.Add([]byte("\xf8"))
+	f.Add([]byte("\x03000000000000000000000"))
+	f.Add([]byte("\x030000000000000000\x0400000000"))
+	f.Add([]byte("\x03"))
+	f.Add([]byte("\xf8"))
+	f.Add([]byte(""))
+	f.Add([]byte("x"))
+	f.Add([]byte("\x03"))
+	f.Add([]byte("\xf8"))
+	f.Add([]byte(""))
+	f.Add([]byte("x"))
+	f.Add([]byte("\x03"))
+	f.Add([]byte("\xf8"))
+	f.Add([]byte(""))
+	f.Add([]byte("x"))
+
 	f.Fuzz(func(t *testing.T, data []byte) {
 		n, err := decodeFrame(data, &SerializedRecord{})
 		if n > len(data) {

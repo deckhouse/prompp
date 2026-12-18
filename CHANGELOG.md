@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.8.20 / 2026-11-26
+
+### Fixes
+1. **PromQL selectors with `offset` or `@` use the correct time range.** Queries against the head use each selector's own range, preventing empty results when a query combines selectors evaluated at different times (#594).
+2. **Truncated Prometheus and OpenMetrics scrape responses are parsed safely.** The parser stops at the end of the response buffer. A final Prometheus sample or OpenMetrics end marker is still accepted without a trailing newline (#596).
+3. **Scrape parsing clears stale data after invalid UTF-8 and keeps metadata available while it is read.** A reused parser discards the previous response on an encoding error, and garbage collection no longer frees the parser while its metadata is in use (#595).
+4. **Negative `__sample_limit__` overrides preserve the configured scrape limit.** A negative label value is ignored so the limit configured for the scrape job still applies (#593).
+5. **Numeric sample encoding handles extreme values safely.** The encoder checks the range before narrowing a value or calculating an integer delta, avoiding out-of-range conversions and integer overflow (#591).
+6. **Go dependency security updates.** Updated OpenTelemetry Go core, SDK and trace to v1.47.0 (#609, #610) and Gorilla WebSocket to v1.5.4-0.20240701034025-d67f41855da4 (GO-2026-6278). The two AWS S3 Crypto SDK advisories (GO-2022-0646 and GO-2022-0635) remain covered by the existing VEX exclusions because the affected package is absent from the shipped binaries.
+7. **Web UI dependency security update.** Updated i18next to 26.3.4 to address GHSA-6jcc-5g8w-32mx. The production npm audit reports no known vulnerabilities.
+
+### Performance
+1. **Head queries skip sorting when the caller does not require ordered series.** PromQL can read matching series directly from each shard without sorting or merging them by label. Callers that request sorted results still receive them (#600).
+
+## v0.8.19 / 2026-11-12
+
+### Fixes
+1. **Heads with distant timestamp outliers no longer exhaust memory when written to disk.** Block writers are created only for intervals that contain samples, and block files are opened only when needed. Blocks starting too far in the future are skipped by default to prevent them from pushing valid history out of retention; `prompptool` can preserve them with `--keep-future-samples` (#584).
+2. **Remote read preserves chunk contents and respects response frame limits.** Returned chunks remain valid after the iterator advances or is reused, and remote-read clients now apply the configured `chunked_read_limit` (#583).
+3. **Concurrent queries keep a consistent series order during index rebuilds.** Rebuilding the sorting index no longer changes the data retained by an ongoing query, including when the rebuilt index becomes empty (#587).
+4. **Go updated to 1.26.11.** Both the CI image and the werf build include the fix for GO-2026-6859, an HTTP/1 server crash caused by a header race involving `MaxBytesReader`.
+5. **Dependency security updates.** Updated `github.com/klauspost/compress` to v1.20.2 (#581), `golang.org/x/crypto` to v0.59.0 with compatible `golang.org/x/*` dependencies, and the web UI packages `sanitize-html` to 2.18.1 (#576) and `follow-redirects` to 1.16.3. The production npm audit reports no known vulnerabilities. The AWS S3 Crypto advisories GO-2022-0646 and GO-2022-0635 remain inapplicable: Prom++ uses the AWS SDK only for service discovery, and its VEX records this exclusion.
+
+### Enhancements
+1. **Head catalog recovery and format migration are safer.** Damaged v3 records can be recovered without discarding healthy heads, unavailable head metadata is retained for recovery at the next startup, and compaction and migration preserve a durable catalog snapshot. Remote write skips heads without WAL shards (#554).
+2. **A slow Alertmanager no longer delays notifications to healthy instances.** Each Alertmanager has its own queue and send loop; unchanged configurations retain their queues across reloads. `prometheus_notifications_dropped_total` and `prometheus_notifications_queue_length` now have an `alertmanager` label, and `prometheus_notifications_successfully_sent_total` is exported (#572).
+
 ## v0.8.18 / 2026-10-30
 
 ### Fixes

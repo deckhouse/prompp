@@ -151,12 +151,12 @@ func (ds *DataStorage) CreateRevertableLoader(
 	return ds.dataStorage.CreateRevertableLoader(lss, lsIDBatchSize)
 }
 
-// GetQueriedSeriesBitset gets the queried series bitset memory.
-func (ds *DataStorage) GetQueriedSeriesBitset() []byte {
-	return ds.dataStorage.GetQueriedSeriesBitset()
+// GetPinnedSeriesBitset gets the pinned series bitset memory.
+func (ds *DataStorage) GetPinnedSeriesBitset() []byte {
+	return ds.dataStorage.GetPinnedSeriesBitset()
 }
 
-// SetQueriedSeriesBitset sets the queried series bitset.
-func (ds *DataStorage) SetQueriedSeriesBitset(bitset []byte) bool {
-	return ds.dataStorage.SetQueriedSeriesBitset(bitset)
+// SetPinnedSeriesBitset sets the pinned series bitset.
+func (ds *DataStorage) SetPinnedSeriesBitset(bitset []byte) bool {
+	return ds.dataStorage.SetPinnedSeriesBitset(bitset)
 }

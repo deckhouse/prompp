@@ -56,6 +56,9 @@ type FlagConfig interface {
 	// EnableQueryRangeSplit allows the X-PromPP-Query-Split request header to split range queries.
 	EnableQueryRangeSplit()
 
+	// EnableRuleInstantSelectCache reuses active-head instant selections within a rule evaluation phase.
+	EnableRuleInstantSelectCache()
+
 	// SetLabelReplaceCacheSize sets the capacity of the label_replace result cache
 	// (0 keeps the engine default, a negative value disables the cache).
 	SetLabelReplaceCacheSize(size int)
@@ -128,6 +131,10 @@ func applyFeature(logger log.Logger, cfg FlagConfig, cppFeatures *cppbridge.Feat
 	case "disable_instant_query_feature":
 		querier.InstantQueryFeature = false
 		_ = level.Info(logger).Log(msgStr, "Instant query feature is disabled.")
+
+	case "enable_rule_instant_select_cache":
+		cfg.EnableRuleInstantSelectCache()
+		_ = level.Info(logger).Log(msgStr, "Rule instant selection cache is enabled.")
 
 	case "enable_query_stage_metrics":
 		querier.QueryStageMetricsEnabled = true

@@ -3,10 +3,10 @@
 #include "bare_bones/vector.h"
 #include "series_index/sorting_index.h"
 
-PRAGMA_DIAGNOSTIC(push)
-PRAGMA_DIAGNOSTIC(ignored "-Warray-bounds")
+PROMPP(diagnostic, push)
+PROMPP(diagnostic, ignore, array_bounds)
 #include <parallel_hashmap/btree.h>
-PRAGMA_DIAGNOSTIC(pop)
+PROMPP(diagnostic, pop)
 
 namespace {
 
@@ -19,7 +19,7 @@ class SortingIndexFixture : public testing::Test {
 
  protected:
   struct LessComparator {
-    PROMPP_ALWAYS_INLINE static bool operator()(uint32_t a, uint32_t b) noexcept { return kItems[a] < kItems[b]; }
+    static PROMPP(inline) bool operator()(uint32_t a, uint32_t b) noexcept { return kItems[a] < kItems[b]; }
   };
   using Set = phmap::btree_set<uint32_t, LessComparator>;
 
@@ -116,6 +116,43 @@ TEST_F(SortingIndexFixture, IndexSnapshot) {
 
   // Assert
   EXPECT_THAT(series_ids, testing::ElementsAre("a"_idx, "b"_idx, "c"_idx, "d"_idx));
+}
+
+TEST_F(SortingIndexFixture, RebuildDoesNotChangeSnapshot) {
+  // Arrange
+  SortingIndexBuilder<Set, SharedVector, kItems.size() + 1> index{set_};
+  set_.emplace(0);
+  set_.emplace(1);
+  set_.emplace(2);
+  set_.emplace(3);
+  index.build(static_cast<uint32_t>(kItems.size()));
+  const series_index::SortingIndex<SharedSpan> snapshot(index.index());
+  const std::vector<uint32_t> expected(snapshot.index.begin(), snapshot.index.end());
+  set_.erase("a"_idx);
+
+  // Act
+  index.rebuild(static_cast<uint32_t>(kItems.size()));
+
+  // Assert
+  EXPECT_THAT(snapshot.index, testing::ElementsAreArray(expected));
+  EXPECT_NE(snapshot.index.data(), index.index().index.data());
+}
+
+TEST_F(SortingIndexFixture, RebuildWithEmptySetDoesNotChangeSnapshot) {
+  // Arrange
+  SortingIndexBuilder<Set, SharedVector, kItems.size() + 1> index{set_};
+  set_.emplace(0);
+  set_.emplace(1);
+  index.build(2);
+  const series_index::SortingIndex<SharedSpan> snapshot(index.index());
+  set_.clear();
+
+  // Act
+  index.rebuild(2);
+
+  // Assert
+  EXPECT_EQ(snapshot.index.size(), 2U);
+  EXPECT_TRUE(index.empty());
 }
 
 }  // namespace

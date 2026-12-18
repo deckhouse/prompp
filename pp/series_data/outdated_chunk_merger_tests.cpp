@@ -50,7 +50,7 @@ class OutdatedChunkMergerTrait {
     }
   }
 
-  PROMPP_ALWAYS_INLINE void encode_outdated(std::initializer_list<EncodeSample> samples) { encode(samples); }
+  PROMPP(inline) void encode_outdated(std::initializer_list<EncodeSample> samples) { encode(samples); }
 };
 
 class OutdatedChunkMergerInOpenConstantChunkFixture : public OutdatedChunkMergerTrait<series_data::kSamplesPerChunkDefault>,
@@ -698,6 +698,47 @@ TEST_F(OutdatedChunkMergerFixture, UseLastValueForSameTimestampInOutdatedChunk) 
           {.timestamp = 3, .value = 3.1},
       },
       Decoder::decode_chunk<DataChunk::Type::kOpen>(storage_, get_open_chunk(0))));
+}
+
+// The merge rewrites the chunks of a series, so the Unloader must not apply a snapshot taken before it.
+TEST_F(OutdatedChunkMergerFixture, PinsOnlyMergedSeries) {
+  // Arrange
+  encode({
+      {.ls_id = 0, .sample = {.timestamp = 1, .value = 1.0}},
+      {.ls_id = 0, .sample = {.timestamp = 3, .value = 1.0}},
+      {.ls_id = 1, .sample = {.timestamp = 1, .value = 1.0}},
+      {.ls_id = 1, .sample = {.timestamp = 3, .value = 1.0}},
+  });
+  encode_outdated({
+      {.ls_id = 0, .sample = {.timestamp = 2, .value = 1.0}},
+  });
+
+  // Act
+  merger_.merge();
+
+  // Assert
+  EXPECT_TRUE(storage_.pinned_series_bitmap.is_set(0));
+  EXPECT_FALSE(storage_.pinned_series_bitmap.is_set(1));
+}
+
+// The Loader merges the outdated samples of an unloaded series when it loads the series back.
+TEST_F(OutdatedChunkMergerFixture, SkipsUnloadedSeries) {
+  // Arrange
+  encode({
+      {.ls_id = 0, .sample = {.timestamp = 1, .value = 1.0}},
+      {.ls_id = 0, .sample = {.timestamp = 3, .value = 1.0}},
+  });
+  encode_outdated({
+      {.ls_id = 0, .sample = {.timestamp = 2, .value = 1.0}},
+  });
+  storage_.unloaded_series_bitmap.set(0);
+
+  // Act
+  merger_.merge();
+
+  // Assert
+  EXPECT_FALSE(storage_.pinned_series_bitmap.is_set(0));
+  EXPECT_TRUE(storage_.outdated_chunks.contains(0));
 }
 
 class OutdatedChunkMergerInOpenConstantChunkWithStalenanFixture : public OutdatedChunkMergerTrait<series_data::kSamplesPerChunkDefault>,

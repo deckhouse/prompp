@@ -182,9 +182,10 @@ type flagConfig struct {
 	HeadRetentionTimeout    model.Duration
 	UseBlockManagerStorage  bool
 
-	labelReplaceCacheSize      int
-	queryRangeSplitEnabled     bool
-	labelReplaceRegexCacheSize int
+	labelReplaceCacheSize        int
+	queryRangeSplitEnabled       bool
+	labelReplaceRegexCacheSize   int
+	enableRuleInstantSelectCache bool
 
 	featureList   []string
 	memlimitRatio float64
@@ -304,6 +305,11 @@ func (c *flagConfig) EnableNewUI() {
 // EnableQueryRangeSplit allows the X-PromPP-Query-Split request header to split range queries.
 func (c *flagConfig) EnableQueryRangeSplit() {
 	c.queryRangeSplitEnabled = true
+}
+
+// EnableRuleInstantSelectCache reuses active-head instant selections within a rule evaluation phase.
+func (c *flagConfig) EnableRuleInstantSelectCache() {
+	c.enableRuleInstantSelectCache = true
 }
 
 // SetLabelReplaceCacheSize sets the capacity of the label_replace result cache.
@@ -803,6 +809,7 @@ func main() {
 		catalog.DefaultIDGenerator{},
 		int(catalogMaxLogFileSize),
 		prometheus.DefaultRegisterer,
+		catalog.WithHeadDirInspector(catalog.NewHeadDirInspector(dataDir)),
 	)
 	if err != nil {
 		level.Error(logger).Log("msg", "failed to create head catalog", "err", err)
@@ -1177,11 +1184,10 @@ func main() {
 
 		ruleQueryOffset := time.Duration(cfgFile.GlobalConfig.RuleQueryOffset)
 		ruleManager, errTracker = rules.NewManager(&rules.ManagerOptions{
-			Queryable:       adapter,               // PP_CHANGES.md: rebuild on cpp
-			Engine:          queryEngine,           // PP_CHANGES.md: rebuild on cpp
-			FanoutQueryable: fanoutStorage,         // PP_CHANGES.md: rebuild on cpp
-			EngineQueryCtor: rules.EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-			Batcher:         adapter,               // PP_CHANGES.md: rebuild on cpp
+			Queryable:       adapter,       // PP_CHANGES.md: rebuild on cpp
+			Engine:          queryEngine,   // PP_CHANGES.md: rebuild on cpp
+			FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+			Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
 
 			NotifyFunc:             rules.SendAlerts(notifierManager, cfg.web.ExternalURL.String()),
 			Context:                ctxRule,
@@ -1193,6 +1199,7 @@ func main() {
 			ResendDelay:            time.Duration(cfg.resendDelay),
 			MaxConcurrentEvals:     cfg.maxConcurrentEvals,
 			ConcurrentEvalsEnabled: cfg.enableConcurrentRuleEval,
+			RuleInstantSelectCache: cfg.enableRuleInstantSelectCache,
 			DefaultRuleQueryOffset: func() time.Duration {
 				return ruleQueryOffset
 			},
