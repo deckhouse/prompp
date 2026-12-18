@@ -103,6 +103,11 @@ func (*Head[TShard, TGShard]) NumberOfShards() uint16 {
 	return 1
 }
 
+// ID returns the [Head] ID.
+func (h *Head[TShard, TGShard]) ID() string {
+	return h.id
+}
+
 // PoolProvider returns the [poolprovider.HeadPool] for the [Head].
 func (h *Head[TShard, TGShard]) PoolProvider() *poolprovider.HeadPool[TGShard] {
 	return h.headPool

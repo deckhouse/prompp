@@ -317,10 +317,16 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 	ahead := ar.proxy.Get()
 	aTimeInterval := headTimeInterval(ahead)
 	if activeHeadIsInQueryRange(aTimeInterval, mint, maxt) {
-		queriers = append(
-			queriers,
-			querier.NewQuerier(ahead, querier.NewNoOpShardedDeduplicator, mint, maxt, nil, ar.activeQuerierMetrics),
+		q := querier.NewQuerier(
+			ahead,
+			querier.NewNoOpShardedDeduplicator,
+			mint,
+			maxt,
+			nil,
+			ar.activeQuerierMetrics,
 		)
+		q.EnableInstantSelectCache()
+		queriers = append(queriers, q)
 	}
 
 	for _, head := range ar.proxy.Heads() {

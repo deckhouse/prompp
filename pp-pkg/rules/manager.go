@@ -40,31 +40,64 @@ import (
 // QueryFunc processes PromQL queries.
 type QueryFunc func(ctx context.Context, q string, t time.Time) (promql.Vector, error)
 
+// ExprQueryFunc evaluates a read-only parsed rule expression. Text is used for diagnostics.
+type ExprQueryFunc func(ctx context.Context, expr parser.Expr, text string, t time.Time) (promql.Vector, error)
+
+// RuleQueries keeps main expressions and dynamic template queries on separate paths.
+type RuleQueries struct {
+	Expr ExprQueryFunc
+	Text QueryFunc
+}
+
+// RuleQueryEngine extends the text query engine with preparation from a parsed expression.
+type RuleQueryEngine interface {
+	promql.QueryEngine
+	NewInstantQueryFromExpr(
+		q storage.Queryable, opts promql.QueryOpts, expr parser.Expr, text string, ts time.Time,
+	) (promql.Query, error)
+}
+
 // EngineQueryFunc returns a new query function that executes instant queries against
 // the given engine.
 // It converts scalar into vector results.
 func EngineQueryFunc(engine promql.QueryEngine, q storage.Queryable) QueryFunc {
 	return func(ctx context.Context, qs string, t time.Time) (promql.Vector, error) {
-		q, err := engine.NewInstantQuery(ctx, q, nil, qs, t)
-		if err != nil {
-			return nil, err
-		}
-		res := q.Exec(ctx)
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		switch v := res.Value.(type) {
-		case promql.Vector:
-			return v, nil
-		case promql.Scalar:
-			return promql.Vector{promql.Sample{
-				T:      v.T,
-				F:      v.V,
-				Metric: labels.Labels{},
-			}}, nil
-		default:
-			return nil, errors.New("rule result is not a vector or scalar")
-		}
+		query, err := engine.NewInstantQuery(ctx, q, nil, qs, t)
+
+		return execRuleQuery(ctx, query, err)
+	}
+}
+
+// engineRuleQueries runs main expressions from AST and leaves template queries on the text path.
+func engineRuleQueries(engine RuleQueryEngine, q storage.Queryable) RuleQueries {
+	return RuleQueries{
+		Expr: func(ctx context.Context, expr parser.Expr, text string, t time.Time) (promql.Vector, error) {
+			query, err := engine.NewInstantQueryFromExpr(q, nil, expr, text, t)
+
+			return execRuleQuery(ctx, query, err)
+		},
+		Text: EngineQueryFunc(engine, q),
+	}
+}
+
+// execRuleQuery translates the instant result into the vector consumed by rules.
+func execRuleQuery(ctx context.Context, query promql.Query, err error) (promql.Vector, error) {
+	if err != nil {
+		return nil, err
+	}
+
+	res := query.Exec(ctx)
+	if res.Err != nil {
+		return nil, res.Err
+	}
+
+	switch v := res.Value.(type) {
+	case promql.Vector:
+		return v, nil
+	case promql.Scalar:
+		return promql.Vector{{T: v.T, F: v.V, Metric: labels.EmptyLabels()}}, nil
+	default:
+		return nil, errors.New("rule result is not a vector or scalar")
 	}
 }
 
@@ -111,10 +144,12 @@ type ManagerOptions struct {
 	Context     context.Context
 	Queryable   storage.Queryable
 
-	Engine          promql.QueryEngine                                             // PP_CHANGES.md: rebuild on cpp
-	FanoutQueryable storage.Queryable                                              // PP_CHANGES.md: rebuild on cpp
-	EngineQueryCtor func(engine promql.QueryEngine, q storage.Queryable) QueryFunc // PP_CHANGES.md: rebuild on cpp
-	Batcher         storage.Batcher                                                // PP_CHANGES.md: rebuild on cpp
+	Engine          RuleQueryEngine   // PP_CHANGES.md: rebuild on cpp
+	FanoutQueryable storage.Queryable // PP_CHANGES.md: rebuild on cpp
+	Batcher         storage.Batcher   // PP_CHANGES.md: rebuild on cpp
+
+	// EngineQueryCtor overrides construction of the two rule query paths when set.
+	EngineQueryCtor func(engine RuleQueryEngine, q storage.Queryable) RuleQueries
 
 	Logger                   log.Logger
 	Registerer               prometheus.Registerer
@@ -125,6 +160,7 @@ type ManagerOptions struct {
 	DefaultRuleQueryOffset   func() time.Duration
 	MaxConcurrentEvals       int64
 	ConcurrentEvalsEnabled   bool
+	RuleInstantSelectCache   bool
 	ConcurrencyExecuter      ConcurrencyExecuter
 	RuleDependencyController RuleDependencyController
 

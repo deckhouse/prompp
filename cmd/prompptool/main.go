@@ -107,6 +107,9 @@ func (noopFlagConfig) DisableBlockManagerStorage() {}
 // EnableBlockManagerStorage is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 func (noopFlagConfig) EnableBlockManagerStorage() {}
 
+// EnableRuleInstantSelectCache is a no-op FlagConfig method because prompptool does not evaluate rules.
+func (noopFlagConfig) EnableRuleInstantSelectCache() {}
+
 // SetLabelReplaceCacheSize is a no-op FlagConfig method.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}
 

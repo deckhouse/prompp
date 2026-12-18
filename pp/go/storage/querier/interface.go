@@ -131,6 +131,9 @@ type Head[
 	// EnqueueOnShard the task to be executed on head on specific shard.
 	EnqueueOnShard(t TTask, shardID uint16)
 
+	// ID returns the [Head] ID.
+	ID() string
+
 	// NumberOfShards returns current number of shards in to [Head].
 	NumberOfShards() uint16
 

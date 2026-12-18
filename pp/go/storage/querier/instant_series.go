@@ -28,6 +28,9 @@ type InstantSeriesSet struct {
 	valueNotFoundTimestampValue int64
 	nextSeriesIndex             int
 	instantSeries               []InstantSeries
+
+	// preparedUntil is the end of the prefix whose populated rows already own labels.
+	preparedUntil int
 }
 
 // NewInstantSeriesSet init new [InstantSeriesSet].
@@ -70,8 +73,10 @@ func (ss *InstantSeriesSet) Next() bool {
 		ss.nextSeriesIndex++
 	}
 
-	series := &ss.instantSeries[ss.nextSeriesIndex]
-	series.LabelSet = labels.NewLabelsWithLSS(ss.labelSetSnapshot, series.SeriesID)
+	if ss.nextSeriesIndex >= ss.preparedUntil {
+		series := &ss.instantSeries[ss.nextSeriesIndex]
+		series.LabelSet = labels.NewLabelsWithLSS(ss.labelSetSnapshot, series.SeriesID)
+	}
 
 	ss.nextSeriesIndex++
 	return true
