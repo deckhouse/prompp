@@ -38,6 +38,9 @@ class OutdatedChunkMerger {
   }
 
   void merge(uint32_t ls_id, const OutdatedChunk& chunk) {
+    // The merge moves chunks and rewrites streams that an unload snapshot taken earlier may refer to, see Unloader.
+    encoder_.storage().pinned_series_bitmap.set(ls_id);
+
     auto decoded_samples = decode_samples(chunk);
 
     SamplesSpan samples{decoded_samples.begin(), decoded_samples.end()};

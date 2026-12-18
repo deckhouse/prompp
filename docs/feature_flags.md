@@ -226,6 +226,18 @@ This has the potential to improve rule group evaluation latency and resource uti
 
 The number of concurrent rule evaluations can be configured with `--rules.max-concurrent-rule-evals`, which is set to `4` by default.
 
+## Prom++ rule instant selection cache
+
+`PROMPP_FEATURES=enable_rule_instant_select_cache`
+
+This opt-in cache reuses successful instant selections from the active head while evaluating the main expressions of rules in the same group phase.
+It does not cache API requests, queries in alert templates, or reads from the group's write batch, historical storage, or remote read.
+
+For static rule expressions, only matcher sets that can repeat within the same phase are admitted to the cache.
+
+An eligible repeated selection can return the first successful result for that selector and time window, even if a scrape or another group has since added data to that window.
+The cache is reset between the parallel and sequential phases and is never shared across ticks or groups.
+
 ## Metadata WAL Records
 
 `--enable-feature=metadata-wal-records`
