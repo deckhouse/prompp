@@ -46,7 +46,7 @@ type chunkRun struct {
 type chunkCollector struct {
 	metas []chunks.Meta
 	runs  []chunkRun
-	iter  chunks.Iterator
+	reuse storage.ChunkIteratorReuse
 }
 
 // appendRuns orders inputs by their first chunk, then reads each in full without a chunk heap.
@@ -130,14 +130,16 @@ func (c *chunkCollector) collect(series storage.ChunkSeries) error {
 
 		clear(c.metas)
 		c.metas = c.metas[:0]
+		// Unwrap the fallback so that the reuse keeps the merged iterator in its own slot.
+		series = disjoint.merge(disjoint.inputs...)
 	}
 
-	c.iter = series.Iterator(c.iter)
-	for c.iter.Next() {
-		c.metas = append(c.metas, c.iter.At())
+	iter := c.reuse.Iterator(series)
+	for iter.Next() {
+		c.metas = append(c.metas, iter.At())
 	}
 
-	return c.iter.Err()
+	return iter.Err()
 }
 
 // disjointChunkSeriesMerger passes the matching inputs to the collector without opening chunk iterators.

@@ -56,6 +56,9 @@ const (
 
 	// checkContextEveryNIterations is used in some tight loops to check if the context is done.
 	checkContextEveryNIterations = 128
+
+	// maxDensePostingsNameSymbols limits the one-byte-per-symbol table to 256 KiB per writer.
+	maxDensePostingsNameSymbols = 256 << 10
 )
 
 type indexWriterSeries struct {
@@ -897,30 +900,51 @@ func (w *Writer) writePostingsToTmpFiles() error {
 	}
 	maxPostings := uint64(len(offsets)) // No label name can have more postings than this.
 
+	// Most symbol IDs are label values. Bound the dense table even when there are few label names.
+	var nameInBatch []bool
+	if len(names) > 0 && w.symbols.seen <= maxDensePostingsNameSymbols {
+		nameInBatch = make([]bool, w.symbols.seen)
+	}
+
 	for len(names) > 0 {
-		batchNames := []string{}
-		var c uint64
+		var batchLen int
+		var batchPostings uint64
 		// Try to bunch up label names into one loop, but avoid
 		// using more memory than a single label name can.
-		for len(names) > 0 {
-			if w.labelNames[names[0]]+c > maxPostings {
-				if c > 0 {
+		for _, name := range names {
+			count := w.labelNames[name]
+			if batchPostings+count > maxPostings {
+				if batchPostings > 0 {
 					break
 				}
-				return fmt.Errorf("corruption detected when writing postings to index: label %q has %d uses, but maxPostings is %d", names[0], w.labelNames[names[0]], maxPostings)
+				return fmt.Errorf(
+					"corruption detected when writing postings to index: label %q has %d uses, but maxPostings is %d",
+					name,
+					count,
+					maxPostings,
+				)
 			}
-			batchNames = append(batchNames, names[0])
-			c += w.labelNames[names[0]]
-			names = names[1:]
+			batchLen++
+			batchPostings += count
+		}
+		batchNames := names[:batchLen]
+		names = names[batchLen:]
+
+		var sparseNames map[uint32]struct{}
+		if nameInBatch == nil {
+			sparseNames = make(map[uint32]struct{}, len(batchNames))
 		}
 
-		nameSymbols := map[uint32]string{}
 		for _, name := range batchNames {
 			sid, err := w.symbols.ReverseLookup(name)
 			if err != nil {
 				return err
 			}
-			nameSymbols[sid] = name
+			if nameInBatch != nil {
+				nameInBatch[sid] = true
+			} else {
+				sparseNames[sid] = struct{}{}
+			}
 		}
 		// Label name -> label value -> positions.
 		postings := map[uint32]map[uint32][]uint32{}
@@ -939,12 +963,18 @@ func (w *Writer) writePostingsToTmpFiles() error {
 				lno := uint32(d.Uvarint()) // #nosec G115 // no overflow
 				lvo := uint32(d.Uvarint()) // #nosec G115 // no overflow
 
-				if _, ok := nameSymbols[lno]; ok {
-					if _, ok := postings[lno]; !ok {
-						postings[lno] = map[uint32][]uint32{}
+				if uint(lno) < uint(len(nameInBatch)) {
+					if !nameInBatch[lno] {
+						continue
 					}
-					postings[lno][lvo] = append(postings[lno][lvo], uint32(startPos/seriesByteAlign)) // #nosec G115 // no overflow
+				} else if _, ok := sparseNames[lno]; !ok {
+					continue
 				}
+
+				if _, ok := postings[lno]; !ok {
+					postings[lno] = map[uint32][]uint32{}
+				}
+				postings[lno][lvo] = append(postings[lno][lvo], uint32(startPos/seriesByteAlign)) // #nosec G115 // no overflow
 			}
 			// Skip to next series.
 			d.Skip(l - (startLen - d.Len()) + crc32.Size)
@@ -959,6 +989,10 @@ func (w *Writer) writePostingsToTmpFiles() error {
 			if err != nil {
 				return err
 			}
+			if nameInBatch != nil {
+				nameInBatch[sid] = false
+			}
+
 			values := make([]uint32, 0, len(postings[sid]))
 			for v := range postings[sid] {
 				values = append(values, v)
