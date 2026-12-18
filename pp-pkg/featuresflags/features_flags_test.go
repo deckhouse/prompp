@@ -276,7 +276,7 @@ func TestQueryRangeSplitFeature(t *testing.T) {
 func TestQueryRangeSplitFeatureIsOffByDefault(t *testing.T) {
 	// Arrange
 	cfg := &recordingFlagConfig{}
-	t.Setenv(featuresEnv, "enable_rule_instant_select_cache")
+	t.Setenv(featuresEnv, "")
 
 	// Act
 	ReadPromPPFeatures(log.NewNopLogger(), cfg, prometheus.NewRegistry())

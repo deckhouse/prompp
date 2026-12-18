@@ -4,7 +4,6 @@ package web
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/url"
 	"testing"
@@ -18,7 +17,6 @@ import (
 	"github.com/prometheus/prometheus/pp-pkg/querysplit"
 	"github.com/prometheus/prometheus/pp-pkg/rules"
 	"github.com/prometheus/prometheus/pp-pkg/scrape"
-	"github.com/prometheus/prometheus/util/testutil"
 )
 
 // invalidQuerySplitHeader is a value of [querysplit.Header] that the server must reject.
@@ -29,15 +27,15 @@ const invalidQuerySplitHeader = "query_range_split_parallelism=0"
 func startQuerySplitServer(t *testing.T, bounds querysplit.BoundsFunc) string {
 	t.Helper()
 
-	port := fmt.Sprintf(":%d", testutil.RandomUnprivilegedPort(t))
 	opts := &Options{
-		ListenAddresses: []string{port},
+		// Port 0 lets the kernel select a free port, and the handler binds it only once.
+		ListenAddresses: []string{"127.0.0.1:0"},
 		ReadTimeout:     30 * time.Second,
 		MaxConnections:  512,
 		ScrapeManager:   &scrape.Manager{},
 		RuleManager:     &rules.Manager{},
 		RoutePrefix:     "/",
-		ExternalURL:     &url.URL{Scheme: "http", Host: "localhost" + port, Path: "/"},
+		ExternalURL:     &url.URL{Scheme: "http", Host: "localhost", Path: "/"},
 		Version:         &PrometheusVersion{},
 		Gatherer:        prometheus.NewRegistry(),
 		Flags:           map[string]string{},
@@ -61,7 +59,7 @@ func startQuerySplitServer(t *testing.T, bounds querysplit.BoundsFunc) string {
 		require.NoError(t, <-done)
 	})
 
-	endpoint := "http://localhost" + port + "/api/v1/status/flags"
+	endpoint := "http://" + listeners[0].Addr().String() + "/api/v1/status/flags"
 	require.Eventually(t, func() bool {
 		resp, err := http.Get(endpoint) //nolint:noctx // a readiness probe of a local test server.
 		if err != nil {

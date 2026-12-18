@@ -183,9 +183,9 @@ type flagConfig struct {
 	UseBlockManagerStorage  bool
 
 	labelReplaceCacheSize        int
-	queryRangeSplitEnabled       bool
 	labelReplaceRegexCacheSize   int
 	enableRuleInstantSelectCache bool
+	queryRangeSplitEnabled       bool
 
 	featureList   []string
 	memlimitRatio float64
