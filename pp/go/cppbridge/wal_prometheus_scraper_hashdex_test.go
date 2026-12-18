@@ -234,3 +234,12 @@ func (s *PrometheusScraperHashdexSuite) TestRejectsDuplicateLabelNames() {
 	s.Require().ErrorIs(err, cppbridge.ErrScraperDuplicateLabelName)
 	s.Equal(uint32(0), scraped)
 }
+
+func (s *PrometheusScraperHashdexSuite) TestAcceptsRepeatedLabelNameWithEmptyValue() {
+	input := []byte("metric{job=\"\",job=\"api\"} 1\n")
+
+	scraped, err := s.hasdex.Parse(input, -1)
+
+	s.Require().NoError(err)
+	s.Equal(uint32(1), scraped)
+}

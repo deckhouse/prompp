@@ -89,8 +89,23 @@ INSTANTIATE_TEST_SUITE_P(EmptyBuffer, PrometheusScraperFixture, testing::Values(
 INSTANTIATE_TEST_SUITE_P(DuplicateLabelNames,
                          PrometheusScraperFixture,
                          testing::Values(ScraperCase{.buffer = "metric{job=\"api\",zone=\"east\",job=\"api\"} 1\n", .result = Error::kDuplicateLabelName},
-                                         ScraperCase{.buffer = "metric{job=\"api\",\"job\"=\"\"} 1\n", .result = Error::kDuplicateLabelName},
+                                         ScraperCase{.buffer = "metric{job=\"api\",job=\"worker\"} 1\n", .result = Error::kDuplicateLabelName},
                                          ScraperCase{.buffer = "metric{__name__=\"other\"} 1\n", .result = Error::kDuplicateLabelName}));
+
+INSTANTIATE_TEST_SUITE_P(RepeatedLabelNamesWithEmptyValues,
+                         PrometheusScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"api\",\"job\"=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}, {"job", "api"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}},
+                                         ScraperCase{.buffer = "metric{job=\"\",job=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}},
+                                         ScraperCase{.buffer = "metric{__name__=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}}));
 
 INSTANTIATE_TEST_SUITE_P(Comment, PrometheusScraperFixture, testing::Values(ScraperCase{.buffer = "# comment\n", .result = Error::kNoError, .floats = {}}));
 
@@ -547,7 +562,14 @@ INSTANTIATE_TEST_SUITE_P(EmptyBuffer,
 
 INSTANTIATE_TEST_SUITE_P(DuplicateLabelNames,
                          OpenMetricsScraperFixture,
-                         testing::Values(ScraperCase{.buffer = "metric{job=\"\",job=\"api\"} 1\n# EOF\n", .result = Error::kDuplicateLabelName}));
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"api\",job=\"worker\"} 1\n# EOF\n", .result = Error::kDuplicateLabelName}));
+
+INSTANTIATE_TEST_SUITE_P(RepeatedLabelNamesWithEmptyValues,
+                         OpenMetricsScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"\",job=\"api\"} 1\n# EOF\n",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}, {"job", "api"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}}));
 
 INSTANTIATE_TEST_SUITE_P(
     InvalidInput,
@@ -1071,10 +1093,27 @@ TYPED_TEST(WideScraperLabelsFixture, PreservesHashWithWideLabelSet) {
   EXPECT_EQ(hash_value(expected), floats.front().hash);
 }
 
-TYPED_TEST(WideScraperLabelsFixture, RejectsDuplicateEmptyLabelInWideLabelSet) {
+TYPED_TEST(WideScraperLabelsFixture, AcceptsRepeatedEmptyLabelInWideLabelSet) {
   // Arrange
   TypeParam scraper;
   auto buffer = make_wide_scrape("label_1001=\"\"");
+  const LabelViewSet expected{{"__name__", "metric"}, {"job", "api"}, {"label_1000", "east"}};
+
+  // Act
+  const auto error = scraper.parse(buffer, kDefaultTimestamp);
+  const auto floats = PromPP::WAL::hashdex::get_floats(scraper);
+
+  // Assert
+  ASSERT_EQ(Error::kNoError, error);
+  ASSERT_EQ(1U, floats.size());
+  EXPECT_EQ(expected, floats.front().timeseries.label_set());
+  EXPECT_EQ(hash_value(expected), floats.front().hash);
+}
+
+TYPED_TEST(WideScraperLabelsFixture, RejectsDuplicateLabelInWideLabelSet) {
+  // Arrange
+  TypeParam scraper;
+  auto buffer = make_wide_scrape("label_1000=\"west\"");
 
   // Act
   const auto error = scraper.parse(buffer, kDefaultTimestamp);

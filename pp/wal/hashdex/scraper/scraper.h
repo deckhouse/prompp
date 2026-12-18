@@ -345,14 +345,15 @@ class Scraper {
   }
 
   [[nodiscard]] Error encode_metric_data(const uint64_t metric_offset) noexcept {
+    // A label with an empty value is the same as no label, so it cannot be a duplicate.
+    const auto empty_tail = std::ranges::remove_if(labels_, [](const MarkedLabel& label) PROMPP(lambda_inline) { return label.value.is_empty(); });
+    labels_.erase(empty_tail.begin(), empty_tail.end());
+
     const auto name = [buffer = parser_.tokenizer().buffer()](const MarkedLabel& label) PROMPP(lambda_inline) { return label.name.view(buffer); };
     std::ranges::sort(labels_, {}, name);
     if (std::ranges::adjacent_find(labels_, std::ranges::equal_to{}, name) != labels_.end()) [[unlikely]] {
       return Error::kDuplicateLabelName;
     }
-
-    const auto empty_tail = std::ranges::remove_if(labels_, [](const MarkedLabel& label) PROMPP(lambda_inline) { return label.value.is_empty(); });
-    labels_.erase(empty_tail.begin(), empty_tail.end());
 
     metric_buffer_.add_metric(metric_offset);
     append_labels_hash();

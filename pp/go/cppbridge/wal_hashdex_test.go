@@ -138,22 +138,30 @@ func (s *HashdexSuite) TestCppInvalidDataForHashdex() {
 	_ = h
 }
 
-func (s *HashdexSuite) TestRejectsDuplicateLabelNames() {
-	request := &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{{
-		Labels: []prompb.Label{
-			{Name: "job", Value: "api"},
-			{Name: "zone", Value: "east"},
-			{Name: "job", Value: "worker"},
+func (s *HashdexSuite) TestSkipsSeriesWithDuplicateLabelNames() {
+	request := &prompb.WriteRequest{Timeseries: []prompb.TimeSeries{
+		{
+			Labels: []prompb.Label{
+				{Name: "cluster", Value: "skipped"},
+				{Name: "job", Value: "api"},
+				{Name: "zone", Value: "east"},
+				{Name: "job", Value: "worker"},
+			},
+			Samples: []prompb.Sample{{Timestamp: s.startTimestamp, Value: 1}},
 		},
-		Samples: []prompb.Sample{{Timestamp: s.startTimestamp, Value: 1}},
-	}}}
+		{
+			Labels:  []prompb.Label{{Name: "cluster", Value: "cluster-0"}, {Name: "job", Value: "api"}},
+			Samples: []prompb.Sample{{Timestamp: s.startTimestamp, Value: 1}},
+		},
+	}}
 	data, err := request.Marshal()
 	s.Require().NoError(err)
 
-	_, err = cppbridge.NewWALSnappyProtobufHashdex(snappy.Encode(nil, data), cppbridge.DefaultWALHashdexLimits())
+	hx, err := cppbridge.NewWALSnappyProtobufHashdex(snappy.Encode(nil, data), cppbridge.DefaultWALHashdexLimits())
 
-	s.Require().ErrorContains(err, "Duplicate label name: job")
-	s.True(cppbridge.IsRemoteWriteParsingError(err))
+	s.Require().NoError(err)
+	s.Equal("cluster-0", hx.Cluster())
+	s.Equal(uint32(1), hx.(*cppbridge.WALProtobufHashdex).SkippedSeriesWithDuplicateLabelName())
 }
 
 func (s *HashdexSuite) TestHashdexWithHardLimitsOnLabelNameLength() {

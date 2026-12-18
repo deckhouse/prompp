@@ -21,9 +21,10 @@ type ShardedData interface {
 
 // WALProtobufHashdex - Presharding data, GO wrapper for WALProtobufHashdex, init from GO and filling from C/C++.
 type WALProtobufHashdex struct {
-	hashdex uintptr
-	cluster string
-	replica string
+	hashdex       uintptr
+	cluster       string
+	replica       string
+	skippedSeries uint32
 }
 
 // WALHashdexLimits - memory limits for Hashdex.
@@ -94,7 +95,7 @@ func NewWALSnappyProtobufHashdex(compressedProtobuf []byte, limits WALHashdexLim
 		walHashdexDtor(h.hashdex)
 	})
 	var exception []byte
-	h.cluster, h.replica, exception = walProtobufHashdexSnappyPresharding(h.hashdex, compressedProtobuf)
+	h.cluster, h.replica, h.skippedSeries, exception = walProtobufHashdexSnappyPresharding(h.hashdex, compressedProtobuf)
 	return h, handleException(exception)
 }
 
@@ -111,6 +112,12 @@ func (h *WALProtobufHashdex) Cluster() string {
 // Replica - get Replica name.
 func (h *WALProtobufHashdex) Replica() string {
 	return strings.Clone(h.replica)
+}
+
+// SkippedSeriesWithDuplicateLabelName returns the number of series that the hashdex skipped,
+// because they have a repeated label name. Prometheus skips such series in Remote Write too.
+func (h *WALProtobufHashdex) SkippedSeriesWithDuplicateLabelName() uint32 {
+	return h.skippedSeries
 }
 
 // RangeMetadata calls f sequentially for each metadata present in the hashdex.

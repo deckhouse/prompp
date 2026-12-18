@@ -216,12 +216,21 @@ PROMPP(inline) void read_timeseries_without_samples(ProtobufReader&& pb_timeseri
   }
 }
 
-PROMPP(inline) bool read_timeseries_label_set(protozero::pbf_reader pb_timeseries,
-                                                       BareBones::Vector<Primitives::LabelView>& labels,
-                                                       const PbLabelSetMemoryLimits& limits) {
+struct LabelSetReadResult {
+  bool has_samples{};
+  bool has_duplicate_label_name{};
+};
+
+// read_timeseries_label_set reads the labels of one series into labels, sorted by name and without empty values.
+// A series with a repeated label name is reported in the result and labels are left unspecified: the caller skips
+// such a series. A repeated name counts even if one of the values is empty, as in Prometheus Remote Write.
+PROMPP(inline) LabelSetReadResult read_timeseries_label_set(protozero::pbf_reader pb_timeseries,
+                                                                     BareBones::Vector<Primitives::LabelView>& labels,
+                                                                     const PbLabelSetMemoryLimits& limits) {
   assert(labels.empty());
-  bool has_samples = false;
+  LabelSetReadResult result;
   bool has_empty_values = false;
+  bool is_strictly_ascending = true;
   while (pb_timeseries.next()) {
     switch (pb_timeseries.tag()) {
       case 1: {  // label
@@ -239,13 +248,14 @@ PROMPP(inline) bool read_timeseries_label_set(protozero::pbf_reader pb_timeserie
         if (size_t label_value_sz = value.size(); limits.max_label_value_length && label_value_sz > limits.max_label_value_length) {
           throw BareBones::Exception(0x32b5ff9563758da8, "Label value size (%zd) exceeds the maximum value size limit", label_value_sz);
         }
+        is_strictly_ascending &= labels.empty() || labels.back().first < name;
         labels.push_back(label);
 
         has_empty_values |= value.empty();
       } break;
 
       case 2:  // sample
-        has_samples = true;
+        result.has_samples = true;
         pb_timeseries.skip();
         break;
 
@@ -254,12 +264,13 @@ PROMPP(inline) bool read_timeseries_label_set(protozero::pbf_reader pb_timeserie
     }
   }
 
-  std::ranges::sort(labels, {}, &Primitives::LabelView::first);
-  if (const auto duplicate = std::ranges::adjacent_find(labels, std::ranges::equal_to{}, &Primitives::LabelView::first); duplicate != labels.end())
-      [[unlikely]] {
-    const auto name = duplicate->first;
-    throw BareBones::Exception(0x456a9d8a8915042e, "Duplicate label name: %.*s", static_cast<int>(std::min(name.size(), size_t{200})),
-                               name.empty() ? "" : name.data());
+  // Senders sort labels by name, so the sort and the duplicate search run only for unusual input.
+  if (!is_strictly_ascending) [[unlikely]] {
+    std::ranges::sort(labels, {}, &Primitives::LabelView::first);
+    if (std::ranges::adjacent_find(labels, std::ranges::equal_to{}, &Primitives::LabelView::first) != labels.end()) {
+      result.has_duplicate_label_name = true;
+      return result;
+    }
   }
 
   if (has_empty_values) [[unlikely]] {
@@ -270,7 +281,7 @@ PROMPP(inline) bool read_timeseries_label_set(protozero::pbf_reader pb_timeserie
     throw BareBones::Exception(0x68997b7d2e49de1e, "Protobuf message has an empty label set, can't read timeseries");
   }
 
-  return has_samples;
+  return result;
 }
 
 template <class Timeseries, class Hashdex, class ProtobufReader>
