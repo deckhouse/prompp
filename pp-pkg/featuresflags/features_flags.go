@@ -53,6 +53,9 @@ type FlagConfig interface {
 	// EnableNewUI serves the Mantine-based web UI instead of the old React app.
 	EnableNewUI()
 
+	// EnableQueryRangeSplit allows the X-PromPP-Query-Split request header to split range queries.
+	EnableQueryRangeSplit()
+
 	// EnableRuleInstantSelectCache reuses active-head instant selections within a rule evaluation phase.
 	EnableRuleInstantSelectCache()
 
@@ -178,6 +181,10 @@ func applyFeature(logger log.Logger, cfg FlagConfig, cppFeatures *cppbridge.Feat
 	case "enable_new_ui":
 		cfg.EnableNewUI()
 		_ = level.Info(logger).Log(msgStr, "New web UI is enabled.")
+
+	case "enable_query_range_split":
+		cfg.EnableQueryRangeSplit()
+		_ = level.Info(logger).Log(msgStr, "Split of range queries by the request header is enabled.")
 
 	case "enable_wal_writer_v2":
 		storage.EnableWalWriterV2()
