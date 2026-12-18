@@ -31,13 +31,13 @@ func (s *MergerSuite) SetupSuite() {
 
 func (s *MergerSuite) createHead(
 	unloadedFS []*mock.AppendFileMock,
-	queriedSeriesFS [][2]*mock.StorageFileMock,
+	pinnedSeriesFS [][2]*mock.StorageFileMock,
 ) *storage.Head {
 	shards := make([]*shard.Shard, shardsCount)
 	for shardID := range unloadedFS {
 		shards[shardID] = s.createShardOnMemory(
 			unloadedFS[shardID],
-			queriedSeriesFS[shardID],
+			pinnedSeriesFS[shardID],
 			maxSegmentSize,
 			uint16(shardID),
 		)
@@ -55,7 +55,7 @@ func (s *MergerSuite) createHead(
 
 func (*MergerSuite) createShardOnMemory(
 	unloadedFS *mock.AppendFileMock,
-	queriedSeriesFS [2]*mock.StorageFileMock,
+	pinnedSeriesFS [2]*mock.StorageFileMock,
 	maxSegmentSize uint32,
 	shardID uint16,
 ) *shard.Shard {
@@ -71,16 +71,16 @@ func (*MergerSuite) createShardOnMemory(
 	}
 
 	unloadedDataStorage := shard.NewUnloadedDataStorage(unloadedFS)
-	queriedSeriesStorage := shard.NewQueriedSeriesStorage(
-		queriedSeriesFS[0],
-		queriedSeriesFS[1],
+	pinnedSeriesStorage := shard.NewPinnedSeriesStorage(
+		pinnedSeriesFS[0],
+		pinnedSeriesFS[1],
 	)
 
 	return shard.NewShard(
 		lss,
 		shard.NewDataStorage(false, true),
 		unloadedDataStorage,
-		queriedSeriesStorage,
+		pinnedSeriesStorage,
 		wal.NewWal(shardWalEncoder, segmentWriter, wal.FileFormatVersion, lss, maxSegmentSize, shardID, nil),
 		shardID,
 	)
@@ -97,7 +97,7 @@ func (s *MergerSuite) TestHappyPath() {
 	}
 
 	unloadedFS := make([]*mock.AppendFileMock, shardsCount)
-	queriedSeriesFS := make([][2]*mock.StorageFileMock, shardsCount)
+	pinnedSeriesFS := make([][2]*mock.StorageFileMock, shardsCount)
 	for shardID := range shardsCount {
 		unloadedFS[shardID] = &mock.AppendFileMock{
 			CloseFunc:  func() error { return nil },
@@ -107,7 +107,7 @@ func (s *MergerSuite) TestHappyPath() {
 			WriteFunc:  func([]byte) (int, error) { return 0, nil },
 		}
 
-		queriedSeriesFS[shardID] = [2]*mock.StorageFileMock{
+		pinnedSeriesFS[shardID] = [2]*mock.StorageFileMock{
 			{
 				CloseFunc:    func() error { return nil },
 				OpenFunc:     func(int) error { return nil },
@@ -128,7 +128,7 @@ func (s *MergerSuite) TestHappyPath() {
 	}
 
 	activeHeadContainer := container.NewWeighted(
-		s.createHead(unloadedFS, queriedSeriesFS),
+		s.createHead(unloadedFS, pinnedSeriesFS),
 		container.DefaultBackPressure,
 	)
 	isNewHead := func(string) bool { return false }
@@ -159,17 +159,17 @@ func (s *MergerSuite) TestHappyPath() {
 			s.Len(unloadedFS[shardID].SyncCalls(), 1)
 			s.Len(unloadedFS[shardID].WriteCalls(), 2)
 
-			s.Len(queriedSeriesFS[shardID][0].OpenCalls(), 1)
-			s.Len(queriedSeriesFS[shardID][0].SeekCalls(), 1)
-			s.Len(queriedSeriesFS[shardID][0].SyncCalls(), 1)
-			s.Len(queriedSeriesFS[shardID][0].TruncateCalls(), 1)
-			s.Len(queriedSeriesFS[shardID][0].WriteCalls(), 2)
+			s.Len(pinnedSeriesFS[shardID][0].OpenCalls(), 1)
+			s.Len(pinnedSeriesFS[shardID][0].SeekCalls(), 1)
+			s.Len(pinnedSeriesFS[shardID][0].SyncCalls(), 1)
+			s.Len(pinnedSeriesFS[shardID][0].TruncateCalls(), 1)
+			s.Len(pinnedSeriesFS[shardID][0].WriteCalls(), 2)
 
-			s.Empty(queriedSeriesFS[shardID][1].OpenCalls())
-			s.Empty(queriedSeriesFS[shardID][1].SeekCalls())
-			s.Empty(queriedSeriesFS[shardID][1].SyncCalls())
-			s.Empty(queriedSeriesFS[shardID][1].TruncateCalls())
-			s.Empty(queriedSeriesFS[shardID][1].WriteCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].OpenCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].SeekCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].SyncCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].TruncateCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].WriteCalls())
 		}
 	})
 }
@@ -185,7 +185,7 @@ func (s *MergerSuite) TestSkipNewHead() {
 	}
 
 	unloadedFS := make([]*mock.AppendFileMock, shardsCount)
-	queriedSeriesFS := make([][2]*mock.StorageFileMock, shardsCount)
+	pinnedSeriesFS := make([][2]*mock.StorageFileMock, shardsCount)
 	for shardID := range shardsCount {
 		unloadedFS[shardID] = &mock.AppendFileMock{
 			CloseFunc: func() error { return nil },
@@ -194,7 +194,7 @@ func (s *MergerSuite) TestSkipNewHead() {
 			WriteFunc: func([]byte) (int, error) { return 0, nil },
 		}
 
-		queriedSeriesFS[shardID] = [2]*mock.StorageFileMock{
+		pinnedSeriesFS[shardID] = [2]*mock.StorageFileMock{
 			{
 				CloseFunc:    func() error { return nil },
 				OpenFunc:     func(int) error { return nil },
@@ -215,7 +215,7 @@ func (s *MergerSuite) TestSkipNewHead() {
 	}
 
 	activeHeadContainer := container.NewWeighted(
-		s.createHead(unloadedFS, queriedSeriesFS),
+		s.createHead(unloadedFS, pinnedSeriesFS),
 		container.DefaultBackPressure,
 	)
 	isNewHead := func(string) bool { return true }
@@ -246,17 +246,17 @@ func (s *MergerSuite) TestSkipNewHead() {
 			s.Empty(unloadedFS[shardID].SyncCalls())
 			s.Empty(unloadedFS[shardID].WriteCalls())
 
-			s.Empty(queriedSeriesFS[shardID][0].OpenCalls())
-			s.Empty(queriedSeriesFS[shardID][0].SeekCalls())
-			s.Empty(queriedSeriesFS[shardID][0].SyncCalls())
-			s.Empty(queriedSeriesFS[shardID][0].TruncateCalls())
-			s.Empty(queriedSeriesFS[shardID][0].WriteCalls())
+			s.Empty(pinnedSeriesFS[shardID][0].OpenCalls())
+			s.Empty(pinnedSeriesFS[shardID][0].SeekCalls())
+			s.Empty(pinnedSeriesFS[shardID][0].SyncCalls())
+			s.Empty(pinnedSeriesFS[shardID][0].TruncateCalls())
+			s.Empty(pinnedSeriesFS[shardID][0].WriteCalls())
 
-			s.Empty(queriedSeriesFS[shardID][1].OpenCalls())
-			s.Empty(queriedSeriesFS[shardID][1].SeekCalls())
-			s.Empty(queriedSeriesFS[shardID][1].SyncCalls())
-			s.Empty(queriedSeriesFS[shardID][1].TruncateCalls())
-			s.Empty(queriedSeriesFS[shardID][1].WriteCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].OpenCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].SeekCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].SyncCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].TruncateCalls())
+			s.Empty(pinnedSeriesFS[shardID][1].WriteCalls())
 		}
 	})
 }

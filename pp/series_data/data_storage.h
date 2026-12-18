@@ -216,8 +216,10 @@ struct DataStorage {
   union {
     BareBones::GenericBitset<Reallocator> unloaded_series_bitmap{};
   };
+  // Series that are never unloaded again: those that were queried and those rewritten by the out-of-order merge. Queriers set
+  // it under a shared lock, so only the encoder grows it, under the exclusive one.
   union {
-    BareBones::GenericBitset<Reallocator> queried_series_bitmap{};
+    BareBones::GenericBitset<Reallocator> pinned_series_bitmap{};
   };
 
   Metrics<Reallocator>* metrics;
@@ -418,7 +420,7 @@ struct DataStorage {
       std::destroy_at(&finalized_data_streams);
       std::destroy_at(&finalized_chunks);
       std::destroy_at(&unloaded_series_bitmap);
-      std::destroy_at(&queried_series_bitmap);
+      std::destroy_at(&pinned_series_bitmap);
     }
   }
 
@@ -442,7 +444,7 @@ struct DataStorage {
 
       return open_chunks.allocated_memory() + encoders_memory + timestamp_store.allocated_memory() + finalized_data_streams.allocated_memory() +
              finalized_chunks_map_allocated_memory + outdated_chunks_map_allocated_memory + outdated_chunks_allocated_memory +
-             unloaded_series_bitmap.allocated_memory() + queried_series_bitmap.allocated_memory();
+             unloaded_series_bitmap.allocated_memory() + pinned_series_bitmap.allocated_memory();
     }
   }
 

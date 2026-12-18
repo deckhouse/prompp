@@ -86,15 +86,15 @@ func (ds *DataStorage) extendTimeInterval(interval TimeInterval) {
 	}
 }
 
-func (ds *DataStorage) GetQueriedSeriesBitset() []byte {
-	size := seriesDataDataStorageQueriedSeriesBitsetSize(ds.dataStorage)
-	bitset := seriesDataDataStorageQueriedSeriesBitset(ds.dataStorage, make([]byte, 0, size))
+func (ds *DataStorage) GetPinnedSeriesBitset() []byte {
+	size := seriesDataDataStoragePinnedSeriesBitsetSize(ds.dataStorage)
+	bitset := seriesDataDataStoragePinnedSeriesBitset(ds.dataStorage, make([]byte, 0, size))
 	runtime.KeepAlive(ds)
 	return bitset
 }
 
-func (ds *DataStorage) SetQueriedSeriesBitset(bitset []byte) bool {
-	result := seriesDataDataStorageQueriedSeriesSetBitset(ds.dataStorage, bitset)
+func (ds *DataStorage) SetPinnedSeriesBitset(bitset []byte) bool {
+	result := seriesDataDataStoragePinnedSeriesSetBitset(ds.dataStorage, bitset)
 	runtime.KeepAlive(ds)
 	return result
 }

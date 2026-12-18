@@ -224,7 +224,7 @@ func (*Loader) loadShard(
 			shardDataLoader.shardData.lss,
 			shardDataLoader.shardData.dataStorage,
 			shardDataLoader.shardData.unloadedDataStorage,
-			shardDataLoader.shardData.queriedSeriesStorage,
+			shardDataLoader.shardData.pinnedSeriesStorage,
 			shardDataLoader.shardData.wal,
 			shardID,
 		),
@@ -247,15 +247,15 @@ type ShardLoadResult struct {
 
 // ShardData data for creating a shard.
 type ShardData struct {
-	lss                  *shard.LSS
-	dataStorage          *shard.DataStorage
-	wal                  *Wal
-	unloadedDataStorage  *shard.UnloadedDataStorage
-	queriedSeriesStorage *shard.QueriedSeriesStorage
-	writeSegment         func(io.Writer, *cppbridge.HeadEncodedSegment) (int, error)
-	numberOfSegments     uint32
-	maxSegmentID         uint32
-	walVersion           uint8
+	lss                 *shard.LSS
+	dataStorage         *shard.DataStorage
+	wal                 *Wal
+	unloadedDataStorage *shard.UnloadedDataStorage
+	pinnedSeriesStorage *shard.PinnedSeriesStorage
+	writeSegment        func(io.Writer, *cppbridge.HeadEncodedSegment) (int, error)
+	numberOfSegments    uint32
+	maxSegmentID        uint32
+	walVersion          uint8
 }
 
 //
@@ -344,16 +344,16 @@ func (l *ShardDataLoader) Load(readOnly bool) error {
 		return err
 	}
 
-	queriedSeriesStorageIsEmpty := true
+	pinnedSeriesStorageIsEmpty := true
 	if l.unloadDataStorageInterval > 0 {
 		l.shardData.unloadedDataStorage = shard.NewUnloadedDataStorage(
 			shard.NewAppendFileStorage(GetUnloadedDataStorageFilename(l.dir, l.shardID)),
 		)
-		queriedSeriesStorageIsEmpty, _ = l.loadQueriedSeries()
+		pinnedSeriesStorageIsEmpty, _ = l.loadPinnedSeries()
 	}
 
 	shardWalFileName := shardWalFile.Name()
-	decoder, err := l.loadWalFile(bufio.NewReaderSize(shardWalFile, 1024*1024*10), queriedSeriesStorageIsEmpty)
+	decoder, err := l.loadWalFile(bufio.NewReaderSize(shardWalFile, 1024*1024*10), pinnedSeriesStorageIsEmpty)
 	_ = shardWalFile.Close()
 	if err != nil {
 		return err
@@ -376,7 +376,7 @@ func (l *ShardDataLoader) Load(readOnly bool) error {
 //revive:disable-next-line:flag-parameter this is a flag, but it's more convenient this way
 func (l *ShardDataLoader) loadWalFile(
 	rd io.Reader,
-	queriedSeriesStorageIsEmpty bool,
+	pinnedSeriesStorageIsEmpty bool,
 ) (*cppbridge.HeadWalDecoder, error) {
 	headWalVersion, encoderVersion, _, err := reader.ReadHeader(rd)
 	if err != nil {
@@ -384,7 +384,7 @@ func (l *ShardDataLoader) loadWalFile(
 	}
 
 	var unloader *dataUnloader
-	if !queriedSeriesStorageIsEmpty {
+	if !pinnedSeriesStorageIsEmpty {
 		unloader = &dataUnloader{
 			unloadedDataStorage:   l.shardData.unloadedDataStorage,
 			unloadedIntervalIndex: math.MinInt64,
@@ -566,20 +566,20 @@ func (l *ShardDataLoader) loadSegmentsV2(
 	return numberOfSegments, nil
 }
 
-func (l *ShardDataLoader) loadQueriedSeries() (bool, error) {
-	file1 := shard.NewFileStorage(GetQueriedSeriesStorageFilename(l.dir, l.shardID, 0))
-	file2 := shard.NewFileStorage(GetQueriedSeriesStorageFilename(l.dir, l.shardID, 1))
+func (l *ShardDataLoader) loadPinnedSeries() (bool, error) {
+	file1 := shard.NewFileStorage(GetPinnedSeriesStorageFilename(l.dir, l.shardID, 0))
+	file2 := shard.NewFileStorage(GetPinnedSeriesStorageFilename(l.dir, l.shardID, 1))
 
-	l.shardData.queriedSeriesStorage = shard.NewQueriedSeriesStorage(file1, file2)
+	l.shardData.pinnedSeriesStorage = shard.NewPinnedSeriesStorage(file1, file2)
 
-	if queriedSeries, err := l.shardData.queriedSeriesStorage.Read(); err != nil {
+	if pinnedSeries, err := l.shardData.pinnedSeriesStorage.Read(); err != nil {
 		if file1.IsEmpty() && file2.IsEmpty() {
 			return true, nil
 		}
 
-		logger.Warnf("error loading queried series: %v", err)
-	} else if !l.shardData.dataStorage.SetQueriedSeriesBitset(queriedSeries) {
-		logger.Warnf("error set queried series in storage: %v", err)
+		logger.Warnf("error loading pinned series: %v", err)
+	} else if !l.shardData.dataStorage.SetPinnedSeriesBitset(pinnedSeries) {
+		logger.Warnf("error set pinned series in storage: %v", err)
 	}
 
 	return false, nil
@@ -595,8 +595,10 @@ func GetUnloadedDataStorageFilename(dir string, shardID uint16) string {
 	return filepath.Join(dir, fmt.Sprintf("unloaded_%d.ds", shardID))
 }
 
-// GetQueriedSeriesStorageFilename returns queried series storage file name.
-func GetQueriedSeriesStorageFilename(dir string, shardID uint16, index uint8) string {
+// GetPinnedSeriesStorageFilename returns pinned series storage file name.
+// The "queried_series" file name is historical: the bitmap was called queried before it also pinned series rewritten by
+// the out-of-order merge. It is kept so that heads written by older versions still load.
+func GetPinnedSeriesStorageFilename(dir string, shardID uint16, index uint8) string {
 	return filepath.Join(dir, fmt.Sprintf("queried_series_%d_%d.ds", shardID, index))
 }
 

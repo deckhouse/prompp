@@ -453,7 +453,7 @@ class LoaderUnloaderBigTestFixture : public LoaderUnloaderTestFixture {
 
 TEST_F(LoaderUnloaderBigTestFixture, UnloadAfterQuery) {
   // Arrange
-  storage_.queried_series_bitmap.set({0, 1, 3});
+  storage_.pinned_series_bitmap.set({0, 1, 3});
   const uint32_t chunk_stream_size_in_bits =
       storage_.get_asc_integer_stream<DataChunk::Type::kOpen>(storage_.open_chunks[2].encoder.external_index).size_in_bits();
 
@@ -470,7 +470,7 @@ TEST_F(LoaderUnloaderBigTestFixture, UnloadAfterQuery) {
 
 TEST_F(LoaderUnloaderBigTestFixture, EmptyLoader) {
   // Arrange
-  storage_.queried_series_bitmap.set({2, 3});
+  storage_.pinned_series_bitmap.set({2, 3});
   Loader loader(storage_);
 
   // Act
@@ -482,7 +482,7 @@ TEST_F(LoaderUnloaderBigTestFixture, EmptyLoader) {
 
 TEST_F(LoaderUnloaderBigTestFixture, LoadAll) {
   // Arrange
-  storage_.queried_series_bitmap.set({0, 1});
+  storage_.pinned_series_bitmap.set({0, 1});
   Loader loader(storage_);
 
   unload(stream1_);
