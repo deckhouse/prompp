@@ -107,6 +107,9 @@ func (noopFlagConfig) DisableBlockManagerStorage() {}
 // EnableNewUI is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 func (noopFlagConfig) EnableNewUI() {}
 
+// EnableQueryRangeSplit is a no-op FlagConfig method because prompptool does not serve queries.
+func (noopFlagConfig) EnableQueryRangeSplit() {}
+
 // EnableRuleInstantSelectCache is a no-op FlagConfig method because prompptool does not evaluate rules.
 func (noopFlagConfig) EnableRuleInstantSelectCache() {}
 
