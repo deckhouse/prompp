@@ -13,6 +13,26 @@ import (
 func FuzzEncodeDecodeV3(f *testing.F) {
 	f.Add(uint16(4), int64(100), int64(200), int64(0), false, uint8(StatusActive), uint32(10), int64(1), int64(2))
 
+	f.Add(uint16(4), int64(46), int64(200), int64(-71), false, uint8(4), uint32(10), int64(1), int64(-49))
+	f.Add(uint16(145), int64(239), int64(200), int64(0), false, uint8(4), uint32(137), int64(1), int64(2))
+	f.Add(uint16(145), int64(239), int64(200), int64(-15), false, uint8(134), uint32(137), int64(-8), int64(-13))
+	f.Add(uint16(4), int64(195), int64(200), int64(0), false, uint8(4), uint32(10), int64(1), int64(2))
+	f.Add(uint16(4), int64(195), int64(200), int64(0), true, uint8(4), uint32(10), int64(1), int64(2))
+	f.Add(uint16(4), int64(100), int64(200), int64(18), false, uint8(4), uint32(10), int64(1), int64(2))
+	f.Add(uint16(4), int64(46), int64(200), int64(-71), false, uint8(4), uint32(10), int64(1), int64(2))
+	f.Add(uint16(4), int64(66), int64(110), int64(0), false, uint8(4), uint32(0), int64(1), int64(2))
+	f.Add(uint16(4), int64(114), int64(200), int64(-71), false, uint8(4), uint32(10), int64(-21), int64(-52))
+	f.Add(uint16(4), int64(-3), int64(200), int64(-71), false, uint8(4), uint32(1), int64(-90), int64(-29))
+	f.Add(uint16(4), int64(46), int64(200), int64(-71), false, uint8(4), uint32(10), int64(1), int64(-49))
+	f.Add(uint16(145), int64(239), int64(200), int64(0), false, uint8(4), uint32(137), int64(1), int64(2))
+	f.Add(uint16(145), int64(239), int64(200), int64(-15), false, uint8(134), uint32(137), int64(-8), int64(-13))
+	f.Add(uint16(4), int64(195), int64(200), int64(0), false, uint8(4), uint32(10), int64(1), int64(2))
+	f.Add(uint16(4), int64(195), int64(200), int64(0), true, uint8(4), uint32(10), int64(1), int64(2))
+	f.Add(uint16(4), int64(100), int64(200), int64(18), false, uint8(4), uint32(10), int64(1), int64(2))
+	f.Add(uint16(4), int64(46), int64(200), int64(-71), false, uint8(4), uint32(10), int64(1), int64(2))
+	f.Add(uint16(4), int64(66), int64(110), int64(0), false, uint8(4), uint32(0), int64(1), int64(2))
+	f.Add(uint16(4), int64(114), int64(200), int64(-71), false, uint8(4), uint32(10), int64(-21), int64(-52))
+
 	f.Fuzz(func(
 		t *testing.T,
 		numberOfShards uint16,

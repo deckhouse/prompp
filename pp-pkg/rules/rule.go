@@ -40,10 +40,17 @@ type Rule interface {
 	// Labels of the rule.
 	Labels() labels.Labels
 	// Eval evaluates the rule, including any associated recording or alerting actions.
-	Eval(ctx context.Context, queryOffset time.Duration, evaluationTime time.Time, queryFunc QueryFunc, externalURL *url.URL, limit int) (promql.Vector, error)
+	Eval(
+		ctx context.Context,
+		queryOffset time.Duration,
+		evaluationTime time.Time,
+		queries RuleQueries,
+		externalURL *url.URL,
+		limit int,
+	) (promql.Vector, error)
 	// String returns a human-readable string representation of the rule.
 	String() string
-	// Query returns the rule query expression.
+	// Query returns the rule's read-only query expression.
 	Query() parser.Expr
 	// SetLastError sets the current error experienced by the rule.
 	SetLastError(error)
@@ -77,4 +84,13 @@ type Rule interface {
 	// any other rule in the group. In case this function returns false there's no such guarantee, which
 	// means the rule may or may not depend on other rules.
 	NoDependencyRules() bool
+}
+
+// ruleExprText saves the query's diagnostic text without requiring an expression for state-only use.
+func ruleExprText(expr parser.Expr) string {
+	if expr == nil {
+		return ""
+	}
+
+	return expr.String()
 }
