@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
@@ -43,6 +44,13 @@ const (
 
 	// featuresDefaultEnv is the environment variable with the default feature flags to compare with.
 	featuresDefaultEnv = "PROMPP_FEATURES_DEFAULT"
+
+	// defaultMadviseColdInterval is the interval between the madvise(MADV_COLD) passes
+	// if the enable_madvise_cold feature has no value.
+	defaultMadviseColdInterval = time.Minute
+
+	// minMadviseColdInterval is the lower limit of the interval between the madvise(MADV_COLD) passes.
+	minMadviseColdInterval = 10 * time.Second
 )
 
 // FlagConfig is an interface that allows for the configuration of feature flags in the system.
@@ -167,6 +175,9 @@ func applyFeature(logger log.Logger, cfg FlagConfig, cppFeatures *cppbridge.Feat
 	case "enable_madvise_random":
 		fileutil.EnabledMADVRANDOM = true
 		_ = level.Info(logger).Log(msgStr, "MADV_RANDOM for mmaped files is enabled.")
+
+	case "enable_madvise_cold":
+		setMadviseCold(logger, fvalue)
 
 	case "disable_scraper_full_utf8":
 		cppFeatures.DisableScraperFullUTF8()
@@ -330,6 +341,47 @@ func setDefaultSampleAgeLimit(logger log.Logger, fvalue string) {
 	)
 
 	remotewriter.DefaultSampleAgeLimit = defaultSampleAgeLimit
+}
+
+// parseMadviseColdInterval returns the interval between the madvise(MADV_COLD) passes:
+// the default for an empty value, at least minMadviseColdInterval otherwise.
+func parseMadviseColdInterval(fvalue string) (time.Duration, error) {
+	fvalue = strings.TrimSpace(fvalue)
+	if fvalue == "" {
+		return defaultMadviseColdInterval, nil
+	}
+
+	interval, err := model.ParseDuration(fvalue)
+	if err != nil {
+		return 0, err
+	}
+
+	return max(time.Duration(interval), minMadviseColdInterval), nil
+}
+
+// setMadviseCold starts the periodic madvise(MADV_COLD) pass over the mmaped files.
+// The feature value is the interval between the passes.
+func setMadviseCold(logger log.Logger, fvalue string) {
+	interval, err := parseMadviseColdInterval(fvalue)
+	if err != nil {
+		_ = level.Error(logger).Log(
+			msgStr, "Error parsing enable_madvise_cold value, MADV_COLD for mmaped files is not enabled.",
+			errStr, err,
+		)
+
+		return
+	}
+
+	if err = fileutil.StartMadviseCold(interval); err != nil {
+		_ = level.Warn(logger).Log(
+			msgStr, "MADV_COLD is not supported, MADV_COLD for mmaped files is not enabled.",
+			errStr, err,
+		)
+
+		return
+	}
+
+	_ = level.Info(logger).Log(msgStr, "MADV_COLD for mmaped files is enabled.", "interval", interval)
 }
 
 // setDisableCoredumps disables core dumps for the application and logs the result.
@@ -498,6 +550,14 @@ func normalizeFeatureValue(fname, fvalue string) string {
 		}
 
 		return d.String()
+
+	case "enable_madvise_cold":
+		interval, err := parseMadviseColdInterval(fvalue)
+		if err != nil {
+			return fvalue
+		}
+
+		return interval.String()
 
 	default:
 		return fvalue
