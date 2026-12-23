@@ -201,6 +201,9 @@ func (s *FeaturesDefaultSuite) TestEmptyDefaultDiffersFromNonEmptyFeatures() {
 // noopFlagConfig implements FlagConfig.
 type noopFlagConfig struct{}
 
+// DisableNewSDManager implements FlagConfig.
+func (noopFlagConfig) DisableNewSDManager() {}
+
 // DisableBlockManagerStorage implements FlagConfig.
 func (noopFlagConfig) DisableBlockManagerStorage() {}
 
@@ -223,10 +226,16 @@ func (noopFlagConfig) SetLabelReplaceRegexCacheSize(int) {}
 type recordingFlagConfig struct {
 	noopFlagConfig
 
+	disableNewSDManager          bool
 	enableQueryRangeSplit        bool
 	enableRuleInstantSelectCache bool
 	labelReplaceCacheSize        int
 	labelReplaceRegexCacheSize   int
+}
+
+// DisableNewSDManager implements [FlagConfig].
+func (c *recordingFlagConfig) DisableNewSDManager() {
+	c.disableNewSDManager = true
 }
 
 // EnableQueryRangeSplit implements [FlagConfig].
@@ -259,6 +268,18 @@ func TestRuleInstantSelectCacheFeature(t *testing.T) {
 
 	// Assert
 	require.True(t, cfg.enableRuleInstantSelectCache)
+}
+
+func TestDisableNewSDManagerFeature(t *testing.T) {
+	// Arrange
+	cfg := &recordingFlagConfig{}
+	t.Setenv(featuresEnv, "disable_new_sd_manager")
+
+	// Act
+	ReadPromPPFeatures(log.NewNopLogger(), cfg, prometheus.NewRegistry())
+
+	// Assert
+	require.True(t, cfg.disableNewSDManager)
 }
 
 func TestQueryRangeSplitFeature(t *testing.T) {

@@ -50,6 +50,9 @@ type FlagConfig interface {
 	// DisableBlockManagerStorage disables the storage of blocks in the block manager.
 	DisableBlockManagerStorage()
 
+	// DisableNewSDManager switches service discovery back to the legacy manager.
+	DisableNewSDManager()
+
 	// EnableNewUI serves the Mantine-based web UI instead of the old React app.
 	EnableNewUI()
 
@@ -152,6 +155,12 @@ func applyFeature(logger log.Logger, cfg FlagConfig, cppFeatures *cppbridge.Feat
 		cfg.DisableBlockManagerStorage()
 		_ = level.Info(logger).Log(
 			msgStr, "Block-manager historical storage is disabled; using pre-PR-377 TSDB storage.",
+		)
+
+	case "disable_new_sd_manager":
+		cfg.DisableNewSDManager()
+		_ = level.Info(logger).Log(
+			msgStr, "New service discovery manager is disabled; using the legacy manager.",
 		)
 
 	case "disable_coredumps":
