@@ -18,3 +18,4 @@ The documentation is available alongside all the project documentation at
 - [Storage](storage.md)
 - [Federation](federation.md)
 - [Migration](migration.md)
+- [Prom++ feature options](prompp_feature_flags.md)
