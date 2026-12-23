@@ -229,6 +229,9 @@ func (m *Manager) ApplyConfig(cfg map[string]Configs) error {
 			}
 
 			prov.cancel()
+			for s := range prov.subs {
+				m.metrics.DiscoveredTargets.DeleteLabelValues(s)
+			}
 			prov.mu.RUnlock()
 			continue
 		}
@@ -245,7 +248,7 @@ func (m *Manager) ApplyConfig(cfg map[string]Configs) error {
 			// Remove obsolete subs' targets.
 			if _, ok := prov.newSubs[s]; !ok {
 				delete(m.targets, poolKey{s, prov.name})
-				m.metrics.DiscoveredTargets.DeleteLabelValues(m.name, s)
+				m.metrics.DiscoveredTargets.DeleteLabelValues(s)
 			}
 		}
 		// Set metrics and targets for new subs.

@@ -16,9 +16,11 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1612,4 +1614,157 @@ func TestConfigReloadAndShutdownRace(t *testing.T) {
 
 	cancel()
 	wgBg.Wait()
+}
+
+// receiveSync returns the next update of the manager or fails the test.
+func receiveSync(t *testing.T, m *Manager) map[string][]*targetgroup.Group {
+	t.Helper()
+	select {
+	case tgs := <-m.SyncCh():
+		return tgs
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "no update from the discovery manager")
+		return nil
+	}
+}
+
+// countingConfig is a config whose discoverers count how many times they were
+// created and stopped. Two values with the same id and counters are equal for
+// the manager, as two reads of an unchanged configuration file are.
+type countingConfig struct {
+	id      string
+	created *atomic.Int32
+	stopped *atomic.Int32
+}
+
+// NewDiscovererMetrics implements Config.
+func (countingConfig) NewDiscovererMetrics(prometheus.Registerer, RefreshMetricsInstantiator) DiscovererMetrics {
+	return &NoopDiscovererMetrics{}
+}
+
+// Name implements Config.
+func (countingConfig) Name() string { return "counting" }
+
+// NewDiscoverer implements Config.
+func (c countingConfig) NewDiscoverer(DiscovererOptions) (Discoverer, error) {
+	c.created.Add(1)
+	return countingDiscoverer(c), nil
+}
+
+type countingDiscoverer countingConfig
+
+// Run implements Discoverer.
+func (d countingDiscoverer) Run(ctx context.Context, up chan<- []*targetgroup.Group) {
+	defer d.stopped.Add(1)
+	tgs := []*targetgroup.Group{{
+		Source:  d.id,
+		Targets: []model.LabelSet{{model.AddressLabel: model.LabelValue(d.id + ":9090")}},
+	}}
+	select {
+	case up <- tgs:
+	case <-ctx.Done():
+		return
+	}
+	<-ctx.Done()
+}
+
+// A reload with an unchanged SD configuration must keep the running
+// discoverers. Only the discoverer whose configuration changed is restarted.
+func TestConfigReloadKeepsUnchangedDiscoverers(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reg := prometheus.NewRegistry()
+	_, sdMetrics := NewTestMetrics(t, reg)
+
+	discoveryManager := NewManager(ctx, log.NewNopLogger(), reg, sdMetrics)
+	require.NotNil(t, discoveryManager)
+	discoveryManager.updatert = 100 * time.Millisecond
+	go discoveryManager.Run()
+
+	var created, stopped atomic.Int32
+	newCfg := func(changedID string) map[string]Configs {
+		return map[string]Configs{
+			"kept":    {countingConfig{id: "kept", created: &created, stopped: &stopped}},
+			"changed": {countingConfig{id: changedID, created: &created, stopped: &stopped}},
+		}
+	}
+
+	// waitSynced reads updates until both jobs have their target.
+	waitSynced := func() map[string][]*targetgroup.Group {
+		t.Helper()
+		for {
+			tgs := receiveSync(t, discoveryManager)
+			if len(tgs["kept"]) == 1 && len(tgs["changed"]) == 1 {
+				return tgs
+			}
+		}
+	}
+
+	require.NoError(t, discoveryManager.ApplyConfig(newCfg("before")))
+	waitSynced()
+	keptProvider := discoveryManager.Providers()[0]
+	if keptProvider.Config().(countingConfig).id != "kept" {
+		keptProvider = discoveryManager.Providers()[1]
+	}
+
+	// Act: reload three times without a change.
+	for range 3 {
+		require.NoError(t, discoveryManager.ApplyConfig(newCfg("before")))
+	}
+
+	// Assert
+	require.Equal(t, int32(2), created.Load(), "an unchanged reload must not create discoverers")
+	// The update that the reload triggers still carries the targets of both jobs.
+	syncedTargets := receiveSync(t, discoveryManager)
+	verifySyncedPresence(t, syncedTargets, "kept", "{__address__=\"kept:9090\"}", true)
+	verifySyncedPresence(t, syncedTargets, "changed", "{__address__=\"before:9090\"}", true)
+	require.Never(t, func() bool { return stopped.Load() != 0 }, 300*time.Millisecond, 10*time.Millisecond,
+		"an unchanged reload must not stop discoverers")
+
+	// Act: change the configuration of one job only.
+	require.NoError(t, discoveryManager.ApplyConfig(newCfg("after")))
+
+	// Assert
+	require.Equal(t, int32(3), created.Load(), "only the changed discoverer is created again")
+	require.Eventually(t, func() bool { return stopped.Load() == 1 }, time.Second, 10*time.Millisecond,
+		"only the changed discoverer is stopped")
+	require.True(t, slices.Contains(discoveryManager.Providers(), keptProvider), "the unchanged provider is kept")
+	require.True(t, keptProvider.IsStarted())
+}
+
+// The prometheus_sd_discovered_targets series of a job must go away when a
+// reload removes the job, both when its provider stops and when the provider
+// continues to serve another job.
+func TestDiscoveredTargetsMetricIsDeletedWithJob(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reg := prometheus.NewRegistry()
+	_, sdMetrics := NewTestMetrics(t, reg)
+
+	discoveryManager := NewManager(ctx, log.NewNopLogger(), reg, sdMetrics)
+	require.NotNil(t, discoveryManager)
+	discoveryManager.updatert = 100 * time.Millisecond
+	go discoveryManager.Run()
+
+	require.NoError(t, discoveryManager.ApplyConfig(map[string]Configs{
+		"own-provider":    {staticConfig("foo:9090")},
+		"shared-provider": {staticConfig("bar:9090")},
+		"stays":           {staticConfig("bar:9090")},
+	}))
+	receiveSync(t, discoveryManager)
+	require.Equal(t, 3, client_testutil.CollectAndCount(discoveryManager.metrics.DiscoveredTargets))
+
+	// Act
+	require.NoError(t, discoveryManager.ApplyConfig(map[string]Configs{
+		"stays": {staticConfig("bar:9090")},
+	}))
+	receiveSync(t, discoveryManager)
+
+	// Assert
+	require.Equal(t, 1, client_testutil.CollectAndCount(discoveryManager.metrics.DiscoveredTargets))
+	require.Equal(t, 1.0, client_testutil.ToFloat64(discoveryManager.metrics.DiscoveredTargets.WithLabelValues("stays")))
 }
