@@ -274,15 +274,15 @@ func (b *Builder) createShardOnDisk(
 	}
 
 	var unloadedDataStorage *shard.UnloadedDataStorage
-	var queriedSeriesStorage *shard.QueriedSeriesStorage
+	var pinnedSeriesStorage *shard.PinnedSeriesStorage
 	if b.unloadDataStorageInterval != 0 {
 		unloadedDataStorage = shard.NewUnloadedDataStorage(
 			shard.NewAppendFileStorage(GetUnloadedDataStorageFilename(headDir, shardID)),
 		)
 
-		queriedSeriesStorage = shard.NewQueriedSeriesStorage(
-			shard.NewFileStorage(GetQueriedSeriesStorageFilename(headDir, shardID, 0)),
-			shard.NewFileStorage(GetQueriedSeriesStorageFilename(headDir, shardID, 1)),
+		pinnedSeriesStorage = shard.NewPinnedSeriesStorage(
+			shard.NewFileStorage(GetPinnedSeriesStorageFilename(headDir, shardID, 0)),
+			shard.NewFileStorage(GetPinnedSeriesStorageFilename(headDir, shardID, 1)),
 		)
 	}
 
@@ -290,7 +290,7 @@ func (b *Builder) createShardOnDisk(
 		lss,
 		shard.NewDataStorage(true, true),
 		unloadedDataStorage,
-		queriedSeriesStorage,
+		pinnedSeriesStorage,
 		wal.NewWal(shardWalEncoder, sw, walVersion, lss, b.maxSegmentSize, shardID, b.registerer),
 		shardID,
 	), nil

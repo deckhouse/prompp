@@ -809,17 +809,17 @@ void prompp_primitives_lss_find_or_emplace_builder(void* args, void* res);
 void prompp_primitives_lss_query_selector(void* args, void* res);
 
 /**
- * @brief query selector from lss for label matchers
+ * @brief query a snapshot, consuming the selector
  *
  * @param args {
- *     snapshot uintptr // pointer to snapshot
- *     selector uintptr // pointer to constructed selector
+ *     snapshot    uintptr // pointer to snapshot
+ *     selector    uintptr // pointer to constructed selector
+ *     sort_series bool    // sort IDs by label sets
  * }
  *
  * @param res {
- *     matches           []uint32 // matched series ids
- *     label_set_lengths []uint16 // slice of series label set length
- *     status            uint32   // query status
+ *     matches []uint32 // matched series ids
+ *     status  uint32   // query status
  * }
  */
 void prompp_primitives_snapshot_query(void* args, void* res);
@@ -852,9 +852,8 @@ void prompp_primitives_group_series_by_label_names_result_free(void* args);
  * @brief free label set matches returned by prompp_primitives_snapshot_query
  *
  * @param args {
- *     matches           []uint32 // matched series ids
- *     label_set_lengths []uint16 // slice of series label set length
- *     status            uint32   // query status
+ *     matches []uint32 // matched series ids
+ *     status  uint32   // query status
  * }
  */
 void prompp_primitives_lss_query_result_free(void* args);
@@ -1687,46 +1686,46 @@ void prompp_series_data_data_storage_time_interval(void* args, void* res);
 void prompp_series_data_data_storage_non_empty_quants(void* args, void* res);
 
 /**
- * @brief Get queried series bitset memory size
+ * @brief Get pinned series bitset memory size
  *
  * @param args {
  *     dataStorage uintptr // pointer to constructed data storage
  * }
  *
  * @param res {
- *     size uint32 // queried series bitset memory size
+ *     size uint32 // pinned series bitset memory size
  * }
  *
  */
-void prompp_series_data_data_storage_queried_series_bitset_size(void* args, void* res);
+void prompp_series_data_data_storage_pinned_series_bitset_size(void* args, void* res);
 
 /**
- * @brief Get queried series bitset memory
+ * @brief Get pinned series bitset memory
  *
  * @param args {
  *     dataStorage uintptr // pointer to constructed data storage
  * }
  *
  * @param res {
- *     queriedSeries []byte // queried series bitset (memory allocated in c++)
+ *     pinnedSeries []byte // pinned series bitset (memory allocated in c++)
  * }
  *
  */
-void prompp_series_data_data_storage_queried_series_bitset(void* args, void* res);
+void prompp_series_data_data_storage_pinned_series_bitset(void* args, void* res);
 
 /**
- * @brief Get queried series bitset memory
+ * @brief Get pinned series bitset memory
  *
  * @param args {
  *     dataStorage uintptr // pointer to constructed data storage
- *     queriedSeries []byte // queried series bitset memory
+ *     pinnedSeries []byte // pinned series bitset memory
  * }
  *
  * @param res {
  *     result bool // load result
  * }
  */
-void prompp_series_data_data_storage_queried_series_set_bitset(void* args, void* res);
+void prompp_series_data_data_storage_pinned_series_set_bitset(void* args, void* res);
 
 /**
  * @brief Queries data storage and serializes result.
@@ -1966,7 +1965,7 @@ void prompp_series_data_data_storage_unloader_create_snapshot(void* args, void* 
 void prompp_series_data_data_storage_unloader_unload(void* args);
 
 /**
- * @brief Construct Loader to load previously unqueried series
+ * @brief Construct Loader to load previously unloaded series
  *
  * @param args {
  *     dataStorage uintptr // pointer to constructed data storage
@@ -1980,7 +1979,7 @@ void prompp_series_data_data_storage_unloader_unload(void* args);
 void prompp_series_data_data_storage_loader_ctor(void* args, void* res);
 
 /**
- * @brief Construct RevertableLoader to load previously unqueried series
+ * @brief Construct RevertableLoader to load previously unloaded series
  *
  * @param args {
  *     lss uintptr            // pointer to constructed label sets
@@ -2640,6 +2639,7 @@ void prompp_wal_protobuf_hashdex_ctor(void* args, void* res);
  *     cluster string // value of label cluster from first sample
  *     replica string // value of label __replica__ from first sample
  *     error   []byte // error string if thrown
+ *     skipped_series_with_duplicate_label_name uint32 // number of series skipped because of a repeated label name
  * }
  */
 void prompp_wal_protobuf_hashdex_snappy_presharding(void* args, void* res);

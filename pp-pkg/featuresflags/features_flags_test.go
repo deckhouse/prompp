@@ -217,6 +217,12 @@ func (noopFlagConfig) SetHeadInitialShards(uint16) {}
 // SetHeadShardPin implements [FlagConfig].
 func (noopFlagConfig) SetHeadShardPin(uint16) {}
 
+// EnableQueryRangeSplit implements FlagConfig.
+func (noopFlagConfig) EnableQueryRangeSplit() {}
+
+// EnableRuleInstantSelectCache implements [FlagConfig].
+func (noopFlagConfig) EnableRuleInstantSelectCache() {}
+
 // SetLabelReplaceCacheSize implements FlagConfig.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}
 
@@ -227,10 +233,22 @@ func (noopFlagConfig) SetLabelReplaceRegexCacheSize(int) {}
 type recordingFlagConfig struct {
 	noopFlagConfig
 
-	labelReplaceCacheSize      int
-	labelReplaceRegexCacheSize int
-	headInitialShards          uint16
-	headShardPin               uint16
+	enableQueryRangeSplit        bool
+	enableRuleInstantSelectCache bool
+	labelReplaceCacheSize        int
+	labelReplaceRegexCacheSize   int
+	headInitialShards            uint16
+	headShardPin                 uint16
+}
+
+// EnableQueryRangeSplit implements [FlagConfig].
+func (c *recordingFlagConfig) EnableQueryRangeSplit() {
+	c.enableQueryRangeSplit = true
+}
+
+// EnableRuleInstantSelectCache implements [FlagConfig].
+func (c *recordingFlagConfig) EnableRuleInstantSelectCache() {
+	c.enableRuleInstantSelectCache = true
 }
 
 // SetHeadInitialShards implements [FlagConfig].
@@ -282,6 +300,42 @@ func TestHeadShardFeatures(t *testing.T) {
 			require.Equal(t, tc.initial, cfg.headInitialShards)
 		})
 	}
+}
+
+func TestRuleInstantSelectCacheFeature(t *testing.T) {
+	// Arrange
+	cfg := &recordingFlagConfig{}
+	t.Setenv(featuresEnv, "enable_rule_instant_select_cache")
+
+	// Act
+	ReadPromPPFeatures(log.NewNopLogger(), cfg, prometheus.NewRegistry())
+
+	// Assert
+	require.True(t, cfg.enableRuleInstantSelectCache)
+}
+
+func TestQueryRangeSplitFeature(t *testing.T) {
+	// Arrange
+	cfg := &recordingFlagConfig{}
+	t.Setenv(featuresEnv, "enable_query_range_split")
+
+	// Act
+	ReadPromPPFeatures(log.NewNopLogger(), cfg, prometheus.NewRegistry())
+
+	// Assert
+	require.True(t, cfg.enableQueryRangeSplit)
+}
+
+func TestQueryRangeSplitFeatureIsOffByDefault(t *testing.T) {
+	// Arrange
+	cfg := &recordingFlagConfig{}
+	t.Setenv(featuresEnv, "")
+
+	// Act
+	ReadPromPPFeatures(log.NewNopLogger(), cfg, prometheus.NewRegistry())
+
+	// Assert
+	require.False(t, cfg.enableQueryRangeSplit)
 }
 
 type LabelReplaceCacheSizeSuite struct {

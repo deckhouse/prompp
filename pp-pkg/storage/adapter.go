@@ -10,6 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/prometheus/prometheus/config"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp-pkg/model"
 	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 	aobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/appender"
@@ -43,6 +44,9 @@ type appendRequest struct {
 	state       *cppbridge.StateV2
 	commitToWal bool
 	observation aobservations.Observation
+	// duplicateLabelNameSeriesSkipped is the number of Remote Write series that the hashdex skipped
+	// because of a repeated label name.
+	duplicateLabelNameSeriesSkipped uint32
 }
 
 //
@@ -67,10 +71,12 @@ type Adapter struct {
 	storageQuerierMetrics *querier.Metrics
 	appendDuration        prometheus.Histogram
 	samplesAppended       prometheus.Counter
-	appendRecorders       appender.Recorders
-	appendObservations    *aobservations.Observations
-	queryObservations     *qobservations.Observations
-	resourceObservations  *robservations.Observations
+	// duplicateLabelNameSeriesSkipped counts Remote Write series skipped because of a repeated label name.
+	duplicateLabelNameSeriesSkipped prometheus.Counter
+	appendRecorders                 appender.Recorders
+	appendObservations              *aobservations.Observations
+	queryObservations               *qobservations.Observations
+	resourceObservations            *robservations.Observations
 
 	clock              clockwork.Clock
 	autoSharding       *autosharding.Observer
@@ -114,6 +120,10 @@ func NewAdapter(
 			Name:        "prometheus_tsdb_head_samples_appended_total",
 			Help:        "Total number of appended samples.",
 			ConstLabels: prometheus.Labels{"type": "float"},
+		}),
+		duplicateLabelNameSeriesSkipped: factory.NewCounter(prometheus.CounterOpts{
+			Name: "prompp_remote_write_duplicate_label_name_series_skipped_total",
+			Help: "Total number of Remote Write series skipped because they have a repeated label name.",
 		}),
 		appendRecorders:    appender.NewRecorders(registerer),
 		appendObservations: util.MustRegisterOrGet(registerer, aobservations.NewObservations(clock)),
@@ -178,10 +188,15 @@ func (ar *Adapter) AppendSnappyProtobuf(
 
 	size := hx.InputSize()
 	observation.SetInput(uint64(size.Samples), uint64(size.Series))
-	_, err = ar.append(ctx, appendRequest{
+	request := appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hx}, state: state,
 		commitToWal: commitToWal, observation: observation,
-	})
+	}
+	if phx, ok := hx.(*cppbridge.WALProtobufHashdex); ok {
+		request.duplicateLabelNameSeriesSkipped = phx.SkippedSeriesWithDuplicateLabelName()
+	}
+
+	_, err = ar.append(ctx, request)
 
 	return err
 }
@@ -303,6 +318,21 @@ func (ar *Adapter) HeadQuerier(mint, maxt int64) (storage.Querier, error) {
 	), nil
 }
 
+// HeadSeriesCount returns the number of series in the active head that match the given label
+// matchers. It does not read the series data.
+func (ar *Adapter) HeadSeriesCount(ctx context.Context, matchers []*labels.Matcher) (int, error) {
+	ahead := ar.proxy.Get()
+	return querier.NewQuerier(
+		ahead,
+		querier.NewNoOpShardedDeduplicator,
+		0,
+		0,
+		ar.scrapeInterval.Load(),
+		headTimeInterval(ahead).MinT,
+		ar.activeQuerierMetrics,
+	).SeriesCount(ctx, matchers...)
+}
+
 // HeadStatus returns stats of [pp_storage.Head].
 func (ar *Adapter) HeadStatus(ctx context.Context, limit int) (*querier.HeadStatus, error) {
 	return querier.QueryHeadStatus(ctx, ar.proxy.Get(), limit)
@@ -326,18 +356,17 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 	aTimeInterval := headTimeInterval(ahead)
 
 	if activeHeadIsInQueryRange(aTimeInterval, mint, maxt) {
-		queriers = append(
-			queriers,
-			querier.NewQuerier(
-				ahead,
-				querier.NewNoOpShardedDeduplicator,
-				mint,
-				maxt,
-				ar.scrapeInterval.Load(),
-				aTimeInterval.MinT,
-				ar.activeQuerierMetrics,
-			),
+		q := querier.NewQuerier(
+			ahead,
+			querier.NewNoOpShardedDeduplicator,
+			mint,
+			maxt,
+			ar.scrapeInterval.Load(),
+			aTimeInterval.MinT,
+			ar.activeQuerierMetrics,
 		)
+		q.EnableInstantSelectCache()
+		queriers = append(queriers, q)
 	}
 
 	for _, head := range ar.proxy.Heads() {
@@ -441,6 +470,8 @@ func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cpp
 
 		return stats, nil
 	}
+
+	ar.duplicateLabelNameSeriesSkipped.Add(float64(request.duplicateLabelNameSeriesSkipped))
 
 	lap := ar.appendRecorders.Stages.StartAt(request.observation.Wait(), ar.appendObservations)
 	var finished int64

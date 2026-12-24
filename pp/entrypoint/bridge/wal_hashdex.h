@@ -57,6 +57,7 @@ void prompp_wal_protobuf_hashdex_ctor(void* args, void* res);
  *     cluster string // value of label cluster from first sample
  *     replica string // value of label __replica__ from first sample
  *     error   []byte // error string if thrown
+ *     skipped_series_with_duplicate_label_name uint32 // number of series skipped because of a repeated label name
  * }
  */
 void prompp_wal_protobuf_hashdex_snappy_presharding(void* args, void* res);
