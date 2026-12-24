@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 
 #include "scraper.h"
 #include "wal/hashdex/metric.h"
@@ -84,6 +85,27 @@ TEST_P(PrometheusScraperFixture, LegacyPerTokenUtf8Validation) {
 }
 
 INSTANTIATE_TEST_SUITE_P(EmptyBuffer, PrometheusScraperFixture, testing::Values(ScraperCase{.buffer = "", .result = Error::kNoError, .metrics = {}}));
+
+INSTANTIATE_TEST_SUITE_P(DuplicateLabelNames,
+                         PrometheusScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"api\",zone=\"east\",job=\"api\"} 1\n", .result = Error::kDuplicateLabelName},
+                                         ScraperCase{.buffer = "metric{job=\"api\",job=\"worker\"} 1\n", .result = Error::kDuplicateLabelName},
+                                         ScraperCase{.buffer = "metric{__name__=\"other\"} 1\n", .result = Error::kDuplicateLabelName}));
+
+INSTANTIATE_TEST_SUITE_P(RepeatedLabelNamesWithEmptyValues,
+                         PrometheusScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"api\",\"job\"=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .metrics = {Metric{.timeseries = {LabelViewSet{{"__name__", "metric"}, {"job", "api"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}},
+                                         ScraperCase{.buffer = "metric{job=\"\",job=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .metrics = {Metric{.timeseries = {LabelViewSet{{"__name__", "metric"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}},
+                                         ScraperCase{.buffer = "metric{__name__=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .metrics = {Metric{.timeseries = {LabelViewSet{{"__name__", "metric"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}}));
 
 INSTANTIATE_TEST_SUITE_P(Comment, PrometheusScraperFixture, testing::Values(ScraperCase{.buffer = "# comment\n", .result = Error::kNoError, .metrics = {}}));
 
@@ -535,6 +557,17 @@ INSTANTIATE_TEST_SUITE_P(EmptyBuffer,
                          OpenMetricsScraperFixture,
                          testing::Values(ScraperCase{.buffer = "# EOF", .result = Error::kNoError, .metrics = {}},
                                          ScraperCase{.buffer = "# EOF\n", .result = Error::kNoError, .metrics = {}}));
+
+INSTANTIATE_TEST_SUITE_P(DuplicateLabelNames,
+                         OpenMetricsScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"api\",job=\"worker\"} 1\n# EOF\n", .result = Error::kDuplicateLabelName}));
+
+INSTANTIATE_TEST_SUITE_P(RepeatedLabelNamesWithEmptyValues,
+                         OpenMetricsScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"\",job=\"api\"} 1\n# EOF\n",
+                                                     .result = Error::kNoError,
+                                                     .metrics = {Metric{.timeseries = {LabelViewSet{{"__name__", "metric"}, {"job", "api"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}}));
 
 INSTANTIATE_TEST_SUITE_P(
     InvalidInput,
@@ -1029,6 +1062,69 @@ TYPED_TEST(ScraperReuseFixture, InvalidUtf8DiscardsPreviousParse) {
   EXPECT_EQ(Error::kInvalidUtf8, result);
   EXPECT_TRUE(metrics.empty());
   EXPECT_TRUE(metadata.empty());
+}
+
+std::string make_wide_scrape(std::string_view last_label) {
+  std::string buffer = "metric{label_1000=\"east\",";
+  for (unsigned index = 1001; index <= 1300; ++index) {
+    buffer += "label_" + std::to_string(index) + "=\"\",";
+  }
+  buffer += "job=\"api\",";
+  buffer += last_label;
+  buffer += "} 1\n# EOF\n";
+  return buffer;
+}
+
+template <class Scraper>
+class WideScraperLabelsFixture : public ::testing::Test {};
+
+TYPED_TEST_SUITE(WideScraperLabelsFixture, ScraperTypes);
+
+TYPED_TEST(WideScraperLabelsFixture, PreservesHashWithWideLabelSet) {
+  // Arrange
+  TypeParam scraper;
+  auto buffer = make_wide_scrape("label_1301=\"\"");
+  const LabelViewSet expected{{"__name__", "metric"}, {"job", "api"}, {"label_1000", "east"}};
+
+  // Act
+  const auto error = scraper.parse(buffer, kDefaultTimestamp);
+  const auto metrics = PromPP::WAL::hashdex::get_metrics(scraper);
+
+  // Assert
+  ASSERT_EQ(Error::kNoError, error);
+  ASSERT_EQ(1U, metrics.size());
+  EXPECT_EQ(expected, metrics.front().timeseries.label_set());
+  EXPECT_EQ(hash_value(expected), metrics.front().hash);
+}
+
+TYPED_TEST(WideScraperLabelsFixture, AcceptsRepeatedEmptyLabelInWideLabelSet) {
+  // Arrange
+  TypeParam scraper;
+  auto buffer = make_wide_scrape("label_1001=\"\"");
+  const LabelViewSet expected{{"__name__", "metric"}, {"job", "api"}, {"label_1000", "east"}};
+
+  // Act
+  const auto error = scraper.parse(buffer, kDefaultTimestamp);
+  const auto metrics = PromPP::WAL::hashdex::get_metrics(scraper);
+
+  // Assert
+  ASSERT_EQ(Error::kNoError, error);
+  ASSERT_EQ(1U, metrics.size());
+  EXPECT_EQ(expected, metrics.front().timeseries.label_set());
+  EXPECT_EQ(hash_value(expected), metrics.front().hash);
+}
+
+TYPED_TEST(WideScraperLabelsFixture, RejectsDuplicateLabelInWideLabelSet) {
+  // Arrange
+  TypeParam scraper;
+  auto buffer = make_wide_scrape("label_1000=\"west\"");
+
+  // Act
+  const auto error = scraper.parse(buffer, kDefaultTimestamp);
+
+  // Assert
+  EXPECT_EQ(Error::kDuplicateLabelName, error);
+  EXPECT_EQ(0U, scraper.metrics().size());
 }
 
 // Builds a scrape buffer whose real `# TYPE`/metric lines sit past the 4 GiB mark, preceded by
