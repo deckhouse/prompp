@@ -224,9 +224,9 @@ func (s *HeadLoadSuite) TestLoadWithDisabledDataUnloading() {
 	// Assert
 	s.Require().NoError(err)
 	s.Nil(s.shards(loadedHead)[0].UnloadedDataStorage())
-	s.Nil(s.shards(loadedHead)[0].QueriedSeriesStorage())
+	s.Nil(s.shards(loadedHead)[0].PinnedSeriesStorage())
 	s.Nil(s.shards(loadedHead)[1].UnloadedDataStorage())
-	s.Nil(s.shards(loadedHead)[1].QueriedSeriesStorage())
+	s.Nil(s.shards(loadedHead)[1].PinnedSeriesStorage())
 	s.Equal(cppbridge.DataStorageQueryStatusSuccess, queryResult.Status)
 	s.Equal(storagetest.SamplesMap{
 		0: []cppbridge.Sample{

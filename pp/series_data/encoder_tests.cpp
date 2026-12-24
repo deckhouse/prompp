@@ -1377,16 +1377,16 @@ TEST_F(EncodeTestFixture, Encode2DoubleStalenan2Double) {
             Decoder::decode_chunk<DataChunk::Type::kOpen>(storage_, chunk(0)));
 }
 
-TEST_F(EncodeTestFixture, AllocateQueriedSeries) {
+TEST_F(EncodeTestFixture, AllocatePinnedSeries) {
   // Arrange
-  storage_.queried_series_bitmap.set(1);
+  storage_.pinned_series_bitmap.set(1);
 
   // Act
   encoder_.encode(0, 1, 1.0);
 
   // Assert
-  EXPECT_FALSE(storage_.queried_series_bitmap.is_set(0));
-  EXPECT_TRUE(storage_.queried_series_bitmap.is_set(1));
+  EXPECT_FALSE(storage_.pinned_series_bitmap.is_set(0));
+  EXPECT_TRUE(storage_.pinned_series_bitmap.is_set(1));
 }
 
 TEST_F(EncodeTestFixture, SeriesEncodedOneAfterAnotherShareTimestampSequence) {

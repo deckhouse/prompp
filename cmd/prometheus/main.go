@@ -67,6 +67,7 @@ import (
 
 	"github.com/prometheus/prometheus/pp-pkg/localstorageobserver"
 	pp_pkg_logger "github.com/prometheus/prometheus/pp-pkg/logger"         // PP_CHANGES.md: rebuild on cpp
+	"github.com/prometheus/prometheus/pp-pkg/querysplit"                   // PP_CHANGES.md: split range queries by block bounds
 	"github.com/prometheus/prometheus/pp-pkg/remote"                       // PP_CHANGES.md: rebuild on cpp
 	"github.com/prometheus/prometheus/pp-pkg/rules"                        // PP_CHANGES.md: rebuild on cpp
 	"github.com/prometheus/prometheus/pp-pkg/scrape"                       // PP_CHANGES.md: rebuild on cpp
@@ -181,8 +182,10 @@ type flagConfig struct {
 	HeadRetentionTimeout    model.Duration
 	UseBlockManagerStorage  bool
 
-	labelReplaceCacheSize      int
-	labelReplaceRegexCacheSize int
+	labelReplaceCacheSize        int
+	labelReplaceRegexCacheSize   int
+	enableRuleInstantSelectCache bool
+	queryRangeSplitEnabled       bool
 
 	featureList   []string
 	memlimitRatio float64
@@ -297,6 +300,16 @@ func (c *flagConfig) DisableBlockManagerStorage() {
 // EnableNewUI serves the Mantine-based web UI instead of the old React app.
 func (c *flagConfig) EnableNewUI() {
 	c.web.UseOldUI = false
+}
+
+// EnableQueryRangeSplit allows the X-PromPP-Query-Split request header to split range queries.
+func (c *flagConfig) EnableQueryRangeSplit() {
+	c.queryRangeSplitEnabled = true
+}
+
+// EnableRuleInstantSelectCache reuses active-head instant selections within a rule evaluation phase.
+func (c *flagConfig) EnableRuleInstantSelectCache() {
+	c.enableRuleInstantSelectCache = true
 }
 
 // SetLabelReplaceCacheSize sets the capacity of the label_replace result cache.
@@ -880,6 +893,7 @@ func main() {
 		tsdbHistorical   *tsdbHistoricalStorage
 		persistedStorage storage.Storage = localStorage
 		startTimeFn                      = localStorage.StartTime
+		blockBoundsFn    querysplit.BoundsFunc
 	)
 	if !agentMode {
 		// Storage is constructed eagerly here for both schemes. The historical
@@ -976,6 +990,7 @@ func main() {
 			}}
 			persistedStorage = bs
 			startTimeFn = bs.StartTime
+			blockBoundsFn = bs.BlockBounds
 		} else {
 			level.Info(logger).Log("msg", "Using pre-PR-377 historical TSDB storage scheme")
 			opts := cfg.tsdb.ToTSDBOptions()
@@ -987,6 +1002,7 @@ func main() {
 			tsdbHistorical = &tsdbHistoricalStorage{db: db}
 			persistedStorage = tsdbHistorical
 			startTimeFn = tsdbHistorical.StartTime
+			blockBoundsFn = tsdbHistorical.BlockBounds
 			level.Info(logger).Log("msg", "TSDB storage started")
 			level.Debug(logger).Log(
 				"msg", "TSDB options",
@@ -1168,11 +1184,10 @@ func main() {
 
 		ruleQueryOffset := time.Duration(cfgFile.GlobalConfig.RuleQueryOffset)
 		ruleManager, errTracker = rules.NewManager(&rules.ManagerOptions{
-			Queryable:       adapter,               // PP_CHANGES.md: rebuild on cpp
-			Engine:          queryEngine,           // PP_CHANGES.md: rebuild on cpp
-			FanoutQueryable: fanoutStorage,         // PP_CHANGES.md: rebuild on cpp
-			EngineQueryCtor: rules.EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-			Batcher:         adapter,               // PP_CHANGES.md: rebuild on cpp
+			Queryable:       adapter,       // PP_CHANGES.md: rebuild on cpp
+			Engine:          queryEngine,   // PP_CHANGES.md: rebuild on cpp
+			FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+			Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
 
 			NotifyFunc:             rules.SendAlerts(notifierManager, cfg.web.ExternalURL.String()),
 			Context:                ctxRule,
@@ -1184,6 +1199,7 @@ func main() {
 			ResendDelay:            time.Duration(cfg.resendDelay),
 			MaxConcurrentEvals:     cfg.maxConcurrentEvals,
 			ConcurrentEvalsEnabled: cfg.enableConcurrentRuleEval,
+			RuleInstantSelectCache: cfg.enableRuleInstantSelectCache,
 			DefaultRuleQueryOffset: func() time.Duration {
 				return ruleQueryOffset
 			},
@@ -1204,6 +1220,17 @@ func main() {
 	cfg.web.Storage = fanoutStorage
 	cfg.web.ExemplarStorage = localStorage
 	cfg.web.QueryEngine = queryEngine
+	// PP_CHANGES.md: split range queries by block bounds. Without the feature flag the bounds
+	// stay nil, and the server ignores the split header.
+	if cfg.queryRangeSplitEnabled {
+		cfg.web.QueryRangeSplitBounds = blockBoundsFn
+	}
+	cfg.web.QueryRangeSplit = querysplit.Options{
+		SeriesCount:        adapter.HeadSeriesCount,
+		Timeout:            time.Duration(cfg.queryTimeout),
+		MaxSamples:         cfg.queryMaxSamples,
+		DelayedNameRemoval: cfg.promqlEnableDelayedNameRemoval,
+	}
 	cfg.web.ScrapeManager = scrapeManager
 	cfg.web.RuleManager = ruleManager
 	cfg.web.Notifier = notifierManager
@@ -1897,6 +1924,22 @@ func (b *blockStorage) StartTime() (int64, error) {
 	return math.MaxInt64, nil
 }
 
+// BlockBounds returns the sorted bounds of the loaded blocks without the downsampling blocks,
+// which the querier does not read.
+func (b *blockStorage) BlockBounds() []int64 {
+	blocks := b.m.Blocks()
+	bounds := make([]int64, 0, len(blocks)+1)
+	maxTime := int64(math.MinInt64)
+	for _, blk := range blocks {
+		if blk.IsDownsamplingBlock() {
+			continue
+		}
+		bounds = append(bounds, blk.Meta().MinTime)
+		maxTime = max(maxTime, blk.Meta().MaxTime)
+	}
+	return querysplit.BlockBounds(bounds, maxTime)
+}
+
 // tsdbHistoricalStorage adapts a tsdb.DB to serve persisted blocks as a
 // fanout secondary, while dropping appends so writes stay on the PP head path.
 type tsdbHistoricalStorage struct {
@@ -1924,6 +1967,18 @@ func (s *tsdbHistoricalStorage) StartTime() (int64, error) {
 		return blocks[0].Meta().MinTime, nil
 	}
 	return math.MaxInt64, nil
+}
+
+// BlockBounds returns the sorted bounds of the loaded blocks.
+func (s *tsdbHistoricalStorage) BlockBounds() []int64 {
+	blocks := s.db.Blocks()
+	bounds := make([]int64, 0, len(blocks)+1)
+	maxTime := int64(math.MinInt64)
+	for _, blk := range blocks {
+		bounds = append(bounds, blk.Meta().MinTime)
+		maxTime = max(maxTime, blk.Meta().MaxTime)
+	}
+	return querysplit.BlockBounds(bounds, maxTime)
 }
 
 // PP_CHANGES.md: rebuild on cpp

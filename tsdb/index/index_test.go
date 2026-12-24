@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -335,6 +336,65 @@ func TestPostingsMany(t *testing.T) {
 	}
 }
 
+func TestIndexRW_PostingsAcrossBatches(t *testing.T) {
+	const firstName, lastName = "first", "last"
+
+	for _, tc := range []struct {
+		name    string
+		symbols int
+	}{
+		{name: "at the dense table limit", symbols: maxDensePostingsNameSymbols},
+		{name: "above the dense table limit", symbols: maxDensePostingsNameSymbols + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Arrange
+			ctx := context.Background()
+			fn := filepath.Join(t.TempDir(), indexFilename)
+			w, err := NewWriter(ctx, fn)
+			require.NoError(t, err)
+
+			require.NoError(t, w.AddSymbol(firstName))
+			for i := range tc.symbols - 2 {
+				// Keep the unused symbols lexicographically ordered between the two names.
+				require.NoError(t, w.AddSymbol("id"+strconv.Itoa(1_000_000+i)))
+			}
+			require.NoError(t, w.AddSymbol(lastName))
+
+			// Both labels occur in every series, so each requires a separate batch.
+			require.NoError(t, w.AddSeries(0, labels.FromStrings(firstName, lastName, lastName, firstName)))
+			require.NoError(t, w.AddSeries(1, labels.FromStrings(firstName, lastName, lastName, lastName)))
+
+			// Act
+			require.NoError(t, w.Close())
+			r, err := NewFileReader(fn)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+			// Assert
+			all, err := r.Postings(ctx, "", "")
+			require.NoError(t, err)
+			refs, err := ExpandPostings(all)
+			require.NoError(t, err)
+			require.Len(t, refs, 2)
+
+			for _, want := range []struct {
+				name, value string
+				refs        []storage.SeriesRef
+			}{
+				{name: firstName, value: lastName, refs: refs},
+				{name: lastName, value: firstName, refs: refs[:1]},
+				{name: lastName, value: lastName, refs: refs[1:]},
+			} {
+				p, err := r.Postings(ctx, want.name, want.value)
+				require.NoError(t, err)
+				got, err := ExpandPostings(p)
+				require.NoError(t, err)
+				require.Equal(t, want.refs, got, "%s=%q", want.name, want.value)
+			}
+		})
+	}
+}
+
 func TestPersistence_index_e2e(t *testing.T) {
 	ctx := context.Background()
 	lbls, err := labels.ReadLabels(filepath.Join("..", "testdata", "20kseries.json"), 20000)
@@ -533,6 +593,55 @@ func TestSymbols(t *testing.T) {
 		i++
 	}
 	require.NoError(t, iter.Err())
+}
+
+func TestReaderWithDenseSymbolOffsets(t *testing.T) {
+	// Arrange
+	ctx := t.Context()
+	const (
+		labelName = "value"
+		count     = 2*checkContextEveryNIterations + 44
+	)
+	suffix := strings.Repeat("x", 256)
+	input := make(indexWriterSeriesSlice, count)
+	for i := range input {
+		input[i] = &indexWriterSeries{labels: labels.FromStrings(labelName, fmt.Sprintf("%03d%s", i, suffix))}
+	}
+	ir, _, _ := createFileReader(ctx, t, input)
+	sparseBytes := ir.SymbolTableSize()
+	lastLabels := input[count-1].labels
+	p, err := ir.Postings(ctx, labelName, lastLabels.Get(labelName))
+	require.NoError(t, err)
+	require.True(t, p.Next())
+	ref := p.At()
+
+	// Act
+	const denseBytes = uint64(count+1) * 4
+	sparse, used, err := ir.WithDenseSymbolOffsets(ctx, denseBytes-1)
+	require.NoError(t, err)
+	require.Nil(t, sparse)
+	require.Zero(t, used)
+
+	// Cancel on the second check inside the decode loop, before the short final batch.
+	cancelDuringDecode := &testutil.MockContextErrAfter{FailAfter: 3}
+	canceledView, used, err := ir.WithDenseSymbolOffsets(cancelDuringDecode, denseBytes)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, canceledView)
+	require.Zero(t, used)
+
+	view, used, err := ir.WithDenseSymbolOffsets(ctx, denseBytes)
+	require.NoError(t, err)
+	require.Equal(t, denseBytes, used)
+	builder := labels.NewScratchBuilder(1)
+	require.NoError(t, view.Series(ref, &builder, nil))
+
+	// Assert
+	require.Equal(t, sparseBytes+denseBytes, view.SymbolTableSize())
+	require.Equal(t, sparseBytes, ir.SymbolTableSize())
+	require.Equal(t, lastLabels, builder.Labels())
+	require.NoError(t, view.Close())
+	require.NoError(t, ir.Series(ref, &builder, nil))
+	require.Equal(t, lastLabels, builder.Labels())
 }
 
 func BenchmarkReader_ShardedPostings(b *testing.B) {

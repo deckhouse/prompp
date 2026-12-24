@@ -41,9 +41,7 @@ const (
 	stageSemaphoreWait = "semaphore_wait"
 	// stagePrepare identifies query preparation after acquiring access.
 	stagePrepare = "prepare"
-	// stageLSSQuerySelector identifies selector construction.
-	stageLSSQuerySelector = "lss_query_selector"
-	// stageLSSQuery identifies label-set or metadata lookup.
+	// stageLSSQuery identifies the index lookup of a selection or a metadata query.
 	stageLSSQuery = "lss_query"
 	// stageDataStorageQuery identifies a query against the head's sample storage.
 	stageDataStorageQuery = "data_storage_query"
@@ -128,7 +126,7 @@ func (s *QuerierStatsSuite) SetupTest() {
 	})
 
 	s.q, s.cq = q, cq
-	s.matchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "stage_metric")}
+	s.matchers = []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, stageStatsMetric)}
 	s.hints = &storage.SelectHints{Start: 0, End: 10, Step: 1}
 }
 
@@ -223,6 +221,22 @@ func (s *QuerierStatsSuite) TestCrossSeriesRange() {
 
 	s.Require().NoError(result.Err())
 	s.Equal(before, s.counts(opSelectRange, queryStageExecutions))
+}
+
+func (s *QuerierStatsSuite) TestDisjointPostings() {
+	// Arrange: series 0 and 2 exist on the same shard but can never match together.
+	matchers := []*labels.Matcher{
+		labels.MustNewMatcher(labels.MatchEqual, "series", "0"),
+		labels.MustNewMatcher(labels.MatchEqual, "series", "2"),
+	}
+
+	// Act
+	result := s.q.Select(s.T().Context(), false, s.hints, matchers...)
+
+	// Assert
+	s.Require().NoError(result.Err())
+	s.False(result.Next())
+	s.Equal(map[string]float64{stageLSSQuery: 1}, s.counts(opSelectRange, shardStageExecutions))
 }
 
 func (s *QuerierStatsSuite) TestFailedAcquireAllOperations() {
@@ -395,7 +409,7 @@ func (s *QuerierStatsSuite) TestNoMatches() {
 	result := s.q.Select(context.Background(), false, s.hints, matcher)
 	s.Require().NoError(result.Err())
 	s.False(result.Next())
-	s.Equal(map[string]float64{stageLSSQuerySelector: 1}, s.counts(opSelectRange, shardStageExecutions))
+	s.Equal(map[string]float64{stageLSSQuery: 1}, s.counts(opSelectRange, shardStageExecutions))
 	s.NotContains(s.counts(opSelectRange, queryStageExecutions), stageDataLoadWait)
 }
 
@@ -462,7 +476,7 @@ func (s *QuerierStatsSuite) TestRegistrationAndSources() {
 		}
 	}
 
-	s.Equal(188, series)
+	s.Equal(208, series)
 }
 
 func (s *QuerierStatsSuite) TestRotationWithDifferentShardCount() {
@@ -480,18 +494,25 @@ func (s *QuerierStatsSuite) TestRotationWithDifferentShardCount() {
 }
 
 func (s *QuerierStatsSuite) TestSelectorError() {
-	s.shards[0].lss.selectorErr = errors.New("selector failed")
-	result := s.q.Select(context.Background(), false, s.hints, s.matchers...)
-	s.Require().EqualError(result.Err(), "selector failed")
+	// Arrange: the other shard still matches the selector.
+	selectorErr := errors.New("selector failed")
+	s.shards[0].lss.selectorErr = selectorErr
+
+	// Act
+	result := s.q.Select(s.T().Context(), false, s.hints, s.matchers...)
+
+	// Assert
+	s.Require().ErrorIs(result.Err(), selectorErr)
+	s.False(result.Next())
 	s.Equal(map[string]float64{
-		stageSemaphoreWait: 1, stagePrepare: 1, stageLSSQuerySelector: 1,
+		stageSemaphoreWait: 1, stagePrepare: 1, stageLSSQuery: 1,
 	}, s.counts(opSelectRange, queryStageExecutions))
-	s.Equal(map[string]float64{stageLSSQuerySelector: 1}, s.counts(opSelectRange, shardStageExecutions))
+	s.Equal(map[string]float64{stageLSSQuery: 1}, s.counts(opSelectRange, shardStageExecutions))
 
 	s.shards[0].lss.selectorErr = nil
 	s.Require().NoError(s.cq.Select(context.Background(), false, s.hints, s.matchers...).Err())
 	s.Require().NoError(s.q.Select(context.Background(), false, s.hints, s.matchers...).Err())
-	s.Equal(float64(2), s.counts(opSelectRange, queryStageExecutions)[stageLSSQuerySelector])
+	s.Equal(float64(2), s.counts(opSelectRange, queryStageExecutions)[stageLSSQuery])
 	s.Equal(float64(1), s.counts(opSelectRange, shardStageExecutions)[stageDataStorageQuery])
 }
 
@@ -587,7 +608,7 @@ func (s *QuerierStatsSuite) TestSlotsDoNotRetainPreviousQuery() {
 	matcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "absent")
 	s.Require().NoError(s.q.Select(context.Background(), false, s.hints, matcher).Err())
 	s.Equal(map[string]float64{
-		stageLSSQuerySelector: 2, stageDataStorageQuery: 1,
+		stageLSSQuery: 2, stageDataStorageQuery: 1,
 	}, s.counts(opSelectRange, shardStageExecutions))
 }
 
@@ -663,7 +684,7 @@ func (s *QuerierStatsSuite) TestUnexecutedStagesAreZero() {
 		}
 	}
 
-	s.Equal(94, series)
+	s.Equal(104, series)
 }
 
 func (s *QuerierStatsSuite) assertHistogramAfterRelease() {
@@ -716,7 +737,7 @@ func (s *QuerierStatsSuite) assertMetadata(operation string) {
 func (s *QuerierStatsSuite) assertSelect(operation string, additionalStages ...string) {
 	s.T().Helper()
 	expected := map[string]float64{
-		stageSemaphoreWait: 1, stagePrepare: 1, stageLSSQuerySelector: 1, stageLSSQuery: 1,
+		stageSemaphoreWait: 1, stagePrepare: 1, stageLSSQuery: 1,
 		stageDataStorageQuery: 1, stageBuildResult: 1,
 	}
 
@@ -726,7 +747,7 @@ func (s *QuerierStatsSuite) assertSelect(operation string, additionalStages ...s
 
 	s.Equal(expected, s.counts(operation, queryStageExecutions))
 	s.Equal(map[string]float64{
-		stageLSSQuerySelector: 1, stageDataStorageQuery: 1,
+		stageLSSQuery: 1, stageDataStorageQuery: 1,
 	}, s.counts(operation, shardStageExecutions))
 }
 

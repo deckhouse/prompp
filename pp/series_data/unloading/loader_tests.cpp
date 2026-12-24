@@ -35,7 +35,7 @@ class LoaderTestFixture : public testing::Test {
   void prepare_snapshot(BareBones::ShrinkedToFitOStringStream& stream) {
     std::vector<series_data::unloading::SnapshotChunkView> chunks;
     for (uint32_t ls_id = 0; ls_id < storage_.open_chunks.size(); ++ls_id) {
-      if (storage_.queried_series_bitmap.is_set(ls_id)) {
+      if (storage_.pinned_series_bitmap.is_set(ls_id)) {
         continue;
       }
 
@@ -453,7 +453,7 @@ TEST_F(LoaderTestFixture, LoadOnlyUnloadedSeries) {
 
 TEST_F(LoaderSelectionTestFixture, EmptyLoader) {
   // Arrange
-  storage_.queried_series_bitmap.set({2, 3});
+  storage_.pinned_series_bitmap.set({2, 3});
   Loader loader(storage_);
 
   // Act
@@ -465,7 +465,7 @@ TEST_F(LoaderSelectionTestFixture, EmptyLoader) {
 
 TEST_F(LoaderSelectionTestFixture, LoadAll) {
   // Arrange
-  storage_.queried_series_bitmap.set({0, 1});
+  storage_.pinned_series_bitmap.set({0, 1});
   Loader loader(storage_);
 
   prepare_snapshot(stream1_);
