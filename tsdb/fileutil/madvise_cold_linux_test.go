@@ -34,12 +34,12 @@ func TestProbeMadviseCold(t *testing.T) {
 
 func TestStartMadviseColdEnablesTracking(t *testing.T) {
 	// Arrange
-	t.Cleanup(func() { madviseColdEnabled.Store(false) })
+	t.Cleanup(func() { madviseColdEnabled = false })
 
 	// Act
 	err := StartMadviseCold(time.Hour)
 
 	// Assert
 	require.NoError(t, err)
-	require.True(t, madviseColdEnabled.Load())
+	require.True(t, madviseColdEnabled)
 }

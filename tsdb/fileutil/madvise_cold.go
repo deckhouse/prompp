@@ -15,7 +15,6 @@ package fileutil
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -25,7 +24,8 @@ import (
 const madviseColdPieceSize = 64 << 20
 
 // madviseColdEnabled is set by StartMadviseCold. Mmap files are tracked only when it is set.
-var madviseColdEnabled atomic.Bool
+// It is written one time at startup, before any mmap file is opened, so it needs no synchronization.
+var madviseColdEnabled bool
 
 var mmapFiles = struct {
 	mu    sync.Mutex
@@ -33,7 +33,7 @@ var mmapFiles = struct {
 }{files: make(map[*MmapFile]struct{})}
 
 func registerMmapFile(f *MmapFile) {
-	if !madviseColdEnabled.Load() {
+	if !madviseColdEnabled {
 		return
 	}
 
@@ -43,7 +43,7 @@ func registerMmapFile(f *MmapFile) {
 }
 
 func unregisterMmapFile(f *MmapFile) {
-	if !madviseColdEnabled.Load() {
+	if !madviseColdEnabled {
 		return
 	}
 
@@ -70,14 +70,16 @@ func openedMmapFiles() []*MmapFile {
 // a part of the working set of the container. The goroutine lives as long as the process.
 // It returns an error and starts nothing if the kernel does not support MADV_COLD.
 // Only the first successful call starts the goroutine.
+// Call it at startup, before any mmap file is opened: it is not safe for concurrent use.
 func StartMadviseCold(interval time.Duration) error {
 	if err := probeMadviseCold(); err != nil {
 		return err
 	}
 
-	if madviseColdEnabled.Swap(true) {
+	if madviseColdEnabled {
 		return nil
 	}
+	madviseColdEnabled = true
 
 	go func() {
 		ticker := time.NewTicker(interval)

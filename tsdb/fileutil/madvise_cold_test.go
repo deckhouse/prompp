@@ -34,7 +34,7 @@ func TestMadviseColdSuite(t *testing.T) {
 }
 
 func (s *MadviseColdSuite) SetupTest() {
-	madviseColdEnabled.Store(true)
+	madviseColdEnabled = true
 	s.advised = nil
 
 	original := madviseCold
@@ -44,7 +44,7 @@ func (s *MadviseColdSuite) SetupTest() {
 	}
 	s.T().Cleanup(func() {
 		madviseCold = original
-		madviseColdEnabled.Store(false)
+		madviseColdEnabled = false
 	})
 
 	// More than one piece, and the last piece is partial.
@@ -86,7 +86,7 @@ func (s *MadviseColdSuite) TestClosedFileIsNotTracked() {
 
 func (s *MadviseColdSuite) TestFileIsNotTrackedIfDisabled() {
 	// Arrange
-	madviseColdEnabled.Store(false)
+	madviseColdEnabled = false
 
 	// Act
 	file := s.openFile(1 << 12)
