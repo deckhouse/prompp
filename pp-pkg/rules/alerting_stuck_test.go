@@ -32,15 +32,14 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 )
 
-// scriptedQuery returns a QueryFunc that hands out canned promql.Vector values
-// from a script. The i-th call returns script[i]; the timestamp/identity is
-// tagged onto each Sample's T so the rule sees consistent evaluation time.
-func scriptedQuery(script []promql.Vector) (QueryFunc, func() int) {
+// scriptedQuery returns a main expression query that hands out canned [promql.Vector] values
+// from a script. The i-th call returns script[i], stamped with the evaluation time.
+func scriptedQuery(script []promql.Vector) (RuleQueries, func() int) {
 	var (
 		mu sync.Mutex
 		i  int
 	)
-	q := func(_ context.Context, _ string, t time.Time) (promql.Vector, error) {
+	q := func(_ context.Context, _ parser.Expr, _ string, t time.Time) (promql.Vector, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if i >= len(script) {
@@ -54,7 +53,7 @@ func scriptedQuery(script []promql.Vector) (QueryFunc, func() int) {
 		i++
 		return out, nil
 	}
-	return q, func() int {
+	return RuleQueries{Expr: q}, func() int {
 		mu.Lock()
 		defer mu.Unlock()
 		return i

@@ -31,6 +31,9 @@ import (
 // It is used to create a temporary block directory for the creation of a new block.
 const tmpForCreationBlockDirSuffix = ".tmp-for-creation"
 
+// maxDenseSymbolOffsetsBytes limits the combined dense tables of all inputs to one compaction.
+const maxDenseSymbolOffsetsBytes uint64 = 64 << 20
+
 // ExponentialBlockRanges returns the time ranges based on the stepSize.
 func ExponentialBlockRanges(minSize int64, steps, stepSize int) []int64 {
 	ranges := make([]int64, 0, steps)
@@ -88,7 +91,9 @@ type BlockPopulator interface {
 //
 
 // DefaultBlockPopulator is the default block populator for the [LeveledCompactor].
-type DefaultBlockPopulator struct{}
+type DefaultBlockPopulator struct {
+	mergeDisjointChunks bool
+}
 
 // PopulateBlock fills the index and chunk writers with new data gathered as the union
 // of the provided blocks. It returns meta information for the new block.
@@ -97,7 +102,7 @@ type DefaultBlockPopulator struct{}
 //revive:disable-next-line:cyclomatic // copied from upstream
 //revive:disable-next-line:function-length // copied from upstream
 //revive:disable-next-line:cognitive-complexity // copied from upstream
-func (DefaultBlockPopulator) PopulateBlock(
+func (p DefaultBlockPopulator) PopulateBlock(
 	ctx context.Context,
 	metrics *CompactorMetrics,
 	logger log.Logger,
@@ -128,6 +133,7 @@ func (DefaultBlockPopulator) PopulateBlock(
 	metrics.PopulatingBlocks.Set(1)
 
 	globalMaxt := blocks[0].Meta().MaxTime
+	denseBytesLeft := maxDenseSymbolOffsetsBytes
 	for i, b := range blocks {
 		select {
 		case <-ctx.Done():
@@ -148,7 +154,7 @@ func (DefaultBlockPopulator) PopulateBlock(
 			}
 		}
 
-		indexr, err := b.Index()
+		indexr, err := openCompactionIndex(ctx, b, &denseBytesLeft)
 		if err != nil {
 			return fmt.Errorf("open index reader for block %+v: %w", bMeta, err)
 		}
@@ -199,15 +205,15 @@ func (DefaultBlockPopulator) PopulateBlock(
 	}
 
 	var (
-		ref   storage.SeriesRef
-		chks  []chunks.Meta
-		reuse storage.ChunkIteratorReuse
+		ref       storage.SeriesRef
+		collector chunkCollector
 	)
 
 	set := sets[0]
 	if len(sets) > 1 {
-		// Merge series using specified chunk series merger.
-		// The default one is the compacting series merger.
+		if p.mergeDisjointChunks && !overlapping {
+			mergeFunc = disjointChunkSeriesMerger(mergeFunc)
+		}
 		set = storage.NewMergeChunkSeriesSet(sets, mergeFunc)
 	}
 
@@ -220,18 +226,11 @@ func (DefaultBlockPopulator) PopulateBlock(
 		}
 
 		s := set.At()
-		chksIter := reuse.Iterator(s)
-		chks = chks[:0]
-		for chksIter.Next() {
-			// We are not iterating in a streaming way over chunks as
-			// it's more efficient to do bulk write for index and
-			// chunk file purposes.
-			chks = append(chks, chksIter.At())
-		}
-
-		if err := chksIter.Err(); err != nil {
+		if err := collector.collect(s); err != nil {
 			return fmt.Errorf("chunk iter: %w", err)
 		}
+
+		chks := collector.metas
 
 		// Skip series with all deleted chunks.
 		if len(chks) == 0 {
@@ -411,6 +410,7 @@ type LeveledCompactor struct {
 	maxBlockChunkSegmentSize    int64
 	mergeFunc                   storage.VerticalChunkSeriesMergeFunc
 	postingsEncoder             index.PostingsEncoder
+	defaultChunkMerge           bool
 	enableOverlappingCompaction bool
 }
 
@@ -490,6 +490,7 @@ func NewLeveledCompactorWithOptions(
 		ctx:                         ctx,
 		maxBlockChunkSegmentSize:    maxBlockChunkSegmentSize,
 		mergeFunc:                   mergeFunc,
+		defaultChunkMerge:           opts.MergeFunc == nil,
 		postingsEncoder:             pe,
 		enableOverlappingCompaction: opts.EnableOverlappingCompaction,
 	}, nil
@@ -862,6 +863,17 @@ func (c *LeveledCompactor) write(
 	}
 	closers = append(closers, indexw)
 
+	// Configure the built-in populator alongside the merge function it will receive.
+	switch p := blockPopulator.(type) {
+	case DefaultBlockPopulator:
+		p.mergeDisjointChunks = c.defaultChunkMerge
+		blockPopulator = p
+	case *DefaultBlockPopulator:
+		configured := *p
+		configured.mergeDisjointChunks = c.defaultChunkMerge
+		blockPopulator = configured
+	}
+
 	if err = blockPopulator.PopulateBlock(
 		c.ctx,
 		c.metrics,
@@ -1042,4 +1054,19 @@ func AllSortedPostings(ctx context.Context, reader tsdb.IndexReader) index.Posti
 	}
 
 	return reader.SortedPostings(all)
+}
+
+// openCompactionIndex debits the remaining budget only for dense tables used by persisted blocks.
+func openCompactionIndex(ctx context.Context, b tsdb.BlockReader, denseBytesLeft *uint64) (tsdb.IndexReader, error) {
+	if persisted, ok := b.(*block.Block); ok {
+		reader, denseBytes, err := persisted.IndexForCompaction(ctx, *denseBytesLeft)
+		if err != nil {
+			return nil, err
+		}
+		*denseBytesLeft -= denseBytes
+
+		return reader, nil
+	}
+
+	return b.Index()
 }
