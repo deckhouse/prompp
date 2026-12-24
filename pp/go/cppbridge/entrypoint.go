@@ -558,7 +558,7 @@ func walHashdexDtor(hashdex uintptr) {
 func walProtobufHashdexSnappyPresharding(
 	hashdex uintptr,
 	compressedProtobuf []byte,
-) (cluster, replica string, err []byte) {
+) (cluster, replica string, skippedSeries uint32, err []byte) {
 	args := struct {
 		hashdex            uintptr
 		compressedProtobuf []byte
@@ -567,6 +567,8 @@ func walProtobufHashdexSnappyPresharding(
 		cluster   string
 		replica   string
 		exception []byte
+		// skippedSeries is the number of series with a repeated label name.
+		skippedSeries uint32
 	}
 
 	testGC()
@@ -576,7 +578,7 @@ func walProtobufHashdexSnappyPresharding(
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.cluster, res.replica, res.exception
+	return res.cluster, res.replica, res.skippedSeries, res.exception
 }
 
 func walProtobufHashdexGetMetadata(hashdex uintptr) []WALScraperHashdexMetadata {

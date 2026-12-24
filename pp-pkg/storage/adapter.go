@@ -43,7 +43,9 @@ type Adapter struct {
 	storageQuerierMetrics *querier.Metrics
 	appendDuration        prometheus.Histogram
 	samplesAppended       prometheus.Counter
-	appendRecorders       appender.Recorders
+	// duplicateLabelNameSeriesSkipped counts Remote Write series skipped because of a repeated label name.
+	duplicateLabelNameSeriesSkipped prometheus.Counter
+	appendRecorders                 appender.Recorders
 }
 
 // NewAdapter init new [Adapter].
@@ -80,6 +82,10 @@ func NewAdapter(
 			Name:        "prometheus_tsdb_head_samples_appended_total",
 			Help:        "Total number of appended samples.",
 			ConstLabels: prometheus.Labels{"type": "float"},
+		}),
+		duplicateLabelNameSeriesSkipped: factory.NewCounter(prometheus.CounterOpts{
+			Name: "prompp_remote_write_duplicate_label_name_series_skipped_total",
+			Help: "Total number of Remote Write series skipped because they have a repeated label name.",
 		}),
 		appendRecorders: appender.NewRecorders(registerer),
 	}
@@ -147,9 +153,12 @@ func (ar *Adapter) AppendSnappyProtobuf(
 	if err != nil {
 		return err
 	}
-
 	if ar.haTracker.IsDrop(hx.Cluster(), hx.Replica()) {
 		return nil
+	}
+
+	if phx, ok := hx.(*cppbridge.WALProtobufHashdex); ok {
+		ar.duplicateLabelNameSeriesSkipped.Add(float64(phx.SkippedSeriesWithDuplicateLabelName()))
 	}
 
 	var floatsAppended float64
