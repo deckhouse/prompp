@@ -215,10 +215,9 @@ func (tg *testGroup) test(evalInterval time.Duration, groupOrderMap map[string]i
 	fanoutStorage := storage.NewFanout(log.NewNopLogger(), suite.Adapter(), suite.LocalStorage())
 	// Load the rule files.
 	opts := &rules.ManagerOptions{
-		Engine:          suite.QueryEngine(),   // PP_CHANGES.md: rebuild on cpp
-		FanoutQueryable: fanoutStorage,         // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: rules.EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-		Batcher:         suite.Adapter(),       // PP_CHANGES.md: rebuild on cpp
+		Engine:          suite.QueryEngine(), // PP_CHANGES.md: rebuild on cpp
+		FanoutQueryable: fanoutStorage,       // PP_CHANGES.md: rebuild on cpp
+		Batcher:         suite.Adapter(),     // PP_CHANGES.md: rebuild on cpp
 		Context:         context.Background(),
 		NotifyFunc:      func(ctx context.Context, expr string, alerts ...*rules.Alert) {},
 		Logger:          log.NewNopLogger(),

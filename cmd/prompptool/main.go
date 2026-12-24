@@ -47,6 +47,10 @@ func main() {
 	var persistHeadCmd cmdPersistHead
 	registerCmdPersistHead(&persistHeadCmd, persistHeadClause)
 
+	headLogClause := app.Command("head-log", "Print the heads of the prom++ head catalog (head.log). The file is opened read-only.")
+	var headLogCmd cmdHeadLog
+	registerCmdHeadLog(&headLogCmd, headLogClause)
+
 	cmd := kingpin.MustParse(app.Parse(os.Args[1:]))
 	logger := initLogger(*verbose)
 	logger = log.With(logger, "cmd", cmd)
@@ -68,6 +72,11 @@ func main() {
 	case persistHeadClause.FullCommand():
 		if err := persistHeadCmd.Do(ctx, logger, nil); err != nil {
 			level.Error(logger).Log("msg", "fail to persist head", "error", err)
+			os.Exit(1)
+		}
+	case headLogClause.FullCommand():
+		if err := headLogCmd.Do(os.Stdout, workingDir); err != nil {
+			level.Error(logger).Log("msg", "fail to read head catalog", "error", err)
 			os.Exit(1)
 		}
 	}
@@ -106,6 +115,12 @@ func (noopFlagConfig) DisableBlockManagerStorage() {}
 
 // EnableNewUI is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 func (noopFlagConfig) EnableNewUI() {}
+
+// EnableQueryRangeSplit is a no-op FlagConfig method because prompptool does not serve queries.
+func (noopFlagConfig) EnableQueryRangeSplit() {}
+
+// EnableRuleInstantSelectCache is a no-op FlagConfig method because prompptool does not evaluate rules.
+func (noopFlagConfig) EnableRuleInstantSelectCache() {}
 
 // SetLabelReplaceCacheSize is a no-op FlagConfig method.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}

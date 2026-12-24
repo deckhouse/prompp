@@ -226,6 +226,18 @@ This has the potential to improve rule group evaluation latency and resource uti
 
 The number of concurrent rule evaluations can be configured with `--rules.max-concurrent-rule-evals`, which is set to `4` by default.
 
+## Prom++ rule instant selection cache
+
+`PROMPP_FEATURES=enable_rule_instant_select_cache`
+
+This opt-in cache reuses successful instant selections from the active head while evaluating the main expressions of rules in the same group phase.
+It does not cache API requests, queries in alert templates, or reads from the group's write batch, historical storage, or remote read.
+
+For static rule expressions, only matcher sets that can repeat within the same phase are admitted to the cache.
+
+An eligible repeated selection can return the first successful result for that selector and time window, even if a scrape or another group has since added data to that window.
+The cache is reset between the parallel and sequential phases and is never shared across ticks or groups.
+
 ## Metadata WAL Records
 
 `--enable-feature=metadata-wal-records`
@@ -265,3 +277,29 @@ This allows optionally preserving the `__name__` label via the `label_replace` a
 When enabled, changes the metric and label name validation scheme inside Prometheus to allow the full UTF-8 character set.
 By itself, this flag does not enable the request of UTF-8 names via content negotiation.
 Users will also have to set `metric_name_validation_scheme` in scrape configs to enable the feature either on the global config or on a per-scrape config basis.
+
+## Prom++ range query split
+
+`PROMPP_FEATURES=enable_query_range_split`
+
+This opt-in option lets a client split one range query of the HTTP API by the bounds of the persisted blocks.
+The server runs the sub-queries concurrently and merges the results. The result is equal to the result of the unsplit query.
+
+The option alone does not split any query. The server splits only a request that has the `X-PromPP-Query-Split` header:
+
+```
+X-PromPP-Query-Split: query_range_split_parallelism=4,query_range_split_min_series=5000
+```
+
+| Header option | Default | Meaning |
+|---|---|---|
+| `query_range_split_parallelism` | 4 | Maximum number of sub-queries that run at the same time. The server lowers a larger value to 16. The value 1 turns the split off. |
+| `query_range_split_merge_factor` | 1 | A sub-range shorter than this number of look-back windows is merged with its neighbour. |
+| `query_range_split_min_blocks` | 4 | The query is not split if its data range touches fewer blocks. The head counts as one block. |
+| `query_range_split_min_series` | 100 | The query is not split if its selectors match fewer series of the active head. |
+
+An empty header value selects the defaults. A header value that is not correct gives the `400 bad_data` response.
+Without the option the server ignores the header.
+
+Each sub-query takes a slot of `--query.max-concurrency` and has its own `--query.max-samples` limit while it runs.
+Rules, alerts and instant queries are never split.
