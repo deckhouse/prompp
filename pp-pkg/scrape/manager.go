@@ -442,3 +442,17 @@ func (m *Manager) TargetsDroppedCounts() map[string]int {
 	}
 	return counts
 }
+
+// ScrapePoolConfig returns the scrape configuration of the given scrape pool.
+func (m *Manager) ScrapePoolConfig(scrapePool string) (*config.ScrapeConfig, error) {
+	// A pool replaces its config only in ApplyConfig, which holds the write lock.
+	m.mtxScrape.RLock()
+	defer m.mtxScrape.RUnlock()
+
+	sp, ok := m.scrapePools[scrapePool]
+	if !ok {
+		return nil, fmt.Errorf("scrape pool %q not found", scrapePool)
+	}
+
+	return sp.config, nil
+}
