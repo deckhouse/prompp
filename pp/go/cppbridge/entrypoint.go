@@ -2978,15 +2978,15 @@ func indexWriterWriteTableOfContents(writer unsafe.Pointer) {
 	)
 }
 
-func freeHeadStatus(status *HeadStatus) {
+func freeHeadLSSStatus(status *HeadLSSStatus) {
 	testGC()
 	fastcgo.UnsafeCall1(
-		C.prompp_free_head_status,
+		C.prompp_free_head_lss_status,
 		uintptr(unsafe.Pointer(status)),
 	)
 }
 
-func getHeadStatusLSS(lss uintptr, status *HeadStatus, limit int) {
+func getHeadLSSStatus(lss uintptr, status *HeadLSSStatus, limit int) {
 	args := struct {
 		lss   uintptr
 		limit int
@@ -2994,23 +2994,40 @@ func getHeadStatusLSS(lss uintptr, status *HeadStatus, limit int) {
 
 	testGC()
 	fastcgo.UnsafeCall2(
-		C.prompp_get_head_status_lss,
+		C.prompp_get_head_lss_status,
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(status)),
 	)
 }
 
-func getHeadStatusDataStorage(dataStorage uintptr, status *HeadStatus) {
+func getHeadDataStorageStatus(dataStorage uintptr) (status HeadDataStorageStatus) {
 	args := struct {
 		dataStorage uintptr
 	}{dataStorage}
 
 	testGC()
 	fastcgo.UnsafeCall2(
-		C.prompp_get_head_status_data_storage,
+		C.prompp_get_head_data_storage_status,
 		uintptr(unsafe.Pointer(&args)),
-		uintptr(unsafe.Pointer(status)),
+		uintptr(unsafe.Pointer(&status)),
 	)
+
+	return status
+}
+
+func getHeadSeriesCounts(lss uintptr) (counts HeadSeriesCounts) {
+	args := struct {
+		lss uintptr
+	}{lss}
+
+	testGC()
+	fastcgo.UnsafeCall2(
+		C.prompp_get_head_series_counts,
+		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(&counts)),
+	)
+
+	return counts
 }
 
 //

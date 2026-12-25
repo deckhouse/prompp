@@ -23,6 +23,8 @@ func TestQueryHeadStatusSeriesCounts(t *testing.T) {
 	shards := make([]*shard.Shard, 2)
 	for id, counts := range [2]struct{ stored, active int }{{stored: 3, active: 1}, {stored: 5, active: 2}} {
 		source, target := shard.NewLSS(), shard.NewLSS()
+		dataStorage := shard.NewDataStorage(false, false)
+
 		for i := range counts.stored {
 			source.Target().FindOrEmplace(model.LabelSetFromMap(map[string]string{"series": strconv.Itoa(id*10 + i)}))
 		}
@@ -30,18 +32,19 @@ func TestQueryHeadStatusSeriesCounts(t *testing.T) {
 		source.CopyAddedSeriesTo(target)
 		for i := range counts.active {
 			labelSet := model.LabelSetFromMap(map[string]string{"series": strconv.Itoa(id*10 + i)})
+			seriesID := target.Target().FindOrEmplace(labelSet).LabelSetID
 			target.Target().FindOrEmplace(labelSet)
-			target.Target().FindOrEmplace(labelSet)
+			dataStorage.Encode(seriesID, int64(id*100+i+1), 1)
 		}
 
-		shards[id] = shard.NewShard(target, shard.NewDataStorage(false, false), nil, nil, wal.NewNoopWal(), uint16(id))
+		shards[id] = shard.NewShard(target, dataStorage, nil, nil, wal.NewNoopWal(), uint16(id))
 	}
 
 	h := head.NewHead("status-series-counts", shards, shard.NewPerGoroutineShard[wal.NoopWal], nil, 0, nil)
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
 
 	// Act
-	counts, err := querier.QueryHeadStatus(t.Context(), h, 0)
+	counts, err := querier.QueryHeadSeriesCounts(t.Context(), h)
 	require.NoError(t, err)
 	detailed, err := querier.QueryHeadStatus(t.Context(), h, 10)
 	require.NoError(t, err)
@@ -62,10 +65,12 @@ func TestQueryHeadStatusSeriesCounts(t *testing.T) {
 		"seriesCountByLabelValuePair",
 	}, slices.Collect(maps.Keys(document)))
 
-	var headStats map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(document["headStats"], &headStats))
-	require.JSONEq(t, "8", string(headStats["numSeries"]))
-	require.ElementsMatch(t, []string{
-		"numSeries", "numLabelPairs", "chunkCount", "minTime", "maxTime",
-	}, slices.Collect(maps.Keys(headStats)))
+	require.JSONEq(t, `{
+		"numSeries": 8,
+		"numLabelPairs": 8,
+		"chunkCount": 3,
+		"minTime": 1,
+		"maxTime": 102
+	}`, string(document["headStats"]))
+	require.JSONEq(t, `[{"name":"series","value":8}]`, string(document["labelValueCountByLabelName"]))
 }

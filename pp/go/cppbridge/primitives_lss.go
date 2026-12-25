@@ -99,6 +99,26 @@ func (lss *LabelSetStorage) FindOrEmplaceBuilder(labelSet CppLabelSetBuilder) Fi
 	return res
 }
 
+// HeadSeriesCounts counts all and marked series without collecting label statistics.
+func (lss *LabelSetStorage) HeadSeriesCounts() HeadSeriesCounts {
+	counts := getHeadSeriesCounts(lss.pointer)
+	runtime.KeepAlive(lss)
+
+	return counts
+}
+
+// HeadStatus returns LSS cardinality and the top label statistics up to limit per list.
+// A zero limit returns only the total series count.
+func (lss *LabelSetStorage) HeadStatus(limit int) *HeadLSSStatus {
+	status := &HeadLSSStatus{}
+	getHeadLSSStatus(lss.pointer, status, limit)
+	// The native destructor needs the slice headers in the result itself.
+	runtime.SetFinalizer(status, freeHeadLSSStatus)
+	runtime.KeepAlive(lss)
+
+	return status
+}
+
 // QuerySelector returns a created selector that matches the given label matchers.
 func (lss *LabelSetStorage) QuerySelector(matchers []model.LabelMatcher) (
 	selector uintptr,

@@ -94,15 +94,16 @@ func (s *RotatorSuite) addLabelSetToHead(h *storage.Head) {
 	}
 }
 
-func (*RotatorSuite) getNumSeriesFromHead(h *storage.Head) uint32 {
-	numSeries := uint32(0)
+func (s *RotatorSuite) getNumSeriesFromHead(h *storage.Head) uint32 {
+	s.T().Helper()
+
+	var numSeries uint32
 	for sd := range h.RangeShards() {
-		status := cppbridge.NewHeadStatus()
-		sd.LSSWithRLock(func(target, _ *cppbridge.LabelSetStorage) error {
-			status.FromLSS(target, 0)
+		s.Require().NoError(sd.LSSWithRLock(func(target, _ *cppbridge.LabelSetStorage) error {
+			numSeries += target.HeadSeriesCounts().NumSeries
+
 			return nil
-		})
-		numSeries += status.NumSeries
+		}))
 	}
 
 	return numSeries
@@ -314,9 +315,9 @@ func (s *RotatorSuite) checkCopySeriesOnRotate(copyShard func(source, destinatio
 	s.Equal(headInformer.SetRotatedStatusCalls()[0].HeadID, rotatedHeads[0].ID())
 	s.True(rotatedHeads[0].IsReadOnly())
 
-	rotatedStatus, err := querier.QueryHeadStatus(ctx, rotatedHeads[0], 0)
+	rotatedCounts, err := querier.QueryHeadSeriesCounts(ctx, rotatedHeads[0])
 	s.Require().NoError(err)
-	s.Equal(uint64(shardsCount), rotatedStatus.ActiveNumSeries())
+	s.Equal(uint64(shardsCount), rotatedCounts.ActiveNumSeries())
 	checkGauges(ctx, 0, shardsCount)
 
 	// Touch an inherited label set: only the active count should go up.
@@ -324,7 +325,7 @@ func (s *RotatorSuite) checkCopySeriesOnRotate(copyShard func(source, destinatio
 	s.touchSeries(activeShard, rotatorSeriesName(activeShard.ShardID()))
 	checkGauges(ctx, 1, shardsCount)
 
-	// Both values would change on success; a failed status refresh must publish neither.
+	// Both values would change on success; a failed refresh must publish neither.
 	s.touchSeries(activeShard, "test_new_series")
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()

@@ -30,7 +30,7 @@ func (s *RotatorSuite) newSeriesGaugeCheck(proxy *storage.Proxy) func(context.Co
 	updater := services.NewMetricsUpdater(
 		proxy,
 		singleTickMediator{},
-		querier.QueryHeadStatus,
+		querier.QueryHeadSeriesCounts,
 		registry,
 	)
 

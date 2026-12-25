@@ -175,13 +175,6 @@ func (l *LSS) QuerySelector(shardID uint16, matchers []model.LabelMatcher) (
 	}
 }
 
-// QueryStatus get head status from [LSS].
-func (l *LSS) QueryStatus(status *cppbridge.HeadStatus, limit int) {
-	l.locker.RLock()
-	status.FromLSS(l.target, limit)
-	l.locker.RUnlock()
-}
-
 // ReleaseIngestionStructures releases label set -> ls id hash set of target lss and drops input lss,
 // it's only needed while the head accepts data.
 // Attention: works only with QueryableEncodingBimap type of LSS. After release lss can't find or add label sets,
