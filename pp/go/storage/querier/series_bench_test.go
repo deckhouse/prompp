@@ -63,7 +63,7 @@ func newTestSeriesSet(
 		require.Equal(t, cppbridge.DataStorageQueryStatusSuccess, dsQueryResult.Status)
 	}
 
-	return querier.NewSeriesSet(start, end, lssQueryResult, snapshot, data), data
+	return querier.NewSeriesSet(start, end, snapshot, data), data
 }
 
 func BenchmarkSeriesSetOpt(b *testing.B) {

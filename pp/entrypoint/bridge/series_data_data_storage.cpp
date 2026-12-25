@@ -1,6 +1,7 @@
 #include "series_data_data_storage.h"
 
 #include <cassert>
+#include <cstddef>
 #include <ranges>
 #include <span>
 #include <spanstream>
@@ -201,18 +202,24 @@ extern "C" void prompp_series_data_data_storage_query_v2(void* args, void* res) 
       *in->data_storage);
 }
 
-extern "C" void prompp_series_data_serialized_data_next(void* args, void* res) {
+extern "C" void prompp_series_data_serialized_data_series_refs(void* args, void* res) {
   struct Arguments {
     entrypoint::types::SerializedDataPtr serialized_data;
   };
 
-  using Result = struct {
-    uint32_t series_id;
-    uint32_t chunk_ref;
+  struct Result {
+    const entrypoint::types::SeriesRef* refs;
+    std::size_t size;
   };
-  const auto out = new (res) Result{};
-  std::visit([out](auto& serialized_data) { std::tie(out->series_id, out->chunk_ref) = serialized_data.next(); },
-             *static_cast<Arguments*>(args)->serialized_data);
+  static_assert(sizeof(Result) == 2 * sizeof(void*) && alignof(Result) == alignof(void*));
+  static_assert(offsetof(Result, refs) == 0 && offsetof(Result, size) == sizeof(void*));
+
+  std::visit(
+      [res](auto& serialized_data) {
+        const auto refs = serialized_data.series_refs();
+        new (res) Result{.refs = refs.data(), .size = refs.size()};
+      },
+      *static_cast<const Arguments*>(args)->serialized_data);
 }
 
 extern "C" void prompp_series_data_serialized_data_dtor(void* args) {

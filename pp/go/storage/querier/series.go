@@ -1,8 +1,6 @@
 package querier
 
 import (
-	"math"
-
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
@@ -11,7 +9,7 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
-// ChunkIterator iterates over the samples of a time series, that can only get the next value with limit.
+// ChunkIterator decodes one float sample at a time from a serialized series.
 type ChunkIterator struct {
 	serializedData *cppbridge.DataStorageSerializedData
 	chunkIterator  cppbridge.DataStorageSerializedDataSamplesIterator
@@ -36,6 +34,7 @@ func NewChunkIterator(serializedData *cppbridge.DataStorageSerializedData, chunk
 	return it
 }
 
+// Reset sets the iterator to the first in-range sample of a different series.
 func (it *ChunkIterator) Reset(serializedData *cppbridge.DataStorageSerializedData, chunkRef uint32, mint, maxt int64) {
 	it.serializedData = serializedData
 	it.mint = mint
@@ -49,8 +48,6 @@ func (it *ChunkIterator) Reset(serializedData *cppbridge.DataStorageSerializedDa
 }
 
 // At returns the current timestamp/value pair if the value is a float.
-//
-
 func (it *ChunkIterator) At() (int64, float64) {
 	return it.chunkIterator.Timestamp(), it.chunkIterator.Value()
 }
@@ -89,8 +86,9 @@ func (it *ChunkIterator) Next() chunkenc.ValueType {
 		it.isInitialized = true
 	} else {
 		it.chunkIterator.Next()
-
 		if !it.chunkIterator.HasData() {
+			it.isInitialized = false
+
 			return chunkenc.ValNone
 		}
 	}
@@ -108,18 +106,19 @@ func (it *ChunkIterator) Seek(t int64) chunkenc.ValueType {
 		return chunkenc.ValNone
 	}
 
-	// adjust lower limit.
-	if t < it.mint {
-		t = it.mint
+	if !it.chunkIterator.HasData() {
+		return chunkenc.ValNone
 	}
 
+	t = max(t, it.mint)
 	ts := it.AtT()
 	if !it.isInitialized || ts < t {
 		it.chunkIterator.Seek(t)
-		it.isInitialized = true
-		if !it.chunkIterator.HasData() {
+		it.isInitialized = it.chunkIterator.HasData()
+		if !it.isInitialized {
 			return chunkenc.ValNone
 		}
+
 		ts = it.AtT()
 	}
 
@@ -170,17 +169,19 @@ func (s *Series) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
 	return chunkIterator
 }
 
+// SeriesSet enumerates a shard's serialized time series in query order.
 type SeriesSet struct {
 	mint, maxt       int64
 	labelSetSnapshot *cppbridge.LabelSetSnapshot
 	serializedData   *cppbridge.DataStorageSerializedData
+	refs             []cppbridge.SeriesRef
 
 	series []Series
 }
 
+// NewSeriesSet creates a set that reads serialized series references on first use.
 func NewSeriesSet(
 	mint, maxt int64,
-	lssQueryResult *cppbridge.LSSQueryResult,
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
 	serializedData *cppbridge.DataStorageSerializedData,
 ) *SeriesSet {
@@ -189,7 +190,6 @@ func NewSeriesSet(
 		maxt:             maxt,
 		labelSetSnapshot: labelSetSnapshot,
 		serializedData:   serializedData,
-		series:           make([]Series, 0, lssQueryResult.Len()),
 	}
 }
 
@@ -198,17 +198,23 @@ func (s *SeriesSet) Next() bool {
 		return false
 	}
 
-	seriesID, chunkRef := s.serializedData.Next()
-	if seriesID == math.MaxUint32 {
+	if s.series == nil {
+		s.refs = s.serializedData.SeriesRefs()
+		s.series = make([]Series, 0, len(s.refs))
+	}
+
+	index := len(s.series)
+	if index == len(s.refs) {
 		return false
 	}
 
+	ref := s.refs[index]
 	s.series = append(s.series, NewSeries(
 		s.mint,
 		s.maxt,
-		labels.NewLabelsWithLSS(s.labelSetSnapshot, seriesID),
+		labels.NewLabelsWithLSS(s.labelSetSnapshot, ref.SeriesID),
 		s.serializedData,
-		chunkRef,
+		ref.ChunkRef,
 	))
 
 	return true
