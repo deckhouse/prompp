@@ -411,6 +411,9 @@ func (s *InstantSelectCacheSuite) newQuerier(h *statsHead, mint, maxt int64, eli
 		q.EnableInstantSelectCache()
 	}
 
+	require := s.Require()
+	s.T().Cleanup(func() { require.NoError(q.Close()) })
+
 	return q
 }
 
