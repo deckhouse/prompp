@@ -2,13 +2,25 @@ package services
 
 import (
 	"context"
+	"fmt"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/prometheus/prometheus/pp/go/logger"
 	"github.com/prometheus/prometheus/pp/go/util"
 )
+
+// allocatorLabel identifies the allocator reporting memory usage.
+const allocatorLabel = "allocator"
+
+// shardIDLabel identifies a shard within a head.
+const shardIDLabel = "shard_id"
+
+//
+// HeadStatus
+//
 
 // HeadStatus holds information about number of series from [Head].
 type HeadStatus interface {
@@ -17,10 +29,20 @@ type HeadStatus interface {
 }
 
 //
+// shardGauges
+//
+
+// shardGauges holds WAL and queue sizes for one shard.
+type shardGauges struct {
+	wal   int64
+	queue int
+}
+
+//
 // MetricsUpdater
 //
 
-// MetricsUpdater a service that updates [Head] metrics.
+// MetricsUpdater samples head metrics in the background and exports active shard snapshots.
 type MetricsUpdater[
 	TTask Task,
 	TShard, TGoShard Shard,
@@ -30,15 +52,18 @@ type MetricsUpdater[
 	proxyHead       ProxyHead[TTask, TShard, TGoShard, THead]
 	m               Mediator
 	queryHeadStatus func(ctx context.Context, head THead, limit int) (THeadStatus, error)
+	registerer      prometheus.Registerer
 
-	// [Head] metrics for an active head.
+	// Memory is tracked per head, including heads still held in the keeper.
 	memoryInUse *prometheus.GaugeVec
 	series      prometheus.Gauge
-	walSize     *prometheus.GaugeVec
-	queueSize   *prometheus.GaugeVec
+
+	activeWALSize   *prometheus.Desc
+	activeQueueSize *prometheus.Desc
+	activeShards    atomic.Pointer[[]shardGauges]
 }
 
-// NewMetricsUpdater init new [MetricsUpdater].
+// NewMetricsUpdater creates a [MetricsUpdater] and registers its shared head gauges.
 func NewMetricsUpdater[
 	TTask Task,
 	TShard, TGoShard Shard,
@@ -51,57 +76,93 @@ func NewMetricsUpdater[
 	r prometheus.Registerer,
 ) *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus] {
 	factory := util.NewUnconflictRegisterer(r)
+
 	return &MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]{
 		proxyHead:       proxyHead,
 		m:               m,
 		queryHeadStatus: queryHeadStatus,
+		registerer:      r,
 
 		memoryInUse: factory.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: "prompp_head_cgo_memory_bytes",
 				Help: "Current value memory in use in bytes.",
 			},
-			[]string{"head_id", "allocator", "shard_id"},
+			[]string{"head_id", allocatorLabel, shardIDLabel},
 		),
 		series: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_head_series",
 			Help: "Total number of series in the head block.",
 		}),
-		walSize: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Name: "prompp_head_current_wal_size",
-				Help: "The size of the wall of the current head.",
-			},
-			[]string{"shard_id"},
+		activeWALSize: prometheus.NewDesc(
+			"prompp_head_current_wal_size",
+			"The size of the WAL of the current head.",
+			[]string{shardIDLabel},
+			nil,
 		),
-		queueSize: factory.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Name: "prompp_head_queue_tasks_size",
-				Help: "The size of the queue of tasks of the current head.",
-			},
-			[]string{"shard_id"},
+		activeQueueSize: prometheus.NewDesc(
+			"prompp_head_queue_tasks_size",
+			"The size of the queue of tasks of the current head.",
+			[]string{shardIDLabel},
+			nil,
 		),
 	}
 }
 
-// Execute starts the [MetricsUpdater].
+// Execute registers the active shard collector until ctx is canceled or the timer stops.
 //
 //revive:disable-next-line:confusing-naming // other type of Service.
 func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) Execute(ctx context.Context) error {
-	logger.Infof("The MetricsUpdater is running.")
-
-	for range s.m.C() {
-		s.collect(ctx)
+	if s.registerer != nil {
+		if err := s.registerer.Register(s); err != nil {
+			return fmt.Errorf("register active shard metrics: %w", err)
+		}
+		defer s.registerer.Unregister(s)
 	}
 
-	logger.Infof("The MetricsUpdater stopped.")
+	logger.Infof("The MetricsUpdater is running.")
 
-	return nil
+	defer logger.Infof("The MetricsUpdater stopped.")
+
+	s.collectShardGauges(s.proxyHead.Get())
+	ticks := s.m.C()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case _, ok := <-ticks:
+			if !ok {
+				return nil
+			}
+			s.collect(ctx)
+		}
+	}
 }
 
-// collect metrics from the head.
+// Describe implements [prometheus.Collector] for active shard gauges.
+func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) Describe(ch chan<- *prometheus.Desc) {
+	ch <- s.activeWALSize
+	ch <- s.activeQueueSize
+}
+
+// Collect exports the last active shard snapshot without waiting for the active head.
+func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) Collect(ch chan<- prometheus.Metric) {
+	snapshot := s.activeShards.Load()
+	if snapshot == nil {
+		return
+	}
+
+	for shardID, gauge := range *snapshot {
+		label := strconv.Itoa(shardID)
+		ch <- prometheus.MustNewConstMetric(s.activeWALSize, prometheus.GaugeValue, float64(gauge.wal), label)
+		ch <- prometheus.MustNewConstMetric(s.activeQueueSize, prometheus.GaugeValue, float64(gauge.queue), label)
+	}
+}
+
+// collect periodically samples the active shard gauges and the series count and memory of heads.
 func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ctx context.Context) {
 	ahead := s.proxyHead.Get()
+	s.collectShardGauges(ahead)
 
 	status, err := s.queryHeadStatus(ctx, ahead, 0)
 	if err != nil {
@@ -111,44 +172,50 @@ func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ct
 
 	s.series.Set(float64(status.NumSeries()))
 
-	for shardID, size := range ahead.RangeQueueSize() {
-		s.queueSize.With(prometheus.Labels{"shard_id": strconv.Itoa(shardID)}).Set(float64(size))
-	}
-
-	s.collectFromShards(ahead, true)
+	s.collectMemory(ahead)
 
 	for _, head := range s.proxyHead.Heads() {
 		if head.ID() == ahead.ID() {
 			continue
 		}
 
-		s.collectFromShards(head, false)
+		s.collectMemory(head)
 	}
 }
 
-// fromShards collects metrics from the head's shards.
-//
-//revive:disable-next-line:flag-parameter this is a flag, but it's more convenient this way
-func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collectFromShards(head THead, active bool) {
+// collectShardGauges samples the task channels and WAL counters without taking head admission.
+func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collectShardGauges(active THead) {
+	gauges := make([]shardGauges, active.NumberOfShards())
+	for shardID, size := range active.RangeQueueSize() {
+		gauges[shardID].queue = size
+	}
+
+	for shard := range active.RangeShards() {
+		gauges[shard.ShardID()].wal = shard.WalCurrentSize()
+	}
+
+	s.activeShards.Store(&gauges)
+}
+
+// collectMemory records allocator usage under the head's own ID.
+func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collectMemory(head THead) {
 	headID := head.ID()
 	for shard := range head.RangeShards() {
 		ls := make(prometheus.Labels, 3) //revive:disable-line:add-constant it's labels count
 
-		ls["shard_id"] = strconv.FormatUint(uint64(shard.ShardID()), 10) //revive:disable-line:add-constant it's base 10
-		if active {
-			s.walSize.With(ls).Set(float64(shard.WalCurrentSize()))
-		}
+		//revive:disable-next-line:add-constant it's base 10
+		ls[shardIDLabel] = strconv.FormatUint(uint64(shard.ShardID()), 10)
 
 		ls["head_id"] = headID
-		ls["allocator"] = "data_storage"
+		ls[allocatorLabel] = "data_storage"
 		s.memoryInUse.With(ls).Set(float64(shard.DSAllocatedMemory()))
 
 		targetLSSMemory, inputLSSMemory := shard.LSSAllocatedMemory()
 
-		ls["allocator"] = "main_lss"
+		ls[allocatorLabel] = "main_lss"
 		s.memoryInUse.With(ls).Set(float64(targetLSSMemory))
 
-		ls["allocator"] = "input_lss"
+		ls[allocatorLabel] = "input_lss"
 		s.memoryInUse.With(ls).Set(float64(inputLSSMemory))
 	}
 }

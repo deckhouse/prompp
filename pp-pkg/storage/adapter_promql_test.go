@@ -337,18 +337,18 @@ func (s *AdapterPromQLSuite) TestCPM_PodReplaced_PromppStorage() {
 	s.Require().Empty(res, "after pod replacement settled, the alert MUST stay silent — got %v", res)
 }
 
-// rotateHead manually replays what services/rotator.go does on a rotation tick:
-// move the current active head into the keeper and install a fresh new active
-// head built off the next generation. This lets us test multi-head behavior
-// (active + keeper'ed old heads) without spinning the real Rotator.
+// rotateHead publishes the next generation and retains the old head for multi-head queries.
 func (s *AdapterPromQLSuite) rotateHead() {
-	oldHead := s.manager.Proxy().Get()
-	newHead, err := s.manager.Builder().Build(oldHead.Generation()+1, 2)
-	s.Require().NoError(err)
-
-	// Mirror rotator.rotate: keep the old head accessible via Proxy.Heads().
-	s.Require().NoError(s.manager.Proxy().AddWithReplace(oldHead, 0))
-	s.Require().NoError(s.manager.Proxy().Replace(s.ctx, newHead))
+	proxy := s.manager.Proxy()
+	oldHead := proxy.Get()
+	_, publish := prepareTestRotation(
+		s.T(),
+		s.manager.Builder(),
+		proxy,
+		oldHead.Generation()+1,
+		2,
+	)
+	s.Require().NoError(publish(s.ctx))
 	oldHead.SetReadOnly()
 }
 

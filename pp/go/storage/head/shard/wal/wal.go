@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 	"github.com/prometheus/prometheus/pp/go/util"
 	"github.com/prometheus/prometheus/pp/go/util/locker"
 	"github.com/prometheus/prometheus/pp/go/util/stagestats"
@@ -30,8 +31,8 @@ var ErrWalIsCorrupted = errors.New("wal is corrupted")
 
 // SegmentWriter writer for wal segments.
 type SegmentWriter[TSegment any] interface {
-	// CurrentSize return current shard wal size.
-	CurrentSize() int64
+	// SizeCounter returns the counter for the WAL file, or nil if there is no file.
+	SizeCounter() *size.Counter
 
 	// Write encoded segment to writer.
 	Write(segment TSegment) error
@@ -175,13 +176,13 @@ func (w *Wal[TSegment, TWriter]) LongCommit() error {
 	return w.commit(Encoder[TSegment].LongFinalize, stageLongCommit)
 }
 
-// CurrentSize returns current wal size.
-func (w *Wal[TSegment, TWriter]) CurrentSize() int64 {
+// SizeCounter returns the WAL file size counter, or nil for a corrupted WAL.
+func (w *Wal[TSegment, TWriter]) SizeCounter() *size.Counter {
 	if w.corrupted {
-		return 0
+		return nil
 	}
 
-	return w.segmentWriter.CurrentSize()
+	return w.segmentWriter.SizeCounter()
 }
 
 // IndependentCommit reports whether segments carry through IDs ([FileFormatVersionV2]),

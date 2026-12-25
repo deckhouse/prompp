@@ -133,14 +133,18 @@ func (s *AdapterHeadRangeSuite) TestQuerierUsesEachHeadsTimeBounds() {
 	s.ingestAt(2_000)
 	proxy := s.manager.Proxy()
 	oldHead := proxy.Get()
-	newHead, err := s.manager.Builder().Build(oldHead.Generation()+1, 2)
-	s.Require().NoError(err)
+	newHead, publish := prepareTestRotation(
+		s.T(),
+		s.manager.Builder(),
+		proxy,
+		oldHead.Generation()+1,
+		2,
+	)
+	s.Require().NoError(publish(s.ctx))
 	s.T().Cleanup(func() {
 		s.NoError(newHead.Close())
 		s.NoError(oldHead.Close())
 	})
-	s.Require().NoError(proxy.AddWithReplace(oldHead, 0))
-	s.Require().NoError(proxy.Replace(s.ctx, newHead))
 	oldHead.SetReadOnly()
 	s.ingestAt(10_000)
 

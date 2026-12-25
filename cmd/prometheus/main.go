@@ -72,6 +72,7 @@ import (
 	"github.com/prometheus/prometheus/pp-pkg/rules"                        // PP_CHANGES.md: rebuild on cpp
 	"github.com/prometheus/prometheus/pp-pkg/scrape"                       // PP_CHANGES.md: rebuild on cpp
 	pp_pkg_storage "github.com/prometheus/prometheus/pp-pkg/storage"       // PP_CHANGES.md: rebuild on cpp
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"         // PP_CHANGES.md: observe-only auto-sharding
 	pp_pkg_remote "github.com/prometheus/prometheus/pp-pkg/storage/remote" // PP_CHANGES.md: rebuild on cpp
 	pp_pkg_tsdb "github.com/prometheus/prometheus/pp-pkg/tsdb"             // PP_CHANGES.md: rebuild on cpp
 
@@ -181,6 +182,9 @@ type flagConfig struct {
 	WalMaxSamplesPerSegment uint32
 	HeadRetentionTimeout    model.Duration
 	UseBlockManagerStorage  bool
+	autoSharding            autosharding.Config
+	headInitialShards       uint16
+	headShardPin            uint16
 
 	labelReplaceCacheSize        int
 	labelReplaceRegexCacheSize   int
@@ -300,6 +304,21 @@ func (c *flagConfig) DisableBlockManagerStorage() {
 // EnableNewUI serves the Mantine-based web UI instead of the old React app.
 func (c *flagConfig) EnableNewUI() {
 	c.web.UseOldUI = false
+}
+
+// SetAutoSharding stores the immutable startup settings without authorizing rotation.
+func (c *flagConfig) SetAutoSharding(cfg autosharding.Config) {
+	c.autoSharding = cfg
+}
+
+// SetHeadInitialShards stores the startup seed for a head built without a pin.
+func (c *flagConfig) SetHeadInitialShards(shards uint16) {
+	c.headInitialShards = shards
+}
+
+// SetHeadShardPin stores the pin used when YAML does not specify a shard count.
+func (c *flagConfig) SetHeadShardPin(shards uint16) {
+	c.headShardPin = shards
 }
 
 // EnableQueryRangeSplit allows the X-PromPP-Query-Split request header to split range queries.
@@ -841,7 +860,9 @@ func main() {
 			KeeperCapacity:      2,
 			DataDir:             localStoragePath,
 			MaxSegmentSize:      cfg.WalMaxSamplesPerSegment,
-			NumberOfShards:      receiverConfig.NumberOfShards,
+			NumberOfShards:      cfg.headInitialShards,
+			PinnedShards:        receiverConfig.PinnedNumberOfShards(),
+			FallbackShardPin:    cfg.headShardPin,
 		},
 		clock,
 		headCatalog,
@@ -875,6 +896,10 @@ func main() {
 		level.Error(logger).Log("msg", "failed to apply config to adapter", "err", err)
 		os.Exit(1)
 	}
+	adapter.StartAutoSharding(
+		context.Background(), &cfg.autoSharding, hManager.ShardingState,
+		log.With(logger, "component", "auto_sharding"), prometheus.DefaultRegisterer,
+	)
 
 	// PP_CHANGES.md: rebuild on cpp end
 
@@ -1162,6 +1187,7 @@ func main() {
 		}
 
 		opts := promql.EngineOpts{
+			QueryObserver:            adapter.QueryObserver(), // PP_CHANGES.md: Bounded full-Exec query profile.
 			Logger:                   log.With(logger, "component", "query engine"),
 			Reg:                      prometheus.DefaultRegisterer,
 			MaxSamples:               cfg.queryMaxSamples,
@@ -1687,6 +1713,7 @@ func main() {
 			},
 			func(err error) {
 				level.Info(logger).Log("msg", "Stopping head manager...", "reason", err)
+				adapter.StopAutoSharding()
 				close(cancel)
 				if err := hManager.Shutdown(context.Background()); err != nil {
 					level.Error(logger).Log("msg", "Head manager shutdown failed", "err", err)

@@ -52,6 +52,7 @@ TEST_F(GoHeadFixture, Test) {
   });
 
   // Assert
+  EXPECT_EQ(3U, hashdex_.samples_count());
   EXPECT_TRUE(std::ranges::equal(
       std::vector{
           HashdexItem{
@@ -72,6 +73,36 @@ TEST_F(GoHeadFixture, Test) {
           },
       },
       actual));
+}
+
+TEST_F(GoHeadFixture, CountsFinalizedAndOutdatedSamplesOnEachPresharding) {
+  // Arrange
+  lss_.find_or_emplace(LabelViewSet{{"job", "cron"}});
+  for (int64_t timestamp = 1; timestamp <= 300; ++timestamp) {
+    encoder_.encode(0, timestamp, 1.0);
+  }
+  encoder_.encode(0, 0, 2.0);
+  lss_.find_or_emplace(LabelViewSet{{"job", "other"}});
+  encoder_.encode(1, 1, 3.0);
+
+  // Act
+  hashdex_.presharding(&lss_, &data_storage_);
+  const auto first_count = hashdex_.samples_count();
+  hashdex_.presharding(&lss_, &data_storage_);
+
+  // Assert
+  EXPECT_EQ(302U, first_count);
+  EXPECT_EQ(302U, hashdex_.samples_count());
+}
+
+TEST_F(GoHeadFixture, EmptyInputHasNoSamples) {
+  // Arrange
+
+  // Act
+  hashdex_.presharding(&lss_, &data_storage_);
+
+  // Assert
+  EXPECT_EQ(0U, hashdex_.samples_count());
 }
 
 }  // namespace

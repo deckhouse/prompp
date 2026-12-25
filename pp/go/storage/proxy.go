@@ -38,9 +38,26 @@ func (p *Proxy) Add(head *Head, createdAt time.Duration) error {
 	return p.keeper.Add(head, createdAt)
 }
 
-// AddWithReplace the [Head] to the [Keeper] with replace if the createdAt is earlier.
-func (p *Proxy) AddWithReplace(head *Head, createdAt time.Duration) error {
-	return p.keeper.AddWithReplace(head, createdAt)
+// Admit delegates keeper admission without taking ownership of any evicted head.
+func (p *Proxy) Admit(
+	head *Head, createdAt time.Duration, mayEvict bool, register func() error,
+) (*Head, error) {
+	return p.keeper.Admit(head, createdAt, mayEvict, register)
+}
+
+// AdmitReserved retains head using one reserved keeper slot without eviction.
+func (p *Proxy) AdmitReserved(
+	reservation *keeper.SlotReservation,
+	head *Head,
+	createdAt time.Duration,
+	register func() error,
+) error {
+	return p.keeper.AdmitReserved(
+		reservation,
+		head,
+		createdAt,
+		register,
+	)
 }
 
 // Close closes [ActiveHeadContainer] and [Keeper] for the inability work with [Head].
@@ -71,14 +88,29 @@ func (p *Proxy) Heads() []*Head {
 	return p.keeper.Heads()
 }
 
+// ReleaseRotation returns any unused keeper slots for reservation.
+func (p *Proxy) ReleaseRotation(reservation *keeper.SlotReservation) {
+	p.keeper.ReleaseRotation(reservation)
+}
+
 // Remove removes [Head]s from the [Keeper].
 func (p *Proxy) Remove(headsForRemove []*Head) {
 	p.keeper.Remove(headsForRemove)
 }
 
-// Replace the active [Head] with a new [Head].
-func (p *Proxy) Replace(ctx context.Context, newHead *Head) error {
-	return p.activeHeadContainer.Replace(ctx, newHead)
+// ReplaceWith runs publish under the active container's priority lock.
+func (p *Proxy) ReplaceWith(ctx context.Context, newHead *Head, publish func(*Head, func()) error) error {
+	return p.activeHeadContainer.ReplaceWith(ctx, newHead, publish)
+}
+
+// ReserveLateReturn claims one keeper slot for the head retired by a late return.
+func (p *Proxy) ReserveLateReturn() (*keeper.SlotReservation, error) {
+	return p.keeper.ReserveLateReturn()
+}
+
+// ReserveRotation claims room for the heads retired by a probe and its return.
+func (p *Proxy) ReserveRotation() (*keeper.SlotReservation, error) {
+	return p.keeper.ReserveRotation()
 }
 
 // With calls fn(h Head) on active [Head].

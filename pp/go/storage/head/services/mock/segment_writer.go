@@ -5,6 +5,7 @@ package mock
 
 import (
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 	"sync"
 )
 
@@ -17,11 +18,11 @@ import (
 //			CloseFunc: func() error {
 //				panic("mock out the Close method")
 //			},
-//			CurrentSizeFunc: func() int64 {
-//				panic("mock out the CurrentSize method")
-//			},
 //			FlushFunc: func() error {
 //				panic("mock out the Flush method")
+//			},
+//			SizeCounterFunc: func() *size.Counter {
+//				panic("mock out the SizeCounter method")
 //			},
 //			SyncFunc: func() error {
 //				panic("mock out the Sync method")
@@ -39,11 +40,11 @@ type SegmentWriterMock struct {
 	// CloseFunc mocks the Close method.
 	CloseFunc func() error
 
-	// CurrentSizeFunc mocks the CurrentSize method.
-	CurrentSizeFunc func() int64
-
 	// FlushFunc mocks the Flush method.
 	FlushFunc func() error
+
+	// SizeCounterFunc mocks the SizeCounter method.
+	SizeCounterFunc func() *size.Counter
 
 	// SyncFunc mocks the Sync method.
 	SyncFunc func() error
@@ -56,11 +57,11 @@ type SegmentWriterMock struct {
 		// Close holds details about calls to the Close method.
 		Close []struct {
 		}
-		// CurrentSize holds details about calls to the CurrentSize method.
-		CurrentSize []struct {
-		}
 		// Flush holds details about calls to the Flush method.
 		Flush []struct {
+		}
+		// SizeCounter holds details about calls to the SizeCounter method.
+		SizeCounter []struct {
 		}
 		// Sync holds details about calls to the Sync method.
 		Sync []struct {
@@ -72,8 +73,8 @@ type SegmentWriterMock struct {
 		}
 	}
 	lockClose       sync.RWMutex
-	lockCurrentSize sync.RWMutex
 	lockFlush       sync.RWMutex
+	lockSizeCounter sync.RWMutex
 	lockSync        sync.RWMutex
 	lockWrite       sync.RWMutex
 }
@@ -105,33 +106,6 @@ func (mock *SegmentWriterMock) CloseCalls() []struct {
 	return calls
 }
 
-// CurrentSize calls CurrentSizeFunc.
-func (mock *SegmentWriterMock) CurrentSize() int64 {
-	if mock.CurrentSizeFunc == nil {
-		panic("SegmentWriterMock.CurrentSizeFunc: method is nil but SegmentWriter.CurrentSize was just called")
-	}
-	callInfo := struct {
-	}{}
-	mock.lockCurrentSize.Lock()
-	mock.calls.CurrentSize = append(mock.calls.CurrentSize, callInfo)
-	mock.lockCurrentSize.Unlock()
-	return mock.CurrentSizeFunc()
-}
-
-// CurrentSizeCalls gets all the calls that were made to CurrentSize.
-// Check the length with:
-//
-//	len(mockedSegmentWriter.CurrentSizeCalls())
-func (mock *SegmentWriterMock) CurrentSizeCalls() []struct {
-} {
-	var calls []struct {
-	}
-	mock.lockCurrentSize.RLock()
-	calls = mock.calls.CurrentSize
-	mock.lockCurrentSize.RUnlock()
-	return calls
-}
-
 // Flush calls FlushFunc.
 func (mock *SegmentWriterMock) Flush() error {
 	if mock.FlushFunc == nil {
@@ -156,6 +130,33 @@ func (mock *SegmentWriterMock) FlushCalls() []struct {
 	mock.lockFlush.RLock()
 	calls = mock.calls.Flush
 	mock.lockFlush.RUnlock()
+	return calls
+}
+
+// SizeCounter calls SizeCounterFunc.
+func (mock *SegmentWriterMock) SizeCounter() *size.Counter {
+	if mock.SizeCounterFunc == nil {
+		panic("SegmentWriterMock.SizeCounterFunc: method is nil but SegmentWriter.SizeCounter was just called")
+	}
+	callInfo := struct {
+	}{}
+	mock.lockSizeCounter.Lock()
+	mock.calls.SizeCounter = append(mock.calls.SizeCounter, callInfo)
+	mock.lockSizeCounter.Unlock()
+	return mock.SizeCounterFunc()
+}
+
+// SizeCounterCalls gets all the calls that were made to SizeCounter.
+// Check the length with:
+//
+//	len(mockedSegmentWriter.SizeCounterCalls())
+func (mock *SegmentWriterMock) SizeCounterCalls() []struct {
+} {
+	var calls []struct {
+	}
+	mock.lockSizeCounter.RLock()
+	calls = mock.calls.SizeCounter
+	mock.lockSizeCounter.RUnlock()
 	return calls
 }
 

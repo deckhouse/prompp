@@ -307,8 +307,13 @@ func (pg *PersistenerService[
 			continue
 		}
 
-		// skip the newly created head
-		if (record.Status() == catalog.StatusNew || record.Status() == catalog.StatusActive) &&
+		// A registered candidate already has a live owner even in the interval before the active swap.
+		status := record.Status()
+		if status == catalog.StatusNew && record.ReferenceCount() > 0 {
+			continue
+		}
+
+		if (status == catalog.StatusNew || status == catalog.StatusActive) &&
 			pg.clock.Since(time.UnixMilli(record.CreatedAt())) < defaultCoolingInterval {
 			continue
 		}

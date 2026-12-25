@@ -54,22 +54,20 @@ func (c *Weighted[T, THead]) Get() THead {
 	)
 }
 
-// Replace the active head [Head] with a new head under the exlusive priority lock.
-func (c *Weighted[T, THead]) Replace(ctx context.Context, newHead THead) error {
+// ReplaceWith runs publish under the priority lock. The callback may veto replacement
+// or call replace once synchronously before returning.
+func (c *Weighted[T, THead]) ReplaceWith(
+	ctx context.Context,
+	newHead THead,
+	publish func(current THead, replace func()) error,
+) error {
 	unlock, err := c.wlocker.LockWithPriority(ctx)
 	if err != nil {
 		return fmt.Errorf("weighted lock with priority: %w", err)
 	}
+	defer unlock()
 
-	atomic.StorePointer(
-		(*unsafe.Pointer)(unsafe.Pointer(&c.head)), // #nosec G103 // it's meant to be that way
-		unsafe.Pointer(newHead),                    // #nosec G103 // it's meant to be that way
-	)
-	c.wlocker.Resize(c.backPressure * newHead.Concurrency())
-
-	unlock()
-
-	return nil
+	return publish(c.head, func() { c.replaceHead(newHead) })
 }
 
 // With calls fn(h Head) under the non-exlusive lock.
@@ -81,4 +79,13 @@ func (c *Weighted[T, THead]) With(ctx context.Context, fn func(h THead) error) e
 	defer runlock()
 
 	return fn(c.head)
+}
+
+// replaceHead stores newHead and updates admission while the priority lock is held.
+func (c *Weighted[T, THead]) replaceHead(newHead THead) {
+	atomic.StorePointer(
+		(*unsafe.Pointer)(unsafe.Pointer(&c.head)), // #nosec G103 // it's meant to be that way
+		unsafe.Pointer(newHead),                    // #nosec G103 // it's meant to be that way
+	)
+	c.wlocker.Resize(c.backPressure * newHead.Concurrency())
 }

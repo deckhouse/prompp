@@ -15,6 +15,7 @@ import (
 
 	"github.com/prometheus/prometheus/pp-pkg/featuresflags"
 	pppkglogger "github.com/prometheus/prometheus/pp-pkg/logger"
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 )
 
 func main() {
@@ -107,7 +108,7 @@ func initLogHandler(logger log.Logger) {
 // noopFlagConfig
 //
 
-// noopFlagConfig is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
+// noopFlagConfig discards server-only settings while prompptool applies shared features.
 type noopFlagConfig struct{}
 
 // DisableBlockManagerStorage is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
@@ -115,6 +116,15 @@ func (noopFlagConfig) DisableBlockManagerStorage() {}
 
 // EnableNewUI is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 func (noopFlagConfig) EnableNewUI() {}
+
+// SetAutoSharding ignores active-head observer settings because prompptool does not run an observer.
+func (noopFlagConfig) SetAutoSharding(autosharding.Config) {}
+
+// SetHeadInitialShards ignores the server's startup seed.
+func (noopFlagConfig) SetHeadInitialShards(uint16) {}
+
+// SetHeadShardPin ignores the server's manual shard pin.
+func (noopFlagConfig) SetHeadShardPin(uint16) {}
 
 // EnableQueryRangeSplit is a no-op FlagConfig method because prompptool does not serve queries.
 func (noopFlagConfig) EnableQueryRangeSplit() {}

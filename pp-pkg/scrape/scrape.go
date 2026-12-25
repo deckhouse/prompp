@@ -95,17 +95,12 @@ func TargetFromContext(ctx context.Context) (*Target, bool) {
 	return t, ok
 }
 
-// ScraperHashdex hashdex for sraped incoming data.
+// ScraperHashdex parses scraped input into [cppbridge.ShardedData].
 type ScraperHashdex interface {
+	cppbridge.ShardedData
+
 	// Parse parsing incoming slice byte with default timestamp to hashdex.
 	Parse(buffer []byte, defaultTimestamp int64) (uint32, error)
-	// RangeMetadata calls f sequentially for each metadata present in the hashdex.
-	// If f returns false, range stops the iteration.
-	RangeMetadata(func(cppbridge.WALScraperHashdexMetadata) bool)
-	// Cluster get Cluster name.
-	Cluster() string
-	// Replica get Replica name.
-	Replica() string
 }
 
 type scrapeLoopOptions struct {

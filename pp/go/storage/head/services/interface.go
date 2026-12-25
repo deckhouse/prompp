@@ -116,32 +116,6 @@ type HeadInformer interface {
 }
 
 //
-// Keeper
-//
-
-// Keeper holds outdated heads until conversion.
-type Keeper[
-	TTask Task,
-	TShard, TGoShard Shard,
-	THead Head[TTask, TShard, TGoShard],
-] interface {
-	// Add the [Head] to the [Keeper] if there is a free slot.
-	Add(head THead, createdAt time.Duration) error
-
-	// AddWithReplace the [Head] to the [Keeper] with replace if the createdAt is earlier.
-	AddWithReplace(head THead, createdAt time.Duration) error
-
-	// HasSlot returns the tru if there is a slot in the [Keeper].
-	HasSlot() bool
-
-	// Heads returns a slice of the [Head]s stored in the [Keeper].
-	Heads() []THead
-
-	// Remove removes [Head]s from the [Keeper].
-	Remove(headsForRemove []THead)
-}
-
-//
 // Mediator
 //
 
@@ -164,9 +138,6 @@ type ProxyHead[
 	// Add the [Head] to the [Keeper] if there is a free slot.
 	Add(head THead, createdAt time.Duration) error
 
-	// AddWithReplace the [Head] to the [Keeper] with replace if the createdAt is earlier.
-	AddWithReplace(head THead, createdAt time.Duration) error
-
 	// Get the active [Head].
 	Get() THead
 
@@ -178,9 +149,6 @@ type ProxyHead[
 
 	// Remove removes [Head]s from the [Keeper].
 	Remove(headsForRemove []THead)
-
-	// Replace the active head [Head] with a new head.
-	Replace(ctx context.Context, newHead THead) error
 
 	// With calls fn(h Head) on active [Head].
 	With(ctx context.Context, fn func(h THead) error) error
@@ -229,7 +197,7 @@ type Shard interface {
 	// intended for a long-running finalization (e.g. after copying all added series into a new head).
 	WalLongCommit() error
 
-	// WalCurrentSize returns current [Wal] size.
+	// WalCurrentSize returns the WAL size in bytes and is safe to call concurrently with [Shard.CloseWal].
 	WalCurrentSize() int64
 
 	// WalFlush flush all contetnt into wal.

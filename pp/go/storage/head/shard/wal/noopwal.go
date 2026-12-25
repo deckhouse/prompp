@@ -2,6 +2,7 @@ package wal
 
 import (
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 )
 
 // NoopWal no operation write-ahead log for [Shard].
@@ -27,9 +28,9 @@ func (NoopWal) LongCommit() error {
 	return nil
 }
 
-// CurrentSize implementation of [NoopWal], do nothing.
-func (NoopWal) CurrentSize() int64 {
-	return 0
+// SizeCounter returns nil because [NoopWal] has no WAL file.
+func (NoopWal) SizeCounter() *size.Counter {
+	return nil
 }
 
 // IndependentCommit implementation of [NoopWal], always returns false.

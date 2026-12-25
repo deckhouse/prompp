@@ -22,6 +22,36 @@ func (s *OpenMetricsScraperHashdexSuite) SetupTest() {
 	s.hasdex = cppbridge.NewOpenMetricsScraperHashdex()
 }
 
+func (s *OpenMetricsScraperHashdexSuite) TestInputSizeOnReuse() {
+	s.Equal(uint32(0), s.hasdex.InputSize().Samples)
+	s.Equal(cppbridge.HashdexSize{Series: 0, Samples: 0}, s.hasdex.InputSize())
+
+	_, err := s.hasdex.Parse([]byte("first 1\nfirst 2\n# EOF\n"), 1)
+	s.Require().NoError(err)
+	s.Equal(uint32(2), s.hasdex.InputSize().Samples)
+	s.Equal(cppbridge.HashdexSize{Series: 2, Samples: 2}, s.hasdex.InputSize())
+
+	_, err = s.hasdex.Parse([]byte("third 3\n# EOF\n"), 1)
+	s.Require().NoError(err)
+	s.Equal(uint32(1), s.hasdex.InputSize().Samples)
+	s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 1}, s.hasdex.InputSize())
+
+	_, err = s.hasdex.Parse([]byte("\xff"), 1)
+	s.Require().ErrorIs(err, cppbridge.ErrScraperInvalidUtf8)
+	s.Equal(uint32(0), s.hasdex.InputSize().Samples)
+	s.Equal(cppbridge.HashdexSize{Series: 0, Samples: 0}, s.hasdex.InputSize())
+
+	_, err = s.hasdex.Parse([]byte("fourth 4\n# EOF\n"), 1)
+	s.Require().NoError(err)
+	s.Equal(uint32(1), s.hasdex.InputSize().Samples)
+	s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 1}, s.hasdex.InputSize())
+
+	_, err = s.hasdex.Parse([]byte("# EOF\n"), 1)
+	s.Require().NoError(err)
+	s.Equal(uint32(0), s.hasdex.InputSize().Samples)
+	s.Equal(cppbridge.HashdexSize{Series: 0, Samples: 0}, s.hasdex.InputSize())
+}
+
 func (s *OpenMetricsScraperHashdexSuite) TestParseOk() {
 	// Arrange
 	input := `# HELP go_gc_duration_seconds A summary of the GC invocation durations.

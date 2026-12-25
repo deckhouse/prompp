@@ -617,6 +617,9 @@ type RelabelerStats struct {
 	SamplesAdded uint32
 	SeriesAdded  uint32
 	SeriesDrop   uint32
+	// SeriesAccepted counts kept or relabelled decoded input entries, including
+	// empty entries and cache hits, but excluding drops and generated stale markers.
+	SeriesAccepted uint32
 }
 
 // Add another stats.
@@ -625,16 +628,18 @@ func (rs *RelabelerStats) Add(stats ...RelabelerStats) {
 		rs.SamplesAdded += s.SamplesAdded
 		rs.SeriesAdded += s.SeriesAdded
 		rs.SeriesDrop += s.SeriesDrop
+		rs.SeriesAccepted += s.SeriesAccepted
 	}
 }
 
 // String serialize to string.
 func (rs RelabelerStats) String() string {
 	return fmt.Sprintf(
-		"{samples_added: %d, series_added: %d, series_drop: %d}",
+		"{samples_added: %d, series_added: %d, series_drop: %d, series_accepted: %d}",
 		rs.SamplesAdded,
 		rs.SeriesAdded,
 		rs.SeriesDrop,
+		rs.SeriesAccepted,
 	)
 }
 

@@ -325,6 +325,7 @@ void prompp_prometheus_per_goroutine_relabeler_dtor(void* args);
  *     samples_added                uint32             // number of added samples;
  *     series_added                 uint32             // number of added series;
  *     series_drop                  uint32             // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     error                        []byte             // error string if thrown;
  *     target_lss_has_reallocations bool               // true if target lss has reallocations
  * }
@@ -348,6 +349,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_relabeling(void* args, void
  *     samples_added       uint32               // number of added samples;
  *     series_added        uint32               // number of added series;
  *     series_drop         uint32               // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     ok                  bool                 // true if all label set find in cache;
  *     error               []byte               // error string if thrown;
  * }
@@ -374,6 +376,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_relabeling_from_cache(void*
  *     samples_added                uint32             // number of added samples;
  *     series_added                 uint32             // number of added series;
  *     series_drop                  uint32             // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     error                        []byte             // error string if thrown;
  *     target_lss_has_reallocations bool               // true if target lss has reallocations
  * }
@@ -398,6 +401,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_relabeling_with_stalenans(v
  *     samples_added           uint32           // number of added samples;
  *     series_added            uint32           // number of added series;
  *     series_drop             uint32           // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     ok                      bool             // true if all label set find in cache;
  *     error                   []byte           // error string if thrown;
  * }
@@ -418,6 +422,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_relabeling_with_stalenans_f
  *     samples_added                uint32             // number of added samples;
  *     series_added                 uint32             // number of added series;
  *     series_drop                  uint32             // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     error                        []byte             // error string if thrown;
  *     target_lss_has_reallocations bool               // true if target lss has reallocations
  * }
@@ -438,6 +443,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_transition_relabeling(void*
  *     samples_added       uint32               // number of added samples;
  *     series_added        uint32               // number of added series;
  *     series_drop         uint32               // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     ok                  bool                 // true if all label set find in cache;
  *     error               []byte               // error string if thrown;
  * }
