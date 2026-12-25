@@ -901,7 +901,9 @@ func (w *Writer) writePostingsToTmpFiles() error {
 	if err := w.writePosting("", "", offsets); err != nil {
 		return err
 	}
-	maxPostings := uint64(len(offsets)) // No label name can have more postings than this.
+	seriesCount := uint64(len(offsets))
+	// Trade more in-flight postings for fewer scans of the series section.
+	maxBatchPostings := 2 * seriesCount
 
 	// Most symbol IDs are label values. Bound the dense table even when there are few label names.
 	var nameInBatch []bool
@@ -912,21 +914,20 @@ func (w *Writer) writePostingsToTmpFiles() error {
 	for len(names) > 0 {
 		var batchLen int
 		var batchPostings uint64
-		// Try to bunch up label names into one loop, but avoid
-		// using more memory than a single label name can.
 		for _, name := range names {
 			count := w.labelNames[name]
-			if batchPostings+count > maxPostings {
-				if batchPostings > 0 {
-					break
-				}
+			if count > seriesCount {
 				return fmt.Errorf(
-					"corruption detected when writing postings to index: label %q has %d uses, but maxPostings is %d",
+					"corruption detected when writing postings to index: label %q occurs %d times in a block with %d series",
 					name,
 					count,
-					maxPostings,
+					seriesCount,
 				)
 			}
+			if batchPostings+count > maxBatchPostings {
+				break
+			}
+
 			batchLen++
 			batchPostings += count
 		}
@@ -987,6 +988,10 @@ func (w *Writer) writePostingsToTmpFiles() error {
 		}
 
 		for _, name := range batchNames {
+			if err := w.ctx.Err(); err != nil {
+				return err
+			}
+
 			// Write out postings for this label name.
 			sid, err := w.symbols.ReverseLookup(name)
 			if err != nil {
