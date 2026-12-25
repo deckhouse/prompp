@@ -564,7 +564,7 @@ func walHashdexDtor(hashdex uintptr) {
 func walProtobufHashdexSnappyPresharding(
 	hashdex uintptr,
 	compressedProtobuf []byte,
-) (cluster, replica string, err []byte) {
+) (cluster, replica string, skippedSeries uint32, err []byte) {
 	args := struct {
 		hashdex            uintptr
 		compressedProtobuf []byte
@@ -573,6 +573,8 @@ func walProtobufHashdexSnappyPresharding(
 		cluster   string
 		replica   string
 		exception []byte
+		// skippedSeries is the number of series with a repeated label name.
+		skippedSeries uint32
 	}
 
 	testGC()
@@ -582,7 +584,7 @@ func walProtobufHashdexSnappyPresharding(
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.cluster, res.replica, res.exception
+	return res.cluster, res.replica, res.skippedSeries, res.exception
 }
 
 func walProtobufHashdexGetMetadata(hashdex uintptr) []WALScraperHashdexMetadata {
@@ -1544,22 +1546,15 @@ func primitivesLSSReleaseLSIDSet(lss uintptr) {
 	)
 }
 
-func primitivesSnapshotQuery(snapshot uintptr, selector uintptr, sortSeries bool) (
-	matches []uint32,
-	labelSetLengths []uint16,
-	status uint32,
-) {
+// primitivesSnapshotQuery consumes the selector and returns the C-owned series IDs and query status.
+func primitivesSnapshotQuery(snapshot uintptr, selector uintptr, sortSeries bool) (matches []uint32, status uint32) {
 	args := struct {
 		snapshot   uintptr
 		selector   uintptr
 		sortSeries bool
 	}{snapshot, selector, sortSeries}
 
-	var res struct {
-		matches         []uint32
-		labelSetLengths []uint16
-		status          uint32
-	}
+	var res LSSQueryResult
 
 	testGC()
 	fastcgo.UnsafeCall2(
@@ -1568,7 +1563,7 @@ func primitivesSnapshotQuery(snapshot uintptr, selector uintptr, sortSeries bool
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.matches, res.labelSetLengths, res.status
+	return res.matches, res.status
 }
 
 func primitivesGroupSeriesByLabelNames(snapshot uintptr, seriesIDs []uint32, labelNameIDs []uint32) [][]uint32 {
@@ -2196,6 +2191,8 @@ func seriesDataDataStorageAllocatedMemory(dataStorage uintptr) uint64 {
 	return res.allocatedMemory
 }
 
+// DataStorageQueryResult carries the native result and any pending load.
+// When Querier is nonzero, it borrows the output until finalized or discarded.
 type DataStorageQueryResult struct {
 	Querier        uintptr
 	Status         uint8
@@ -2252,6 +2249,9 @@ func seriesDataDataStorageQueryV2(
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)
+	runtime.KeepAlive(query.LabelSetIDs)
+	runtime.KeepAlive(selectHints)
+	runtime.KeepAlive(serializedData)
 	headDataStorageQuerySum.Add(float64(time.Since(start).Nanoseconds()))
 	headDataStorageQueryCount.Inc()
 
@@ -2273,6 +2273,7 @@ func seriesDataDataStorageInstantQuery(dataStorage uintptr, labelSetIDs []uint32
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)
+	runtime.KeepAlive(labelSetIDs)
 
 	return res
 }
@@ -2306,6 +2307,18 @@ func seriesDataDataStorageQueryFinal(queriers []uintptr) {
 	headDataStorageQueryFinalCount.Inc()
 }
 
+func seriesDataDataStorageQueryDiscard(queriers []uintptr) {
+	args := struct {
+		queriers []uintptr
+	}{queriers}
+
+	testGC()
+	fastcgo.UnsafeCall1(
+		C.prompp_series_data_data_storage_query_discard,
+		uintptr(unsafe.Pointer(&args)),
+	)
+}
+
 func seriesDataSerializedDataDtor(serializedData uintptr) {
 	args := struct {
 		serializedData uintptr
@@ -2324,10 +2337,10 @@ func seriesDataSerializedDataSamplesIteratorCtor(
 	chunkRef uint32,
 ) {
 	args := struct {
-		iterator       uintptr
+		iterator       *DataStorageSerializedDataSamplesIterator
 		serializedData uintptr
 		chunkRef       uint32
-	}{uintptr(unsafe.Pointer(iterator)), serializedData, chunkRef}
+	}{iterator, serializedData, chunkRef}
 
 	testGC()
 	fastcgo.UnsafeCall1(
@@ -2349,9 +2362,9 @@ func seriesDataSerializedDataSamplesIteratorSeek(
 	targetTimestamp int64,
 ) {
 	args := struct {
-		iterator        uintptr
+		iterator        *DataStorageSerializedDataSamplesIterator
 		targetTimestamp int64
-	}{uintptr(unsafe.Pointer(iterator)), targetTimestamp}
+	}{iterator, targetTimestamp}
 
 	testGC()
 	fastcgo.UnsafeCall1(
@@ -2366,10 +2379,10 @@ func seriesDataSerializedDataSamplesIteratorReset(
 	chunkRef uint32,
 ) {
 	args := struct {
-		iterator       uintptr
+		iterator       *DataStorageSerializedDataSamplesIterator
 		serializedData uintptr
 		chunkRef       uint32
-	}{uintptr(unsafe.Pointer(iterator)), serializedData, chunkRef}
+	}{iterator, serializedData, chunkRef}
 
 	testGC()
 	fastcgo.UnsafeCall1(
@@ -2384,10 +2397,10 @@ func seriesDataSerializedDataAggregationIteratorCtor(
 	chunkRef uint32,
 ) {
 	args := struct {
-		iterator       uintptr
+		iterator       *DataStorageSerializedDataAggregationIterator
 		serializedData uintptr
 		chunkRef       uint32
-	}{uintptr(unsafe.Pointer(iterator)), serializedData, chunkRef}
+	}{iterator, serializedData, chunkRef}
 
 	testGC()
 	fastcgo.UnsafeCall1(
@@ -2410,10 +2423,10 @@ func seriesDataSerializedDataAggregationIteratorReset(
 	chunkRef uint32,
 ) {
 	args := struct {
-		iterator       uintptr
+		iterator       *DataStorageSerializedDataAggregationIterator
 		serializedData uintptr
 		chunkRef       uint32
-	}{uintptr(unsafe.Pointer(iterator)), serializedData, chunkRef}
+	}{iterator, serializedData, chunkRef}
 
 	testGC()
 	fastcgo.UnsafeCall1(
@@ -2428,10 +2441,10 @@ func seriesDataSerializedDataMultiSeriesIteratorCtor(
 	seriesIDs []uint32,
 ) {
 	args := struct {
-		iterator       uintptr
+		iterator       *DataStorageSerializedDataMultiSeriesIterator
 		serializedData uintptr
 		seriesIDs      []uint32
-	}{uintptr(unsafe.Pointer(iterator)), serializedData, seriesIDs}
+	}{iterator, serializedData, seriesIDs}
 
 	testGC()
 	fastcgo.UnsafeCall1(
@@ -2447,10 +2460,10 @@ func seriesDataSerializedDataMultiSeriesIteratorReset(
 	seriesIDs []uint32,
 ) {
 	args := struct {
-		iterator       uintptr
+		iterator       *DataStorageSerializedDataMultiSeriesIterator
 		serializedData uintptr
 		seriesIDs      []uint32
-	}{uintptr(unsafe.Pointer(iterator)), serializedData, seriesIDs}
+	}{iterator, serializedData, seriesIDs}
 
 	testGC()
 	fastcgo.UnsafeCall1(
@@ -2529,7 +2542,7 @@ func seriesDataDataStorageNonEmptyQuants(dataStorage uintptr, quantDuration int6
 	return res.quants
 }
 
-func seriesDataDataStorageQueriedSeriesBitsetSize(dataStorage uintptr) uint32 {
+func seriesDataDataStoragePinnedSeriesBitsetSize(dataStorage uintptr) uint32 {
 	args := struct {
 		dataStorage uintptr
 	}{dataStorage}
@@ -2539,7 +2552,7 @@ func seriesDataDataStorageQueriedSeriesBitsetSize(dataStorage uintptr) uint32 {
 
 	testGC()
 	fastcgo.UnsafeCall2(
-		C.prompp_series_data_data_storage_queried_series_bitset_size,
+		C.prompp_series_data_data_storage_pinned_series_bitset_size,
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)
@@ -2547,36 +2560,36 @@ func seriesDataDataStorageQueriedSeriesBitsetSize(dataStorage uintptr) uint32 {
 	return res.size
 }
 
-func seriesDataDataStorageQueriedSeriesBitset(dataStorage uintptr, queriedSeriesBitset []byte) []byte {
+func seriesDataDataStoragePinnedSeriesBitset(dataStorage uintptr, pinnedSeriesBitset []byte) []byte {
 	args := struct {
 		dataStorage uintptr
 	}{dataStorage}
 	res := struct {
-		queriedSeriesBitset []byte
-	}{queriedSeriesBitset}
+		pinnedSeriesBitset []byte
+	}{pinnedSeriesBitset}
 
 	testGC()
 	fastcgo.UnsafeCall2(
-		C.prompp_series_data_data_storage_queried_series_bitset,
+		C.prompp_series_data_data_storage_pinned_series_bitset,
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.queriedSeriesBitset
+	return res.pinnedSeriesBitset
 }
 
-func seriesDataDataStorageQueriedSeriesSetBitset(dataStorage uintptr, queriedSeriesBitset []byte) bool {
+func seriesDataDataStoragePinnedSeriesSetBitset(dataStorage uintptr, pinnedSeriesBitset []byte) bool {
 	args := struct {
-		dataStorage         uintptr
-		queriedSeriesBitset []byte
-	}{dataStorage, queriedSeriesBitset}
+		dataStorage        uintptr
+		pinnedSeriesBitset []byte
+	}{dataStorage, pinnedSeriesBitset}
 	res := struct {
 		result bool
 	}{}
 
 	testGC()
 	fastcgo.UnsafeCall2(
-		C.prompp_series_data_data_storage_queried_series_set_bitset,
+		C.prompp_series_data_data_storage_pinned_series_set_bitset,
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)
@@ -2677,6 +2690,7 @@ func seriesDataSerializedChunkRecoderCtor(serializedData *DataStorageSerializedD
 		uintptr(unsafe.Pointer(&args)),
 		uintptr(unsafe.Pointer(&res)),
 	)
+	runtime.KeepAlive(serializedData)
 
 	return res.chunkRecoder
 }

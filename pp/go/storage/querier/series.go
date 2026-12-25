@@ -74,6 +74,10 @@ func (*ChunkIterator) Err() error {
 
 // Next advances the iterator by one and returns the type of the value.
 func (it *ChunkIterator) Next() chunkenc.ValueType {
+	if it.serializedData.IsClosed() {
+		return chunkenc.ValNone
+	}
+
 	if !it.isInitialized {
 		if !it.chunkIterator.HasData() {
 			return chunkenc.ValNone
@@ -98,6 +102,10 @@ func (it *ChunkIterator) Next() chunkenc.ValueType {
 
 // Seek advances the iterator forward to the first sample with a timestamp equal or greater than t.
 func (it *ChunkIterator) Seek(t int64) chunkenc.ValueType {
+	if it.serializedData.IsClosed() {
+		return chunkenc.ValNone
+	}
+
 	if !it.chunkIterator.HasData() {
 		return chunkenc.ValNone
 	}
@@ -143,6 +151,10 @@ func (s *Series) Labels() labels.Labels {
 }
 
 func (s *Series) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
+	if s.serializedData.IsClosed() {
+		return chunkenc.NewNopIterator()
+	}
+
 	chunkIterator, ok := it.(*ChunkIterator)
 	if !ok {
 		return NewChunkIterator(
@@ -182,7 +194,7 @@ func NewSeriesSet(
 }
 
 func (s *SeriesSet) Next() bool {
-	if s.serializedData == nil {
+	if s.serializedData.IsClosed() {
 		return false
 	}
 

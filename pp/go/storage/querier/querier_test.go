@@ -198,6 +198,8 @@ func (s *QuerierSuite) TestOptimizationPredicateSkippedForIneligibleQueries() {
 		s.Run(c.name, func() {
 			s.Require().NoError(querier.SetSelectFuncOptimize(c.optimization))
 			q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, 1, 0, nil)
+			defer func() { s.Require().NoError(q.Close()) }()
+
 			calls := 0
 			q.IsPossibleToOptimize = func(
 				[]*cppbridge.LSSQueryResult,
@@ -213,7 +215,6 @@ func (s *QuerierSuite) TestOptimizationPredicateSkippedForIneligibleQueries() {
 			s.NotEmpty(storagetest.TimeSeriesFromSeriesSet(seriesSet, true))
 			s.Require().NoError(seriesSet.Err())
 			s.Zero(calls)
-			s.Require().NoError(q.Close())
 		})
 	}
 }
@@ -250,6 +251,48 @@ func (s *QuerierSuite) TestRangeQuery() {
 
 	// Assert
 	s.Equal(timeSeries, storagetest.TimeSeriesFromSeriesSet(seriesSet, true))
+}
+
+func (s *QuerierSuite) TestSeriesCount() {
+	// Arrange
+	s.appendTimeSeries([]storagetest.TimeSeries{
+		{
+			Labels:  labels.FromStrings("__name__", "metric", "job", "test"),
+			Samples: []cppbridge.Sample{{Timestamp: 0, Value: 1}},
+		},
+		{
+			Labels:  labels.FromStrings("__name__", "metric", "job", "test2"),
+			Samples: []cppbridge.Sample{{Timestamp: 0, Value: 10}},
+		},
+		{
+			Labels:  labels.FromStrings("__name__", "other", "job", "test"),
+			Samples: []cppbridge.Sample{{Timestamp: 0, Value: 100}},
+		},
+	})
+
+	q := querier.NewQuerier[*task.Generic[*shard.PerGoroutineShard],
+		*shard.DataStorage,
+		*shard.LSS,
+		*shard.PerGoroutineShard,
+		*storage.Head,
+	](s.head, querier.NewNoOpShardedDeduplicator, 0, 0, s.scrapeInterval, 0, nil)
+	defer func() { _ = q.Close() }()
+	metric := labels.MustNewMatcher(labels.MatchEqual, "__name__", "metric")
+	job := labels.MustNewMatcher(labels.MatchEqual, "job", "test")
+	missing := labels.MustNewMatcher(labels.MatchEqual, "__name__", "missing")
+
+	// Act
+	metricCount, metricErr := q.SeriesCount(s.context, metric)
+	jobCount, jobErr := q.SeriesCount(s.context, metric, job)
+	missingCount, missingErr := q.SeriesCount(s.context, missing)
+
+	// Assert
+	s.Require().NoError(metricErr)
+	s.Require().NoError(jobErr)
+	s.Require().NoError(missingErr)
+	s.Equal(2, metricCount)
+	s.Equal(1, jobCount)
+	s.Equal(0, missingCount)
 }
 
 func (s *QuerierSuite) TestRangeQueryWithoutMatching() {

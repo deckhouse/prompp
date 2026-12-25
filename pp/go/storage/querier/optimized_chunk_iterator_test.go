@@ -297,6 +297,8 @@ func (s *OptimizedChunkIteratorSuite) querySerializedDataThrough(
 		EndTimestampMs:   start + (hintsEnd - hintsStart),
 		LabelSetIDs:      []uint32{0},
 	}, cppbridge.NoDownsampling, unsafe.Pointer(hints))
+	s.T().Cleanup(result.SerializedData.Close)
+
 	s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
 	refs := result.SerializedData.SeriesRefs()
 	s.Require().Len(refs, 1)

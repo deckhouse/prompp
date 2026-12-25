@@ -95,7 +95,7 @@ extern "C" void prompp_series_data_data_storage_non_empty_quants(void* args, voi
       *in->data_storage);
 }
 
-extern "C" void prompp_series_data_data_storage_queried_series_bitset_size(void* args, void* res) {
+extern "C" void prompp_series_data_data_storage_pinned_series_bitset_size(void* args, void* res) {
   struct Arguments {
     DataStoragePtr data_storage;
   };
@@ -103,40 +103,40 @@ extern "C" void prompp_series_data_data_storage_queried_series_bitset_size(void*
     uint32_t size;
   };
 
-  std::visit([res](const auto& data_storage) { new (res) Result{.size = data_storage.queried_series_bitmap.get_write_size()}; },
+  std::visit([res](const auto& data_storage) { new (res) Result{.size = data_storage.pinned_series_bitmap.get_write_size()}; },
              *static_cast<Arguments*>(args)->data_storage);
 }
 
-extern "C" void prompp_series_data_data_storage_queried_series_bitset(void* args, void* res) {
+extern "C" void prompp_series_data_data_storage_pinned_series_bitset(void* args, void* res) {
   struct Arguments {
     DataStoragePtr data_storage;
   };
   struct Result {
-    Slice<char> queried_series;
+    Slice<char> pinned_series;
   };
 
-  BytesStream stream(&static_cast<Result*>(res)->queried_series);
-  std::visit([&stream](const auto& data_storage) { data_storage.queried_series_bitmap.write_to(stream); }, *static_cast<Arguments*>(args)->data_storage);
+  BytesStream stream(&static_cast<Result*>(res)->pinned_series);
+  std::visit([&stream](const auto& data_storage) { data_storage.pinned_series_bitmap.write_to(stream); }, *static_cast<Arguments*>(args)->data_storage);
 }
 
-extern "C" void prompp_series_data_data_storage_queried_series_set_bitset(void* args, void* res) {
+extern "C" void prompp_series_data_data_storage_pinned_series_set_bitset(void* args, void* res) {
   struct Arguments {
     DataStoragePtr data_storage;
-    SliceView<char> queried_series;
+    SliceView<char> pinned_series;
   };
   struct Result {
     bool result;
   };
 
   const auto in = static_cast<Arguments*>(args);
-  std::ispanstream stream(in->queried_series.span());
+  std::ispanstream stream(in->pinned_series.span());
 
   std::visit(
       [&stream, res](auto& data_storage) {
         [[maybe_unused]] const auto arena_guard = data_storage.thread_arena_guard();
-        const auto result = data_storage.queried_series_bitmap.read_from(stream);
+        const auto result = data_storage.pinned_series_bitmap.read_from(stream);
         if (!result) {
-          data_storage.queried_series_bitmap.reset(0);
+          data_storage.pinned_series_bitmap.reset(0);
         }
         new (res) Result{.result = result};
       },
@@ -277,6 +277,17 @@ extern "C" void prompp_series_data_data_storage_query_final(void* args) {
   const auto in = static_cast<Arguments*>(args);
   for (auto& querier_ptr : in->queriers) {
     std::visit([](auto& querier) { querier.query_finalize(); }, *querier_ptr);
+    querier_ptr.reset();
+  }
+}
+
+extern "C" void prompp_series_data_data_storage_query_discard(void* args) {
+  struct Arguments {
+    Slice<QuerierVariantPtr> queriers;
+  };
+
+  const auto in = static_cast<Arguments*>(args);
+  for (auto& querier_ptr : in->queriers) {
     querier_ptr.reset();
   }
 }

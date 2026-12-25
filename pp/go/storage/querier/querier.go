@@ -27,6 +27,8 @@ const (
 	lssQueryInstantQuerySelector = "lss_query_instant_query_selector"
 	// lssQueryRangeQuerySelector name of task.
 	lssQueryRangeQuerySelector = "lss_query_range_query_selector"
+	// lssQuerySeriesCountSelector name of task.
+	lssQuerySeriesCountSelector = "lss_query_series_count_selector"
 	// lssLabelValuesQuerier name of task.
 	lssLabelValuesQuerier = "lss_label_values_querier"
 	// lssLabelNamesQuerier name of task.
@@ -168,6 +170,9 @@ type Querier[
 	deduplicatorCtor deduplicatorCtor
 	metrics          *Metrics
 	queryOptimize    queryOptimizeType
+	results          queryResults[storage.Series, []*cppbridge.DataStorageSerializedData]
+	// instantSelectCacheEligible is set only for the active head picked by the storage adapter.
+	instantSelectCacheEligible bool
 }
 
 // NewQuerier init new [Querier].
@@ -247,11 +252,24 @@ func newQuerierWithSelectFuncOptimize[
 	}
 }
 
-// Close [Querier] if need.
+// Close releases every outstanding [Querier.Select] result. It must not overlap with use of the querier or its results.
 //
 //revive:disable-next-line:confusing-naming // other type of querier.
-func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) Close() error {
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Close() error {
+	q.results.releaseAll(func(buffers []*cppbridge.DataStorageSerializedData) {
+		if buffers != nil {
+			closeSerializedData(buffers)
+			q.head.PoolProvider().PutSerializedData(buffers)
+		}
+	})
+
 	return nil
+}
+
+// EnableInstantSelectCache marks this querier as the adapter's active head, whose ID must identify
+// that head instance. Call it before using the querier. Select still requires an explicit cache context.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) EnableInstantSelectCache() {
+	q.instantSelectCacheEligible = true
 }
 
 // LabelNames returns label values present in the head for the specific label name.
@@ -297,6 +315,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) LabelValues(
 }
 
 // Select returns a set of series that matches the given label matchers.
+// Consume the set and any sample iterators before calling [Querier.Close].
 //
 //revive:disable-next-line:confusing-naming // other type of querier.
 func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
@@ -305,6 +324,10 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	hints *storage.SelectHints,
 	matchers ...*labels.Matcher,
 ) storage.SeriesSet {
+	if q.results.isClosed {
+		return emptySeriesSet
+	}
+
 	if q.mint == q.maxt {
 		return q.selectInstant(ctx, sortSeries, hints, matchers...)
 	}
@@ -316,32 +339,52 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	return q.selectRange(ctx, sortSeries, hints, matchers...)
 }
 
-// selectorTimeRange narrows the querier range to the range of one selector.
-// The PromQL engine opens one querier over the union of all selectors of a query
-// and passes the range of each selector in hints.Start and hints.End. A selector
-// with an offset or an @ modifier must be answered at its own End, otherwise the
-// engine gets a sample outside the selector's lookback window and drops it.
-// Hints without a range (nil or zero Start and End) keep the querier range.
-func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectorTimeRange(
-	hints *storage.SelectHints,
-) (mint, maxt int64) {
-	if hints == nil || (hints.Start == 0 && hints.End == 0) {
-		return q.mint, q.maxt
+// SeriesCount returns the number of head series that match the given label matchers. It runs only
+// the label set query and does not read the series data.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) SeriesCount(
+	ctx context.Context,
+	matchers ...*labels.Matcher,
+) (int, error) {
+	resources, err := beginSelectQuery(ctx, q.head, q.metrics, operationSeriesCount)
+	if err != nil {
+		if errors.Is(err, locker.ErrSemaphoreClosed) {
+			return 0, nil
+		}
+
+		return 0, err
 	}
 
-	return max(q.mint, hints.Start), min(q.maxt, hints.End)
+	defer resources.releaseTemporary()
+
+	if err = queryLss(lssQuerySeriesCountSelector, q.head, matchers, false, &resources); err != nil {
+		return 0, err
+	}
+
+	count := 0
+	for _, result := range resources.lssQueryResults {
+		if result != nil {
+			count += result.Len()
+		}
+	}
+
+	return count, nil
 }
 
-// selectInstant returns a instant set of series that matches the given label matchers.
+// readInstant loads one selection and optionally materializes it for an in-flight cache entry.
 //
 //revive:disable-next-line:function-length long but readable.
-func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 	ctx context.Context,
-	sortSeries bool,
-	hints *storage.SelectHints,
-	matchers ...*labels.Matcher,
+	window instantSelectWindow,
+	matchers []*labels.Matcher,
+	load *instantSelectLoad,
 ) storage.SeriesSet {
-	mint, maxt := q.selectorTimeRange(hints)
+	if load != nil {
+		defer load.finish(ctx)
+	}
+
+	mint, maxt, sortSeries := window.mint, window.maxt, window.sortSeries
 	resources, err := beginSelectQuery(ctx, q.head, q.metrics, operationSelectInstant)
 	if err != nil {
 		if errors.Is(err, locker.ErrSemaphoreClosed) {
@@ -352,7 +395,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 		return storage.ErrSeriesSet(err)
 	}
 
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	stats := &resources.stats
 	poolProvider := resources.pool
@@ -426,13 +469,97 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 		stats.lap.Mark(stageDataLoadWait)
 	}
 
-	result := newShardSeriesSet(resources.seriesSets, sortSeries)
+	if load != nil {
+		materialized := load.materialize(ctx, resources.seriesSets)
+		if err := ctx.Err(); err != nil {
+			return storage.ErrSeriesSet(err)
+		}
+
+		if materialized {
+			stats.lap.Mark(stageBuildResult)
+
+			return newCachedInstantSeriesSet(load.rows)
+		}
+	}
+
+	result := q.results.register(newShardSeriesSet(resources.seriesSets, sortSeries), nil)
 	stats.lap.Mark(stageBuildResult)
 
 	return result
 }
 
+// selectInstant reuses eligible reads before starting the normal head query.
+//
+//revive:disable-next-line:cyclomatic // this is a complex algorithm.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
+	ctx context.Context,
+	sortSeries bool,
+	hints *storage.SelectHints,
+	matchers ...*labels.Matcher,
+) storage.SeriesSet {
+	mint, maxt := q.selectorTimeRange(hints)
+	window := instantSelectWindow{mint: mint, maxt: maxt, sortSeries: sortSeries}
+	if !q.instantSelectCacheEligible || mint > maxt || !cacheableInstantSelect(hints) {
+		return q.readInstant(ctx, window, matchers, nil)
+	}
+
+	cache, _ := ctx.Value(instantSelectContextKey{}).(*InstantSelectCache)
+	if cache == nil {
+		return q.readInstant(ctx, window, matchers, nil)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+
+	headID := q.head.ID()
+	encoded, ok := cache.matcherKey(matchers, headID, maxt)
+	if !ok {
+		return q.readInstant(ctx, window, matchers, nil)
+	}
+
+	key := instantSelectKey{headID: headID, matchers: encoded, instantSelectWindow: window}
+	entry, producer, err := cache.acquire(ctx, key)
+	if err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+
+	if entry == nil {
+		return q.readInstant(ctx, window, matchers, nil)
+	}
+
+	if producer {
+		load := instantSelectLoad{cache: cache, entry: entry, key: key}
+
+		return q.readInstant(ctx, window, matchers, &load)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+
+	return newCachedInstantSeriesSet(entry.rows)
+}
+
+// selectorTimeRange narrows the querier range to the range of one selector.
+// The PromQL engine opens one querier over the union of all selectors of a query
+// and passes the range of each selector in hints.Start and hints.End. A selector
+// with an offset or an @ modifier must be answered at its own End, otherwise the
+// engine gets a sample outside the selector's lookback window and drops it.
+// Hints without a range (nil or zero Start and End) keep the querier range.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectorTimeRange(
+	hints *storage.SelectHints,
+) (mint, maxt int64) {
+	if hints == nil || (hints.Start == 0 && hints.End == 0) {
+		return q.mint, q.maxt
+	}
+
+	return max(q.mint, hints.Start), min(q.maxt, hints.End)
+}
+
 // selectRange returns a range set of series that matches the given label matchers.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 	ctx context.Context,
 	sortSeries bool,
@@ -449,7 +576,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 		return storage.ErrSeriesSet(err)
 	}
 
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	stats := &resources.stats
 	poolProvider := resources.pool
@@ -503,9 +630,11 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 		q.metrics.OptimizationType.WithLabelValues(optimizationType).Inc()
 	}
 
+	owned := q.results.register(result, resources.serializedData)
+	resources.serializedData = nil
 	stats.lap.Mark(stageBuildResult)
 
-	return result
+	return owned
 }
 
 // makeAggrSeriesSet fills the caller-owned shard buffer and builds a merged set without retaining the buffer.
@@ -559,6 +688,8 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeSeriesSet(
 }
 
 // makeCrossSeriesSet queries the cross series set.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	lssQueryResults []*cppbridge.LSSQueryResult,
 	snapshots []*cppbridge.LabelSetSnapshot,
@@ -897,6 +1028,7 @@ func queryDataStorage[
 
 	hasQueries := loadAndQueryWaiter.HasQueriesAfterPrimaryWait()
 	if err := loadAndQueryWaiter.Wait(); err != nil {
+		closeSerializedData(shardedSerializedData)
 		clear(shardedSerializedData)
 		SendUnrecoverableError(err)
 	}
@@ -909,6 +1041,8 @@ func queryDataStorage[
 }
 
 // queryLabelNames returns label names present in the head for the given matchers.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func queryLabelNames[
 	TTask Task,
 	TDataStorage DataStorage,
@@ -939,7 +1073,7 @@ func queryLabelNames[
 
 	poolProvider := head.PoolProvider()
 	resources := newQueryResources(poolProvider, head, stats, release)
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	if resources.stats.shards.Enabled() {
 		resources.slots = poolProvider.GetShardSlots()
@@ -990,6 +1124,8 @@ func queryLabelNames[
 }
 
 // queryLabelValues returns label values present in the head for the specific label name.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func queryLabelValues[
 	TTask Task,
 	TDataStorage DataStorage,
@@ -1021,7 +1157,7 @@ func queryLabelValues[
 
 	poolProvider := head.PoolProvider()
 	resources := newQueryResources(poolProvider, head, stats, release)
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	if resources.stats.shards.Enabled() {
 		resources.slots = poolProvider.GetShardSlots()
@@ -1068,9 +1204,7 @@ func queryLabelValues[
 }
 
 // closeLSSQueryResults releases the C-allocated buffers held by the query results.
-// It is safe to call once every series set built from these results has copied out
-// (or no longer needs) the data it references. Nil entries are skipped and Close is
-// idempotent, so the finalizer stays a harmless fallback.
+// It is safe to call once retained results no longer need those buffers.
 func closeLSSQueryResults(lssQueryResults []*cppbridge.LSSQueryResult) {
 	for _, lssQueryResult := range lssQueryResults {
 		if lssQueryResult != nil {
@@ -1079,11 +1213,8 @@ func closeLSSQueryResults(lssQueryResults []*cppbridge.LSSQueryResult) {
 	}
 }
 
-// queryLss fills snapshots and LSS results and registers every buffer and task before using them.
-// With sortSeries the matched ids of every shard are ordered by labels; otherwise the C++ sort is skipped.
-//
-//revive:disable-next-line:cyclomatic but readable.
-//revive:disable-next-line:function-length long but readable.
+// queryLss resolves matchers and queries snapshots in one task, publishing results by shard ID.
+// With sortSeries the matched IDs of every shard are ordered by labels; otherwise the C++ sort is skipped.
 func queryLss[
 	TTask Task,
 	TDataStorage DataStorage,
@@ -1106,55 +1237,45 @@ func queryLss[
 
 	resources.snapshots = resources.pool.GetSnapshots()
 	resources.lssQueryResults = resources.pool.GetLSSQueryResults()
-	resources.selectors = resources.pool.GetSelectors()
-	resources.errors = resources.pool.GetErrors()
 	convertedMatchers := convertPrometheusMatchersToPPMatchers(matchers...)
 	stats.lap.Mark(stagePrepare)
 
 	// Capture slice headers so shard tasks do not retain the mutable resource owner.
-	selectors := resources.selectors
+	results := resources.lssQueryResults
 	snapshots := resources.snapshots
 	slots := stats.slots
-	tLSSQuerySelector := head.CreateTask(
+	t := head.CreateTask(
 		taskName,
-		func(shard TShard) (err error) {
+		func(shard TShard) error {
 			shardID := shard.ShardID()
 			start := slots.Start()
-			selectors[shardID], snapshots[shardID], err = shard.LSS().QuerySelector(shardID, convertedMatchers)
+			selector, snapshot, err := shard.LSS().QuerySelector(shardID, convertedMatchers)
+			if err != nil || selector == 0 {
+				slots.Since(shardID, slotLSS, start)
+
+				return err
+			}
+
+			result := snapshot.Query(selector, sortSeries)
 			slots.Since(shardID, slotLSS, start)
 
-			return err
+			switch status := result.Status(); status {
+			case cppbridge.LSSQueryStatusMatch:
+				snapshots[shardID] = snapshot
+				results[shardID] = result
+			case cppbridge.LSSQueryStatusNoMatch:
+			default:
+				return fmt.Errorf("failed to query from shard: %d, query status: %d", shardID, status)
+			}
+
+			return nil
 		},
 	)
-	resources.addTask(tLSSQuerySelector)
-	head.Enqueue(tLSSQuerySelector)
-	err := tLSSQuerySelector.Wait()
-	stats.lap.Mark(stageLSSQuerySelector)
-	stats.shards.ObserveMax(shardStageLSSQuerySelector, slots, slotLSS)
-
-	if err != nil {
-		return err
-	}
-
-	for shardID, selector := range selectors {
-		if selector == 0 {
-			continue
-		}
-
-		lssQueryResult := snapshots[shardID].Query(selector, sortSeries)
-		switch lssQueryResult.Status() {
-		case cppbridge.LSSQueryStatusMatch:
-			resources.lssQueryResults[shardID] = lssQueryResult
-		case cppbridge.LSSQueryStatusNoMatch:
-		default:
-			resources.errors[shardID] = fmt.Errorf(
-				"failed to query from shard: %d, query status: %d", shardID, lssQueryResult.Status(),
-			)
-		}
-	}
-
-	err = errors.Join(resources.errors...)
+	resources.addTask(t)
+	head.Enqueue(t)
+	err := t.Wait()
 	stats.lap.Mark(stageLSSQuery)
+	stats.shards.ObserveMax(shardStageLSSQuery, slots, slotLSS)
 
 	return err
 }

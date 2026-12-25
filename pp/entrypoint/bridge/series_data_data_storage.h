@@ -48,46 +48,46 @@ void prompp_series_data_data_storage_time_interval(void* args, void* res);
 void prompp_series_data_data_storage_non_empty_quants(void* args, void* res);
 
 /**
- * @brief Get queried series bitset memory size
+ * @brief Get pinned series bitset memory size
  *
  * @param args {
  *     dataStorage uintptr // pointer to constructed data storage
  * }
  *
  * @param res {
- *     size uint32 // queried series bitset memory size
+ *     size uint32 // pinned series bitset memory size
  * }
  *
  */
-void prompp_series_data_data_storage_queried_series_bitset_size(void* args, void* res);
+void prompp_series_data_data_storage_pinned_series_bitset_size(void* args, void* res);
 
 /**
- * @brief Get queried series bitset memory
+ * @brief Get pinned series bitset memory
  *
  * @param args {
  *     dataStorage uintptr // pointer to constructed data storage
  * }
  *
  * @param res {
- *     queriedSeries []byte // queried series bitset (memory allocated in c++)
+ *     pinnedSeries []byte // pinned series bitset (memory allocated in c++)
  * }
  *
  */
-void prompp_series_data_data_storage_queried_series_bitset(void* args, void* res);
+void prompp_series_data_data_storage_pinned_series_bitset(void* args, void* res);
 
 /**
- * @brief Get queried series bitset memory
+ * @brief Get pinned series bitset memory
  *
  * @param args {
  *     dataStorage uintptr // pointer to constructed data storage
- *     queriedSeries []byte // queried series bitset memory
+ *     pinnedSeries []byte // pinned series bitset memory
  * }
  *
  * @param res {
  *     result bool // load result
  * }
  */
-void prompp_series_data_data_storage_queried_series_set_bitset(void* args, void* res);
+void prompp_series_data_data_storage_pinned_series_set_bitset(void* args, void* res);
 
 /**
  * @brief Queries data storage and serializes result.
@@ -127,7 +127,7 @@ void prompp_get_promql_optimized_functions(void* res);
  *
  * @param res {
  *     querier uintptr        // pointer to constructed Querier if data loading is needed.
- *                            // If constructed (!= 0) it must be destroyed by calling prompp_series_data_data_storage_query_final.
+ *                            // Finalize after a successful load, or discard after a failed load.
  *     status  uint8          // status of a query (0 - Success, 1 - Data loading is needed)
  *     serializedData uintptr // pointer to serialized data
  * }
@@ -197,6 +197,15 @@ void prompp_series_data_data_storage_query_stalenan_series(void* args);
  *        }
  */
 void prompp_series_data_data_storage_query_final(void* args);
+
+/**
+ * @brief Destroys deferred queries without finalizing or writing to their output.
+ *
+ * @param args {
+ *     queriers []uintptr // pointers to deferred queries, zeroed on return
+ * }
+ */
+void prompp_series_data_data_storage_query_discard(void* args);
 
 /**
  * @brief series data DataStorage destructor.
@@ -330,7 +339,7 @@ void prompp_series_data_data_storage_unloader_create_snapshot(void* args, void* 
 void prompp_series_data_data_storage_unloader_unload(void* args);
 
 /**
- * @brief Construct Loader to load previously unqueried series
+ * @brief Construct Loader to load previously unloaded series
  *
  * @param args {
  *     dataStorage uintptr // pointer to constructed data storage
@@ -344,7 +353,7 @@ void prompp_series_data_data_storage_unloader_unload(void* args);
 void prompp_series_data_data_storage_loader_ctor(void* args, void* res);
 
 /**
- * @brief Construct RevertableLoader to load previously unqueried series
+ * @brief Construct RevertableLoader to load previously unloaded series
  *
  * @param args {
  *     lss uintptr            // pointer to constructed label sets
