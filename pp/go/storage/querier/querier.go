@@ -58,6 +58,7 @@ type Querier[
 	deduplicatorCtor deduplicatorCtor
 	closer           func() error
 	metrics          *Metrics
+	results          queryResults[storage.Series, []*cppbridge.DataStorageSerializedData]
 	// instantSelectCacheEligible is set only for the active head picked by the storage adapter.
 	instantSelectCacheEligible bool
 }
@@ -86,10 +87,17 @@ func NewQuerier[
 	}
 }
 
-// Close [Querier] if need.
+// Close releases every outstanding [Querier.Select] result. It must not overlap with use of the querier or its results.
 //
 //revive:disable-next-line:confusing-naming // other type of querier.
 func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Close() error {
+	q.results.releaseAll(func(buffers []*cppbridge.DataStorageSerializedData) {
+		if buffers != nil {
+			closeSerializedData(buffers)
+			q.head.PoolProvider().PutSerializedData(buffers)
+		}
+	})
+
 	if q.closer != nil {
 		return q.closer()
 	}
@@ -146,6 +154,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) LabelValues(
 }
 
 // Select returns a set of series that matches the given label matchers.
+// Consume the set and any sample iterators before calling [Querier.Close].
 //
 //revive:disable-next-line:confusing-naming // other type of querier.
 func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
@@ -154,6 +163,10 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	hints *storage.SelectHints,
 	matchers ...*labels.Matcher,
 ) storage.SeriesSet {
+	if q.results.isClosed {
+		return storage.EmptySeriesSet()
+	}
+
 	if q.mint == q.maxt {
 		return q.selectInstant(ctx, sortSeries, hints, matchers...)
 	}
@@ -180,7 +193,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) SeriesCount(
 		return 0, err
 	}
 
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	if err = queryLss(lssQuerySeriesCountSelector, q.head, matchers, false, &resources); err != nil {
 		return 0, err
@@ -221,7 +234,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 		return storage.ErrSeriesSet(err)
 	}
 
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	stats := &resources.stats
 	poolProvider := resources.pool
@@ -308,7 +321,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 		}
 	}
 
-	result := newShardSeriesSet(resources.seriesSets, sortSeries)
+	result := q.results.register(newShardSeriesSet(resources.seriesSets, sortSeries), nil)
 	stats.lap.Mark(stageBuildResult)
 
 	return result
@@ -402,7 +415,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 		return storage.ErrSeriesSet(err)
 	}
 
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	stats := &resources.stats
 	poolProvider := resources.pool
@@ -434,10 +447,11 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 		resources.seriesSets[shardID] = &SeriesSet{}
 	}
 
-	result := newShardSeriesSet(resources.seriesSets, sortSeries)
+	owned := q.results.register(newShardSeriesSet(resources.seriesSets, sortSeries), resources.serializedData)
+	resources.serializedData = nil
 	stats.lap.Mark(stageBuildResult)
 
-	return result
+	return owned
 }
 
 // convertPrometheusMatchersToPPMatchers converts prometheus matchers to pp matchers.
@@ -501,6 +515,7 @@ func queryDataStorage[
 
 	hasQueries := loadAndQueryWaiter.HasQueriesAfterPrimaryWait()
 	if err := loadAndQueryWaiter.Wait(); err != nil {
+		closeSerializedData(shardedSerializedData)
 		clear(shardedSerializedData)
 		SendUnrecoverableError(err)
 	}
@@ -545,7 +560,7 @@ func queryLabelNames[
 
 	poolProvider := head.PoolProvider()
 	resources := newQueryResources(poolProvider, head, stats, release)
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	if resources.stats.shards.Enabled() {
 		resources.slots = poolProvider.GetShardSlots()
@@ -629,7 +644,7 @@ func queryLabelValues[
 
 	poolProvider := head.PoolProvider()
 	resources := newQueryResources(poolProvider, head, stats, release)
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	if resources.stats.shards.Enabled() {
 		resources.slots = poolProvider.GetShardSlots()
@@ -676,9 +691,7 @@ func queryLabelValues[
 }
 
 // closeLSSQueryResults releases the C-allocated buffers held by the query results.
-// It is safe to call once every series set built from these results has copied out
-// (or no longer needs) the data it references. Nil entries are skipped and Close is
-// idempotent, so the finalizer stays a harmless fallback.
+// It is safe to call once retained results no longer need those buffers.
 func closeLSSQueryResults(lssQueryResults []*cppbridge.LSSQueryResult) {
 	for _, lssQueryResult := range lssQueryResults {
 		if lssQueryResult != nil {

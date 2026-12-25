@@ -123,7 +123,10 @@ func (s *HeadSuite) TestSerializedChunkRecoder() {
 		EndTimestampMs:   timeInterval.MaxT,
 		LabelSetIDs:      []uint32{0, 1}},
 	)
+	defer result.SerializedData.Close()
+
 	recoder := cppbridge.NewSerializedChunkRecoder(result.SerializedData, timeInterval)
+	defer recoder.Close()
 
 	// Act
 	chunk1 := recoder.RecodeNextChunk()
