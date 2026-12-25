@@ -1,6 +1,7 @@
 #include "series_data_data_storage.h"
 
 #include <cassert>
+#include <cstddef>
 #include <ranges>
 #include <span>
 #include <spanstream>

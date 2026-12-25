@@ -3,18 +3,21 @@ extern "C" {
 #endif
 
 /**
- * @brief Get next series_id in serialized data.
+ * @brief Get the ordered references to the first serialized chunk of each series.
  *
  * @param args {
  *     serializedData uintptr // pointer to serialized data.
  * }
  *
  * @param res {
- *     series_id uint32 // series id (UINT32_MAX if no more series).
- *     chunk_ref uint32 // inner chunk id.
+ *     refs *struct {
+ *         series_id uint32
+ *         chunk_ref uint32 // index of the first serialized chunk
+ *     } // read-only native array, valid until serializedData is destroyed; nil if empty
+ *     size uintptr // number of entries
  * }
  */
-void prompp_series_data_serialization_serialized_data_next(void* args, void* res);
+void prompp_series_data_serialization_serialized_data_series_refs(void* args, void* res);
 
 /**
  * @brief Create a decode iterator for corresponding chunk_ref.

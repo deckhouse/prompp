@@ -438,7 +438,6 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 			resources.seriesSets[shardID] = NewSeriesSet(
 				mint,
 				maxt,
-				resources.lssQueryResults[shardID],
 				resources.snapshots[shardID],
 				serializedData,
 			)

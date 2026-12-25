@@ -243,13 +243,22 @@ func (sd *DataStorageSerializedData) IsClosed() bool {
 	return sd == nil || sd.serializedData == 0
 }
 
-// Next returns the next series and chunk reference. It requires an open buffer.
-func (sd *DataStorageSerializedData) Next() (uint32, uint32) {
-	seriesID, chunkRef := seriesDataSerializedDataNext(sd.serializedData)
+// SeriesRefs returns a read-only native slice owned by sd. The slice is valid until Close.
+// It requires an open buffer.
+func (sd *DataStorageSerializedData) SeriesRefs() []SeriesRef {
+	refs := seriesDataSerializedDataSeriesRefs(sd.serializedData)
 	runtime.KeepAlive(sd)
-	return seriesID, chunkRef
+
+	return refs
 }
 
+// SeriesRef identifies a series and the first chunk of that series in the serialized result.
+type SeriesRef struct {
+	SeriesID uint32
+	ChunkRef uint32
+}
+
+// DataStorageSerializedDataIteratorControlBlock mirrors the native current sample and remaining count.
 type DataStorageSerializedDataIteratorControlBlock struct {
 	Timestamp        int64
 	Value            float64
@@ -264,29 +273,35 @@ type DataStorageSerializedDataIterator struct {
 
 // NewDataStorageSerializedDataIterator borrows serializedData for iteration.
 func NewDataStorageSerializedDataIterator(serializedData *DataStorageSerializedData, chunkRef uint32) DataStorageSerializedDataIterator {
-	it := DataStorageSerializedDataIterator{}
+	var it DataStorageSerializedDataIterator
 	seriesDataSerializedDataIteratorCtor(&it, serializedData.serializedData, chunkRef)
 	runtime.KeepAlive(serializedData)
 
 	return it
 }
 
+// HasData reports whether the iterator is positioned at a sample.
+func (it *DataStorageSerializedDataIterator) HasData() bool {
+	return it.remainingSamples != 0
+}
+
+// Next advances past the current sample.
 func (it *DataStorageSerializedDataIterator) Next() {
 	seriesDataSerializedDataIteratorNext(it)
+	runtime.KeepAlive(it)
 }
 
-func (it *DataStorageSerializedDataIterator) Seek(timestamp int64) {
-	seriesDataSerializedDataIteratorSeek(it, timestamp)
-}
-
-// Reset reuses the iterator, borrowing serializedData for subsequent iteration.
+// Reset initializes the decoder to read a different series.
 func (it *DataStorageSerializedDataIterator) Reset(serializedData *DataStorageSerializedData, chunkRef uint32) {
 	seriesDataSerializedDataIteratorReset(it, serializedData.serializedData, chunkRef)
 	runtime.KeepAlive(serializedData)
+	runtime.KeepAlive(it)
 }
 
-func (it *DataStorageSerializedDataIterator) HasData() bool {
-	return it.remainingSamples != 0
+// Seek discards samples strictly before timestamp without consuming the first matching sample.
+func (it *DataStorageSerializedDataIterator) Seek(timestamp int64) {
+	seriesDataSerializedDataIteratorSeek(it, timestamp)
+	runtime.KeepAlive(it)
 }
 
 // UnloadedDataLoader is Go wrapper around series_data::Loader.
