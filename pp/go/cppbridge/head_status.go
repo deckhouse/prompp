@@ -1,15 +1,8 @@
 package cppbridge
 
-import (
-	"runtime"
-)
-
-// HeadStatus statistics of heads.
-type HeadStatus struct {
-	TimeInterval struct {
-		Min int64
-		Max int64
-	}
+// HeadLSSStatus holds label statistics and total series cardinality for one shard's LSS.
+// The native result owns the slices, but their strings borrow LSS memory.
+type HeadLSSStatus struct {
 	LabelValueCountByLabelName []struct {
 		Name  string
 		Count uint32
@@ -27,27 +20,19 @@ type HeadStatus struct {
 		Value string
 		Count uint32
 	}
+	// NumSeries counts all LSS records, including unmarked series.
 	NumSeries     uint32
-	ChunkCount    uint32
 	NumLabelPairs uint32
 }
 
-// NewHeadStatus init new HeadStatus.
-func NewHeadStatus() *HeadStatus {
-	hs := &HeadStatus{}
-	runtime.SetFinalizer(hs, func(status *HeadStatus) {
-		freeHeadStatus(status)
-	})
-
-	return hs
+// HeadSeriesCounts holds the total and marked series counts for one shard's LSS.
+type HeadSeriesCounts struct {
+	NumSeries       uint32
+	ActiveNumSeries uint32
 }
 
-// FromLSS get head status from lss.
-func (s *HeadStatus) FromLSS(lss *LabelSetStorage, limit int) {
-	getHeadStatusLSS(lss.pointer, s, limit)
-}
-
-// FromDataStorage get head status from data storage.
-func (s *HeadStatus) FromDataStorage(dataStorage *DataStorage) {
-	getHeadStatusDataStorage(dataStorage.dataStorage, s)
+// HeadDataStorageStatus holds the sample time range and chunk count for one shard.
+type HeadDataStorageStatus struct {
+	TimeInterval TimeInterval
+	ChunkCount   uint32
 }

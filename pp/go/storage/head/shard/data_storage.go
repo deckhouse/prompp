@@ -94,13 +94,6 @@ func (ds *DataStorage) QueryStaleNaNSeries(ids []uint32, series uintptr) {
 	ds.locker.RUnlock()
 }
 
-// QueryStatus get head status from [DataStorage].
-func (ds *DataStorage) QueryStatus(status *cppbridge.HeadStatus) {
-	ds.locker.RLock()
-	status.FromDataStorage(ds.dataStorage)
-	ds.locker.RUnlock()
-}
-
 // Raw returns raw [cppbridge.DataStorage].
 func (ds *DataStorage) Raw() *cppbridge.DataStorage {
 	return ds.dataStorage

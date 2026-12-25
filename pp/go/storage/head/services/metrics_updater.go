@@ -10,9 +10,12 @@ import (
 	"github.com/prometheus/prometheus/pp/go/util"
 )
 
-// HeadStatus holds information about number of series from [Head].
-type HeadStatus interface {
-	// NumSeries returns number of series.
+// HeadSeriesCounts provides the marked series and LSS entry counts for an active [Head].
+type HeadSeriesCounts interface {
+	// ActiveNumSeries returns the number of series marked active.
+	ActiveNumSeries() uint64
+
+	// NumSeries returns the number of entries in the main label set storages, including unmarked series.
 	NumSeries() uint64
 }
 
@@ -25,17 +28,18 @@ type MetricsUpdater[
 	TTask Task,
 	TShard, TGoShard Shard,
 	THead Head[TTask, TShard, TGoShard],
-	THeadStatus HeadStatus,
+	TSeriesCounts HeadSeriesCounts,
 ] struct {
-	proxyHead       ProxyHead[TTask, TShard, TGoShard, THead]
-	m               Mediator
-	queryHeadStatus func(ctx context.Context, head THead, limit int) (THeadStatus, error)
+	proxyHead             ProxyHead[TTask, TShard, TGoShard, THead]
+	m                     Mediator
+	queryHeadSeriesCounts func(ctx context.Context, head THead) (TSeriesCounts, error)
 
 	// [Head] metrics for an active head.
-	memoryInUse *prometheus.GaugeVec
-	series      prometheus.Gauge
-	walSize     *prometheus.GaugeVec
-	queueSize   *prometheus.GaugeVec
+	memoryInUse  *prometheus.GaugeVec
+	series       prometheus.Gauge
+	activeSeries prometheus.Gauge
+	walSize      *prometheus.GaugeVec
+	queueSize    *prometheus.GaugeVec
 }
 
 // NewMetricsUpdater init new [MetricsUpdater].
@@ -43,18 +47,18 @@ func NewMetricsUpdater[
 	TTask Task,
 	TShard, TGoShard Shard,
 	THead Head[TTask, TShard, TGoShard],
-	THeadStatus HeadStatus,
+	TSeriesCounts HeadSeriesCounts,
 ](
 	proxyHead ProxyHead[TTask, TShard, TGoShard, THead],
 	m Mediator,
-	queryHeadStatus func(ctx context.Context, head THead, limit int) (THeadStatus, error),
+	queryHeadSeriesCounts func(ctx context.Context, head THead) (TSeriesCounts, error),
 	r prometheus.Registerer,
-) *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus] {
+) *MetricsUpdater[TTask, TShard, TGoShard, THead, TSeriesCounts] {
 	factory := util.NewUnconflictRegisterer(r)
-	return &MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]{
-		proxyHead:       proxyHead,
-		m:               m,
-		queryHeadStatus: queryHeadStatus,
+	return &MetricsUpdater[TTask, TShard, TGoShard, THead, TSeriesCounts]{
+		proxyHead:             proxyHead,
+		m:                     m,
+		queryHeadSeriesCounts: queryHeadSeriesCounts,
 
 		memoryInUse: factory.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -66,6 +70,10 @@ func NewMetricsUpdater[
 		series: factory.NewGauge(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_head_series",
 			Help: "Total number of series in the head block.",
+		}),
+		activeSeries: factory.NewGauge(prometheus.GaugeOpts{
+			Name: "prompp_head_active_series",
+			Help: "Number of series marked active in the current head.",
 		}),
 		walSize: factory.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -87,7 +95,7 @@ func NewMetricsUpdater[
 // Execute starts the [MetricsUpdater].
 //
 //revive:disable-next-line:confusing-naming // other type of Service.
-func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) Execute(ctx context.Context) error {
+func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, TSeriesCounts]) Execute(ctx context.Context) error {
 	logger.Infof("The MetricsUpdater is running.")
 
 	for range s.m.C() {
@@ -100,16 +108,17 @@ func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) Execute(ct
 }
 
 // collect metrics from the head.
-func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ctx context.Context) {
+func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, TSeriesCounts]) collect(ctx context.Context) {
 	ahead := s.proxyHead.Get()
 
-	status, err := s.queryHeadStatus(ctx, ahead, 0)
+	counts, err := s.queryHeadSeriesCounts(ctx, ahead)
 	if err != nil {
-		// error may be only head is rotated, skip
+		// Keep both series gauges at their last published values.
 		return
 	}
 
-	s.series.Set(float64(status.NumSeries()))
+	s.series.Set(float64(counts.NumSeries()))
+	s.activeSeries.Set(float64(counts.ActiveNumSeries()))
 
 	for shardID, size := range ahead.RangeQueueSize() {
 		s.queueSize.With(prometheus.Labels{"shard_id": strconv.Itoa(shardID)}).Set(float64(size))
@@ -129,7 +138,7 @@ func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ct
 // fromShards collects metrics from the head's shards.
 //
 //revive:disable-next-line:flag-parameter this is a flag, but it's more convenient this way
-func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collectFromShards(head THead, active bool) {
+func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, TSeriesCounts]) collectFromShards(head THead, active bool) {
 	headID := head.ID()
 	for shard := range head.RangeShards() {
 		ls := make(prometheus.Labels, 3) //revive:disable-line:add-constant it's labels count

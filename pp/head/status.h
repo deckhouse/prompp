@@ -1,5 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <limits>
+#include <utility>
+#include <vector>
+
 #include "primitives/primitives.h"
 #include "prometheus/value.h"
 #include "series_data/decoder.h"
@@ -24,21 +32,43 @@ struct StringPairCountItem {
   bool operator==(const StringPairCountItem&) const noexcept = default;
 };
 
+struct SeriesCounts {
+  uint32_t num_series;
+  uint32_t active_num_series;
+
+  bool operator==(const SeriesCounts&) const noexcept = default;
+};
+
+struct DataStorageStatus {
+  PromPP::Primitives::TimeInterval time_interval;
+  uint32_t chunk_count;
+
+  bool operator==(const DataStorageStatus&) const noexcept = default;
+};
+
 template <class StringType, template <class> class Container>
-struct Status {
+struct LSSStatus {
   using String = StringType;
 
-  PromPP::Primitives::TimeInterval min_max_timestamp{};
   Container<StringCountItem<StringType>> label_value_count_by_label_name{};
   Container<StringCountItem<StringType>> series_count_by_metric_name{};
   Container<StringCountItem<StringType>> memory_in_bytes_by_label_name{};
   Container<StringPairCountItem<StringType>> series_count_by_label_value_pair{};
   uint32_t num_series{};
-  uint32_t chunk_count{};
   uint32_t num_label_pairs{};
 
-  bool operator==(const Status&) const noexcept = default;
+  bool operator==(const LSSStatus&) const noexcept = default;
 };
+
+template <class Lss>
+[[nodiscard]] SeriesCounts get_series_counts(const Lss& lss) noexcept {
+  return {.num_series = lss.items_count(), .active_num_series = lss.added_series().popcount_atomic()};
+}
+
+template <class DataStorage>
+[[nodiscard]] DataStorageStatus get_data_storage_status(const DataStorage& data_storage) noexcept {
+  return {.time_interval = series_data::Decoder::get_time_interval(data_storage), .chunk_count = data_storage.chunks().non_empty_chunk_count()};
+}
 
 template <class Element>
 class TopItems {
@@ -82,17 +112,15 @@ class TopItems {
 };
 
 template <class Lss, class Status>
-class StatusGetterLSS {
+class LSSStatusGetter {
  public:
-  StatusGetterLSS(const Lss& lss, size_t limit)
+  LSSStatusGetter(const Lss& lss, size_t limit)
       : lss_(lss),
         limit_(limit),
         top_label_value_count_by_name_{limit},
         top_series_count_by_metric_name_{limit},
         top_memory_in_bytes_by_label_name_{limit},
-        top_series_count_by_label_value_pair_{limit} {
-    fill();
-  }
+        top_series_count_by_label_value_pair_{limit} {}
 
   void get(Status& status) {
     status.num_series = lss_.items_count();
@@ -100,6 +128,9 @@ class StatusGetterLSS {
     if (limit_ == 0) {
       return;
     }
+
+    fill_lss_statistic();
+    fill_reverse_index_statistic();
 
     static constexpr auto fill_top_items = [](const auto& top_items, auto& destination) PROMPP(lambda_inline) {
       destination.reserve(top_items.size());
@@ -131,15 +162,6 @@ class StatusGetterLSS {
   TopMemoryInBytesByLabelName top_memory_in_bytes_by_label_name_;
   TopSeriesCountByLabelValuePair top_series_count_by_label_value_pair_;
   uint32_t label_count_{};
-
-  void fill() noexcept {
-    if (limit_ == 0) {
-      return;
-    }
-
-    fill_lss_statistic();
-    fill_reverse_index_statistic();
-  }
 
   void fill_lss_statistic() noexcept {
     const auto view = lss_.data_view();
