@@ -1,6 +1,7 @@
 package querier_test
 
 import (
+	"errors"
 	"math"
 	"math/bits"
 	"runtime/metrics"
@@ -24,10 +25,11 @@ const (
 // BenchmarkConcurrentLabelQueries measures wide instant reads and GC stop latency under contention.
 func BenchmarkConcurrentLabelQueries(b *testing.B) {
 	h := newLabelBenchmarkHead(b, labelBenchSeries, numberOfShards)
-	q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, 10, 10, 1, 0, nil)
 	matcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, labelBenchMetric)
 	ctx := b.Context()
+	// A querier owns the native buffers of its selections until Close, so each read uses its own querier.
 	read := func() (int, error) {
+		q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, 10, 10, 1, 0, nil)
 		count := 0
 		set := q.Select(ctx, false, nil, matcher)
 		for set.Next() {
@@ -36,7 +38,7 @@ func BenchmarkConcurrentLabelQueries(b *testing.B) {
 			}
 		}
 
-		return count, set.Err()
+		return count, errors.Join(set.Err(), q.Close())
 	}
 	count, err := read()
 	require.NoError(b, err)

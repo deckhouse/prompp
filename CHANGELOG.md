@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.8.21 / 2026-12-19
+
+### Features
+1. **Range queries can be split by block bounds on request.** With `PROMPP_FEATURES=enable_query_range_split`, an API range query that carries the `X-PromPP-Query-Split` header is split into sub-ranges near the block bounds, the sub-queries run concurrently and their results are merged into the same response as the unsplit query. Without the feature option the header is ignored and nothing changes (#586).
+
+### Fixes
+1. **Unloading series data no longer corrupts memory after an out-of-order merge.** The out-of-order merge could rewrite the chunks of a series between the moment the unload snapshot was taken and the moment it was applied, so the unloader trimmed the wrong chunk: an out-of-bounds read or a memory move of about 4 GB. A series rewritten by the merge is now pinned, like a queried series, and is not unloaded. The `queried_series` bitmap and its metrics are renamed to `pinned_series`; the on-disk file name and format are unchanged (#634).
+2. **`promtool test rules` no longer fails depending on the time of day.** The test storage uses a fixed clock, so a wall-clock head rotation cannot discard the samples of a test (#616).
+3. **Go updated to 1.26.12.** Both the CI image and the werf build include the fixes for five standard-library advisories in `net/http`, `net/http/httputil` and `mime/multipart` (GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037). The Go base images move from Alpine 3.23 to Alpine 3.24, because Go 1.26.12 is not published for Alpine 3.23.
+4. **Dependency security updates.** Updated `golang.org/x/net` to v0.64.0 (GO-2026-7052, GO-2026-7051) with `golang.org/x/crypto` v0.60.0, and the web UI package `http-proxy-middleware` to 3.0.11 (GHSA-vp89-2qrg-8fwc, GHSA-hvp5-3mrg-q5hg). The production npm audit reports no known vulnerabilities. The two AWS S3 Crypto SDK advisories (GO-2022-0646 and GO-2022-0635) remain covered by the existing VEX exclusions because the affected package is absent from the shipped binaries.
+
+### Performance
+1. **Rules evaluate the parsed expression instead of parsing its text on every tick.** Recording and alerting rules clone the parsed AST and take a query tracker slot only while the query runs. An optional cache, `PROMPP_FEATURES=enable_rule_instant_select_cache`, reuses instant selections of the active head within one evaluation phase of a group; a repeated read can then miss samples that arrived after the first read in that phase. In the 0.8 line the cache also needs `enable_instant_query_feature` (#625).
+2. **Head queries look up the index in parallel across shards.** Postings intersection and sorting now run in the shard tasks instead of one shard at a time on the request goroutine: median `Select` latency on 200,000 matches across four shards fell by 34% for instant, 18% for range and 34% for chunk queries. The stage metrics report `stage="lss_query"` in place of `stage="lss_query_selector"` (#613).
+3. **Head queries use less temporary memory for series IDs.** The querier starts from the smallest positive matcher and filters its series IDs in one buffer (#626).
+4. **Compaction of persisted blocks uses less CPU and allocates less.** Symbol lookups use a dense offset table (about 27% less compaction CPU on three 6-hour blocks), non-overlapping blocks skip the chunk heap, the current series is cached during chunk series merges, vertical merges reuse their iterators, and postings batches use direct addressing and reuse the sorted label names. The on-disk format is unchanged (#617, #618, #619, #621, #622, #624).
+
+### Other
+1. **Fuzz targets have more seed inputs.** Nine targets for the catalog codecs, XOR chunks, the Prometheus and OpenMetrics parsers, PromQL selectors and the HTTP API run more short, truncated and malformed inputs in a regular `go test` (#627).
+
 ## v0.8.20 / 2026-11-26
 
 ### Fixes

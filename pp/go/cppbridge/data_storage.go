@@ -59,15 +59,15 @@ func (ds *DataStorage) NonEmptyQuants(quantDuration int64) []int64 {
 	return quants
 }
 
-func (ds *DataStorage) GetQueriedSeriesBitset() []byte {
-	size := seriesDataDataStorageQueriedSeriesBitsetSize(ds.dataStorage)
-	bitset := seriesDataDataStorageQueriedSeriesBitset(ds.dataStorage, make([]byte, 0, size))
+func (ds *DataStorage) GetPinnedSeriesBitset() []byte {
+	size := seriesDataDataStoragePinnedSeriesBitsetSize(ds.dataStorage)
+	bitset := seriesDataDataStoragePinnedSeriesBitset(ds.dataStorage, make([]byte, 0, size))
 	runtime.KeepAlive(ds)
 	return bitset
 }
 
-func (ds *DataStorage) SetQueriedSeriesBitset(bitset []byte) bool {
-	result := seriesDataDataStorageQueriedSeriesSetBitset(ds.dataStorage, bitset)
+func (ds *DataStorage) SetPinnedSeriesBitset(bitset []byte) bool {
+	result := seriesDataDataStoragePinnedSeriesSetBitset(ds.dataStorage, bitset)
 	runtime.KeepAlive(ds)
 	return result
 }
@@ -139,16 +139,25 @@ func (ds *DataStorage) CreateUnusedSeriesDataUnloader() *UnusedSeriesDataUnloade
 	return unloader
 }
 
+// DataStorageQuery identifies the time interval and series to serialize.
 type DataStorageQuery struct {
 	StartTimestampMs int64
 	EndTimestampMs   int64
 	LabelSetIDs      []uint32
 }
 
+// Query returns an owned range result. If loading is deferred, the caller must
+// keep the result reachable until the query handle is finalized or discarded.
+//
+// Keep this call out of line so the returned Go object escapes. A deferred
+// native query retains the address of its serializedData field across calls.
+//
+//go:noinline
 func (ds *DataStorage) Query(query DataStorageQuery, downsamplingMs int64, selectHints unsafe.Pointer) DataStorageQueryResult {
 	sd := NewDataStorageSerializedData(ds)
 	querier, status := seriesDataDataStorageQueryV2(ds.dataStorage, query, sd, downsamplingMs, selectHints)
-	runtime.KeepAlive(selectHints)
+	runtime.KeepAlive(ds)
+
 	return DataStorageQueryResult{
 		Querier:        querier,
 		Status:         status,
@@ -157,7 +166,8 @@ func (ds *DataStorage) Query(query DataStorageQuery, downsamplingMs int64, selec
 }
 
 // InstantQuery writes the closest sample at or before targetTimestamp for each ID into the native-layout sample slice.
-// The caller must keep the IDs and sample slots valid through [DataStorage.QueryFinal] if loading is needed.
+// If loading is deferred, keep labelSetIDs and the samples backing storage reachable
+// until the query handle is finalized or discarded.
 func (ds *DataStorage) InstantQuery(
 	targetTimestamp int64,
 	labelSetIDs []uint32,
@@ -177,8 +187,18 @@ func (ds *DataStorage) QueryStaleNaNSeries(seriesIDs []uint32, series uintptr) {
 	runtime.KeepAlive(seriesIDs)
 }
 
+// QueryFinal completes and destroys all deferred queries after a successful load.
+// Their borrowed inputs and outputs must stay reachable through this call.
 func (ds *DataStorage) QueryFinal(queriers []uintptr) {
 	seriesDataDataStorageQueryFinal(queriers)
+	runtime.KeepAlive(queriers)
+	runtime.KeepAlive(ds)
+}
+
+// DiscardDataStorageQueries destroys deferred queries without writing to their outputs.
+// The handles in queriers are zeroed before it returns.
+func DiscardDataStorageQueries(queriers []uintptr) {
+	seriesDataDataStorageQueryDiscard(queriers)
 	runtime.KeepAlive(queriers)
 }
 

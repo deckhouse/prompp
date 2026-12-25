@@ -74,14 +74,18 @@ func BenchmarkHeadRangeRead(b *testing.B) {
 	for _, tc := range rangeReadCases {
 		b.Run(tc.name, func(b *testing.B) {
 			selectSeries := newRangeReadSelect(b, tc)
-			points, _ := consumeRangeRead(selectSeries(), tc)
+			set, closeSet := selectSeries()
+			points, _ := consumeRangeRead(set, tc)
+			closeSet()
 			require.Positive(b, points)
 
 			b.ReportAllocs()
 			var checksum float64
 			start := rangeReadUsage(b)
 			for b.Loop() {
-				_, sum := consumeRangeRead(selectSeries(), tc)
+				set, closeSet := selectSeries()
+				_, sum := consumeRangeRead(set, tc)
+				closeSet()
 				checksum += sum
 			}
 			end := rangeReadUsage(b)
@@ -110,6 +114,7 @@ func BenchmarkHeadRangeRetained(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			selectSeries := newRangeReadSelect(b, tc)
 			sets := make([]storage.SeriesSet, requests)
+			closers := make([]func(), requests)
 			seriesBound := tc.present
 			if tc.path == "cross_series" {
 				// Each shard adds one aggregate alongside the stale markers for original series.
@@ -127,8 +132,13 @@ func BenchmarkHeadRangeRetained(b *testing.B) {
 				clear(iterators)
 				iterators = iterators[:0]
 				for i := range sets {
-					set := selectSeries()
-					sets[i] = set
+					// A closed querier frees its native buffers, so only the last batch stays retained.
+					if closers[i] != nil {
+						closers[i]()
+					}
+
+					set, closeSet := selectSeries()
+					sets[i], closers[i] = set, closeSet
 					for set.Next() {
 						it := set.At().Iterator(nil)
 						if it.Next() != chunkenc.ValNone {
@@ -144,6 +154,11 @@ func BenchmarkHeadRangeRetained(b *testing.B) {
 			rss := rangeReadUsage(b).Maxrss
 			runtime.KeepAlive(sets)
 			runtime.KeepAlive(iterators)
+			for _, closeSet := range closers {
+				if closeSet != nil {
+					closeSet()
+				}
+			}
 			b.ReportMetric(float64(after.HeapAlloc)-float64(before.HeapAlloc), "retained-Go-B")
 			b.ReportMetric(float64(rss)*1024, "peak-RSS-B")
 		})
@@ -216,7 +231,9 @@ func newRangeReadHead(tb testing.TB, tc rangeReadCase) *ppstorage.Head {
 	return h
 }
 
-func newRangeReadSelect(b *testing.B, tc rangeReadCase) func() storage.SeriesSet {
+// newRangeReadSelect returns a function that runs the selection on a new querier.
+// The caller must call the returned close function when it no longer reads the set.
+func newRangeReadSelect(b *testing.B, tc rangeReadCase) func() (storage.SeriesSet, func()) {
 	b.Helper()
 
 	ctx := b.Context()
@@ -238,11 +255,12 @@ func newRangeReadSelect(b *testing.B, tc rangeReadCase) func() storage.SeriesSet
 	require.NoError(b, set.Err())
 	require.Positive(b, points)
 	require.EqualValues(b, 1, testutil.ToFloat64(metrics.OptimizationType.WithLabelValues(tc.path)))
+	require.NoError(b, probe.Close())
 
-	q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, 0, rangeReadEnd, rangeReadInterval, 0, nil)
+	return func() (storage.SeriesSet, func()) {
+		q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, 0, rangeReadEnd, rangeReadInterval, 0, nil)
 
-	return func() storage.SeriesSet {
-		return q.Select(ctx, tc.isSorted, &hints, matcher)
+		return q.Select(ctx, tc.isSorted, &hints, matcher), func() { require.NoError(b, q.Close()) }
 	}
 }
 

@@ -48,13 +48,13 @@ type Wal interface {
 
 // Shard bridge to labelset storage, data storage and wal.
 type Shard struct {
-	lss                  *LSS
-	dataStorage          *DataStorage
-	unloadedDataStorage  *UnloadedDataStorage
-	queriedSeriesStorage *QueriedSeriesStorage
-	loadAndQueryTask     *LoadAndQuerySeriesDataTask
-	wal                  Wal
-	id                   uint16
+	lss                 *LSS
+	dataStorage         *DataStorage
+	unloadedDataStorage *UnloadedDataStorage
+	pinnedSeriesStorage *PinnedSeriesStorage
+	loadAndQueryTask    *LoadAndQuerySeriesDataTask
+	wal                 Wal
+	id                  uint16
 }
 
 // NewShard init new [Shard].
@@ -62,18 +62,18 @@ func NewShard(
 	lss *LSS,
 	dataStorage *DataStorage,
 	unloadedDataStorage *UnloadedDataStorage,
-	queriedSeriesStorage *QueriedSeriesStorage,
+	pinnedSeriesStorage *PinnedSeriesStorage,
 	wal Wal,
 	shardID uint16,
 ) *Shard {
 	return &Shard{
-		id:                   shardID,
-		lss:                  lss,
-		dataStorage:          dataStorage,
-		unloadedDataStorage:  unloadedDataStorage,
-		queriedSeriesStorage: queriedSeriesStorage,
-		loadAndQueryTask:     &LoadAndQuerySeriesDataTask{},
-		wal:                  wal,
+		id:                  shardID,
+		lss:                 lss,
+		dataStorage:         dataStorage,
+		unloadedDataStorage: unloadedDataStorage,
+		pinnedSeriesStorage: pinnedSeriesStorage,
+		loadAndQueryTask:    &LoadAndQuerySeriesDataTask{},
+		wal:                 wal,
 	}
 }
 
@@ -90,8 +90,8 @@ func (s *Shard) Close() error {
 		err = errors.Join(err, s.unloadedDataStorage.Close())
 	}
 
-	if s.queriedSeriesStorage != nil {
-		err = errors.Join(err, s.queriedSeriesStorage.Close())
+	if s.pinnedSeriesStorage != nil {
+		err = errors.Join(err, s.pinnedSeriesStorage.Close())
 	}
 
 	return err
@@ -225,9 +225,9 @@ func (s *Shard) UnloadedDataStorage() *UnloadedDataStorage {
 	return s.unloadedDataStorage
 }
 
-// QueriedSeriesStorage get queried series storage.
-func (s *Shard) QueriedSeriesStorage() *QueriedSeriesStorage {
-	return s.queriedSeriesStorage
+// PinnedSeriesStorage get pinned series storage.
+func (s *Shard) PinnedSeriesStorage() *PinnedSeriesStorage {
+	return s.pinnedSeriesStorage
 }
 
 // LoadAndQuerySeriesDataTask get load and query series data task.
@@ -243,10 +243,10 @@ func (s *Shard) UnloadUnusedSeriesData() error {
 
 	unloader := s.DataStorage().CreateUnusedSeriesDataUnloader()
 
-	var snapshot, queriedSeries []byte
+	var snapshot, pinnedSeries []byte
 	_ = s.DataStorage().WithRLock(func(*cppbridge.DataStorage) error {
 		snapshot = unloader.CreateSnapshot()
-		queriedSeries = s.DataStorage().GetQueriedSeriesBitset()
+		pinnedSeries = s.DataStorage().GetPinnedSeriesBitset()
 		return nil
 	})
 
@@ -261,14 +261,16 @@ func (s *Shard) UnloadUnusedSeriesData() error {
 		return nil
 	})
 
-	if err = s.QueriedSeriesStorage().Write(queriedSeries, time.Now().UnixMilli()); err != nil {
-		return fmt.Errorf("unable to write queried series data: %w", err)
+	if err = s.PinnedSeriesStorage().Write(pinnedSeries, time.Now().UnixMilli()); err != nil {
+		return fmt.Errorf("unable to write pinned series data: %w", err)
 	}
 
 	return nil
 }
 
-// LoadAndQuerySeriesData loads the data and queries the series from the [DataStorage].
+// LoadAndQuerySeriesData completes the shard's deferred queries only after all
+// snapshots load successfully. On failure it discards the queries without
+// writing to their outputs before the task can report the error.
 func (s *Shard) LoadAndQuerySeriesData() (err error) {
 	var queriers []uintptr
 	s.loadAndQueryTask.Release(func(q []uintptr) {
@@ -279,6 +281,8 @@ func (s *Shard) LoadAndQuerySeriesData() (err error) {
 		})
 	})
 	if err != nil {
+		cppbridge.DiscardDataStorageQueries(queriers)
+
 		return err
 	}
 

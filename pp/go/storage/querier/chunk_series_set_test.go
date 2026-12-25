@@ -65,9 +65,12 @@ func TestChunkSeriesSetRetainsSeriesAfterAdvancement(t *testing.T) {
 		EndTimestampMs:   interval.MaxT,
 		LabelSetIDs:      labelQuery.IDs(),
 	}, cppbridge.NoDownsampling, unsafe.Pointer(&storage.SelectHints{}))
+	defer query.SerializedData.Close()
+
 	require.Equal(t, cppbridge.DataStorageQueryStatusSuccess, query.Status)
 	labelQuery.Close()
 	set := NewChunkSeriesSet(snapshot, query.SerializedData, interval)
+	defer set.releaseRecoder()
 	runtime.GC()
 
 	require.True(t, set.Next())

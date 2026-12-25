@@ -16,11 +16,18 @@ package fileutil
 import (
 	"fmt"
 	"os"
+	"sync"
 )
 
 type MmapFile struct {
 	f *os.File
 	b []byte
+
+	// mu serializes munmap with the background madvise(MADV_COLD) pass, so the pass never
+	// advises an address range that is already unmapped (and possibly reused).
+	// Readers of Bytes() do not take it.
+	mu     sync.Mutex
+	closed bool
 }
 
 func OpenMmapFile(path string) (*MmapFile, error) {
@@ -50,11 +57,20 @@ func OpenMmapFileWithSize(path string, size int) (mf *MmapFile, retErr error) {
 		return nil, fmt.Errorf("mmap, size %d: %w", size, err)
 	}
 
-	return &MmapFile{f: f, b: b}, nil
+	mf = &MmapFile{f: f, b: b}
+	registerMmapFile(mf)
+
+	return mf, nil
 }
 
 func (f *MmapFile) Close() error {
+	unregisterMmapFile(f)
+
+	f.mu.Lock()
 	err0 := munmap(f.b)
+	f.closed = true
+	f.mu.Unlock()
+
 	err1 := f.f.Close()
 
 	if err0 != nil {

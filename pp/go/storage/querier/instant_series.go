@@ -28,6 +28,9 @@ type InstantSeriesSet struct {
 	nextSeriesIndex int
 	instantSeries   []InstantSeries
 	needsLabels     bool
+
+	// preparedUntil is the end of the prefix whose rows already own labels.
+	preparedUntil int
 }
 
 // NewInstantSeriesSet takes ownership of the sample slots after the native query has finished.
@@ -60,14 +63,10 @@ func (ss *InstantSeriesSet) Next() bool {
 		return false
 	}
 
-	if !ss.labelCursor.contains(index) {
-		ss.loadLabels(index)
-		if ss.labelCursor.err != nil {
-			return false
-		}
+	if index >= ss.preparedUntil && !ss.materializeLabels(index) {
+		return false
 	}
 
-	ss.instantSeries[index].LabelSet = ss.labelCursor.at(index)
 	ss.nextSeriesIndex++
 
 	return true
@@ -76,6 +75,22 @@ func (ss *InstantSeriesSet) Next() bool {
 // Warnings a collection of warnings for the whole set.
 func (*InstantSeriesSet) Warnings() annotations.Annotations {
 	return nil
+}
+
+// materializeLabels gives the row at index its labels without advancing the set.
+// Rows must be requested in ascending order. It returns false if the labels cannot be loaded.
+func (ss *InstantSeriesSet) materializeLabels(index int) bool {
+	if !ss.labelCursor.contains(index) {
+		ss.loadLabels(index)
+		if ss.labelCursor.err != nil {
+			return false
+		}
+	}
+
+	ss.instantSeries[index].LabelSet = ss.labelCursor.at(index)
+	ss.preparedUntil = index + 1
+
+	return true
 }
 
 // loadLabels reads the next label prefix from populated slots without borrowing the LSS match list.

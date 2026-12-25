@@ -1,6 +1,7 @@
 package querier_test
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"strconv"
@@ -127,24 +128,25 @@ func BenchmarkQueryLabelMaterialization(b *testing.B) {
 			if tc.instant {
 				mint = hints.End
 			}
-			q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, mint, hints.End, 1, 0, nil)
-			q.IsPossibleToOptimize = func([]*cppbridge.LSSQueryResult, *storage.SelectHints, int64, int64) bool {
-				return tc.name != "range_cross_fallback"
-			}
-			cq := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, hints.Start, hints.End, nil, nil)
 			ctx := b.Context()
 
+			// A querier owns the native buffers of its selections until Close, so each read uses its own querier.
 			read := func() (count, labelBytes int, err error) {
 				if tc.chunks {
+					cq := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, hints.Start, hints.End, nil)
 					set := cq.Select(ctx, false, &hints, matcher)
 					for set.Next() {
 						count++
 						labelBytes += len(set.At().Labels().Get(labelBenchValue))
 					}
 
-					return count, labelBytes, set.Err()
+					return count, labelBytes, errors.Join(set.Err(), cq.Close())
 				}
 
+				q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, mint, hints.End, 1, 0, nil)
+				q.IsPossibleToOptimize = func([]*cppbridge.LSSQueryResult, *storage.SelectHints, int64, int64) bool {
+					return tc.name != "range_cross_fallback"
+				}
 				set := q.Select(ctx, false, &hints, matcher)
 				for set.Next() {
 					count++
@@ -154,7 +156,7 @@ func BenchmarkQueryLabelMaterialization(b *testing.B) {
 					}
 				}
 
-				return count, labelBytes, set.Err()
+				return count, labelBytes, errors.Join(set.Err(), q.Close())
 			}
 
 			count, labelBytes, err := read()
@@ -185,7 +187,6 @@ func BenchmarkQueryLabelMaterialization(b *testing.B) {
 func BenchmarkRetainedQueryLabel(b *testing.B) {
 	const queries = 64
 	h := newLabelBenchmarkHead(b, labelBenchSeries, numberOfShards)
-	q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, 0, 10, 1, 0, nil)
 	matcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, labelBenchMetric)
 	ctx := b.Context()
 	retained := make([]string, queries)
@@ -196,11 +197,16 @@ func BenchmarkRetainedQueryLabel(b *testing.B) {
 
 	for b.Loop() {
 		for i := range retained {
+			q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, 0, 10, 1, 0, nil)
 			set := q.Select(ctx, false, nil, matcher)
 			if !set.Next() {
 				b.Fatalf("expected a series: %v", set.Err())
 			}
 			retained[i] = set.At().Labels().Get(labelBenchValue)
+			// The retained label must outlive the native buffers of its querier.
+			if err := q.Close(); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
 

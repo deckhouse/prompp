@@ -50,6 +50,7 @@ func TestLabelBatchesPreserveSeriesAfterAdvancement(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, tc.start, 10, 1, 0, nil)
+			t.Cleanup(func() { require.NoError(t, q.Close()) })
 			if tc.stale {
 				q.IsPossibleToOptimize = func([]*cppbridge.LSSQueryResult, *storage.SelectHints, int64, int64) bool {
 					return true
@@ -112,7 +113,8 @@ func TestChunkLabelBatchesPreserveSamplesAfterAdvancement(t *testing.T) {
 	const seriesCount = 130
 	h := newLabelBenchmarkHead(t, seriesCount, numberOfShards)
 	matcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, labelBenchMetric)
-	q := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, 0, 10, nil, nil)
+	q := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, 0, 10, nil)
+	t.Cleanup(func() { require.NoError(t, q.Close()) })
 	set := q.Select(t.Context(), true, nil, matcher)
 
 	require.True(t, set.Next())
@@ -176,6 +178,7 @@ func TestExhaustedLabelSetsReleaseSnapshot(t *testing.T) {
 	}, cppbridge.NoDownsampling, nil)
 	require.Equal(t, cppbridge.DataStorageQueryStatusSuccess, empty.Status)
 	require.NotNil(t, empty.SerializedData)
+	t.Cleanup(empty.SerializedData.Close)
 	require.Zero(t, empty.SerializedData.SeriesRefs().Len())
 
 	for _, tc := range []struct {
@@ -237,6 +240,7 @@ func TestExhaustedLabelSetsReleaseSnapshot(t *testing.T) {
 		LabelSetIDs:      ids,
 	}, cppbridge.NoDownsampling, nil)
 	require.Equal(t, cppbridge.DataStorageQueryStatusSuccess, all.Status)
+	t.Cleanup(all.SerializedData.Close)
 	require.Equal(t, len(ids), all.SerializedData.SeriesRefs().Len())
 
 	for _, tc := range []struct {
@@ -256,6 +260,7 @@ func TestExhaustedLabelSetsReleaseSnapshot(t *testing.T) {
 			snapshot := lss.CreateLabelSetSnapshot()
 			snapshotRef := weak.Make(snapshot)
 			set := querier.NewChunkSeriesSet(snapshot, all.SerializedData, tc.interval)
+			t.Cleanup(func() { querier.ReleaseChunkSeriesSetForTest(set) })
 
 			// Act
 			advanced := set.Next()

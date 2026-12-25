@@ -127,7 +127,10 @@ func (s *HeadSuite) TestSerializedChunkRecoder() {
 		EndTimestampMs:   timeInterval.MaxT,
 		LabelSetIDs:      []uint32{0, 1},
 	}, cppbridge.NoDownsampling, unsafe.Pointer(&storage.SelectHints{}))
+	defer result.SerializedData.Close()
+
 	recoder, _ := cppbridge.NewSerializedChunkRecoder(result.SerializedData, timeInterval)
+	defer recoder.Close()
 
 	// Act
 	chunk1 := recoder.RecodeNextChunk()
@@ -374,6 +377,8 @@ func (s *HeadSuite) TestSeriesRefsLabelBatches() {
 				LabelSetIDs:      []uint32{longID, skippedID, shortID},
 			}, cppbridge.NoDownsampling, nil)
 			s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
+			defer result.SerializedData.Close()
+
 			refs := result.SerializedData.SeriesRefs()
 			runtime.GC()
 			runtime.GC()
@@ -441,6 +446,7 @@ func (s *DataStorageSerializedDataMultiSeriesIteratorSuite) collectSamples(
 		EndTimestampMs:   hints.End,
 		LabelSetIDs:      seriesToSerialize,
 	}, cppbridge.NoDownsampling, unsafe.Pointer(&hints))
+	defer result.SerializedData.Close()
 
 	it := createIterator(result.SerializedData, series)
 
@@ -452,7 +458,6 @@ func (s *DataStorageSerializedDataMultiSeriesIteratorSuite) collectSamples(
 
 	it.Close()
 
-	runtime.KeepAlive(result.SerializedData)
 	return out
 }
 

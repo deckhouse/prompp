@@ -103,20 +103,11 @@ func (lss *LabelSetSnapshot) RangeLabelSet(lsID uint32, do func(l Label) error) 
 	return nil
 }
 
-// Query returns only the matching series IDs, ordered by label set when sortSeries
-// is true or by ascending series ID otherwise.
+// Query returns the matches for selector. The caller must close the result.
+// With sortSeries the ids are ordered by label sets; otherwise they stay in ascending series id order.
 func (lss *LabelSetSnapshot) Query(selector uintptr, sortSeries bool) *LSSQueryResult {
-	result := primitivesSnapshotQuery(lss.pointer, selector, sortSeries)
+	result := newLSSQueryResult(primitivesSnapshotQuery(lss.pointer, selector, sortSeries))
 	runtime.KeepAlive(lss)
-
-	if result.status != LSSQueryStatusMatch {
-		result.Close()
-
-		return result
-	}
-
-	runtime.SetFinalizer(result, (*LSSQueryResult).Close)
-
 	return result
 }
 
@@ -336,23 +327,31 @@ func (s SerializedLabelSets) Len() int {
 // LSSQueryResult
 //
 
-// LSSQueryResult owns the native array of matched series IDs.
-// Its layout is shared with the snapshot query and result-free C entrypoints.
+// LSSQueryResult owns the native series ID buffer returned by [LabelSetSnapshot.Query].
+// It must not be copied.
 type LSSQueryResult struct {
-	matches []uint32
+	matches []uint32 // C-allocated.
 	status  uint32
 }
 
-// Close frees the C-allocated matches and cancels the finalizer.
-//
-// It is idempotent: subsequent calls (and the finalizer) are no-ops.
-// After Close the result must not be read anymore.
+// newLSSQueryResult wraps the native result, freeing the buffer immediately on non-matches.
+func newLSSQueryResult(matches []uint32, status uint32) *LSSQueryResult {
+	lqr := &LSSQueryResult{matches: matches, status: status}
+
+	if status != LSSQueryStatusMatch {
+		lqr.Close()
+	}
+
+	return lqr
+}
+
+// Close frees the native series ID buffer and invalidates its borrowed slice.
+// Subsequent calls are no-ops.
 func (r *LSSQueryResult) Close() {
 	if r.matches == nil {
 		return
 	}
 
-	runtime.SetFinalizer(r, nil)
 	primitivesLabelSetMatchesFree(r)
 	r.matches = nil
 }
@@ -366,7 +365,7 @@ func (r *LSSQueryResult) IndexOf(seriesID uint32) int {
 	return -1
 }
 
-// IDs returns the read-only series IDs, valid until [LSSQueryResult.Close].
+// IDs returns the series IDs, borrowed until [LSSQueryResult.Close].
 func (r *LSSQueryResult) IDs() []uint32 {
 	return r.matches
 }

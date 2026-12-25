@@ -15,6 +15,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
+//revive:disable-next-line:cognitive-complexity // this is benchmark.
 func BenchmarkChunkSeriesChunksIterator(b *testing.B) {
 	for _, count := range []int{1, 2, 16, 128} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {
@@ -64,6 +65,7 @@ func BenchmarkChunkSeriesChunksIterator(b *testing.B) {
 	}
 }
 
+//revive:disable-next-line:cognitive-complexity // this is benchmark.
 func BenchmarkChunkSeriesLifecycle(b *testing.B) {
 	for _, count := range []int{1, 2, 16, 128} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {
@@ -93,11 +95,15 @@ func BenchmarkChunkSeriesLifecycle(b *testing.B) {
 				EndTimestampMs:   interval.MaxT,
 				LabelSetIDs:      labelQuery.IDs(),
 			}, cppbridge.NoDownsampling, unsafe.Pointer(&storage.SelectHints{}))
+			defer query.SerializedData.Close()
+
 			require.Equal(b, cppbridge.DataStorageQueryStatusSuccess, query.Status)
 			newSet := func() *ChunkSeriesSet {
 				return NewChunkSeriesSet(snapshot, query.SerializedData, interval)
 			}
 			set := newSet()
+			defer set.releaseRecoder()
+
 			require.True(b, set.Next())
 			series := set.At()
 			iterator := series.Iterator(nil)
@@ -126,9 +132,11 @@ func BenchmarkChunkSeriesLifecycle(b *testing.B) {
 						}
 					}
 
-					if err := result.Err(); err != nil {
-						b.Fatal(err)
-					}
+					err := result.Err()
+					b.StopTimer()
+					result.releaseRecoder()
+					require.NoError(b, err)
+					b.StartTimer()
 				}
 			})
 

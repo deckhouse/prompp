@@ -170,7 +170,7 @@ func TestAlertingRule(t *testing.T) {
 
 		evalTime := baseTime.Add(test.time)
 
-		res, err := rule.Eval(context.TODO(), 0, evalTime, EngineQueryFunc(ng, storage), nil, 0)
+		res, err := rule.Eval(context.TODO(), 0, evalTime, engineRuleQueries(ng, storage), nil, 0)
 		require.NoError(t, err)
 
 		var filteredRes promql.Vector // After removing 'ALERTS_FOR_STATE' samples.
@@ -319,7 +319,7 @@ func TestForStateAddSamples(t *testing.T) {
 					forState = float64(value.StaleNaN)
 				}
 
-				res, err := rule.Eval(context.TODO(), queryOffset, evalTime, EngineQueryFunc(ng, stor), nil, 0)
+				res, err := rule.Eval(context.TODO(), queryOffset, evalTime, engineRuleQueries(ng, stor), nil, 0)
 				require.NoError(t, err)
 
 				var filteredRes promql.Vector // After removing 'ALERTS' samples.
@@ -388,12 +388,11 @@ func TestForStateRestore(t *testing.T) {
 
 			ng := testEngine(t)
 			opts := &ManagerOptions{
-				Engine:          ng,              // PP_CHANGES.md: rebuild on cpp
-				FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-				EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-				Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-				Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-				Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+				Engine:          ng,            // PP_CHANGES.md: rebuild on cpp
+				FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+				Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+				Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+				Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 				Logger:          log.NewNopLogger(),
 				NotifyFunc:      func(ctx context.Context, expr string, alerts ...*Alert) {},
 				OutageTolerance: 30 * time.Minute,
@@ -578,12 +577,11 @@ func TestStaleness(t *testing.T) {
 		}
 		engine := promqltest.NewTestEngineWithOpts(t, engineOpts)
 		opts := &ManagerOptions{
-			Engine:          engine,          // PP_CHANGES.md: rebuild on cpp
-			FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-			EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-			Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-			Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-			Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+			Engine:          engine,        // PP_CHANGES.md: rebuild on cpp
+			FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+			Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+			Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+			Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 			Logger:          log.NewNopLogger(),
 		}
 
@@ -766,7 +764,6 @@ func TestCopyState(t *testing.T) {
 // 		seriesInPreviousEval: []map[string]labels.Labels{},
 // 		opts: &ManagerOptions{
 // 			FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-// 			EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
 // 			Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
 // 		},
 // 		metrics: NewGroupMetrics(nil),
@@ -818,12 +815,11 @@ func TestUpdate(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, opts)
 	ruleManager, err := NewManager(&ManagerOptions{
-		Engine:          engine,          // PP_CHANGES.md: rebuild on cpp
-		FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-		Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-		Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+		Engine:          engine,        // PP_CHANGES.md: rebuild on cpp
+		FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+		Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 		Logger:          log.NewNopLogger(),
 	})
 	require.NoError(t, err)
@@ -966,12 +962,11 @@ func TestNotify(t *testing.T) {
 		lastNotified = alerts
 	}
 	opts := &ManagerOptions{
-		Engine:          engine,          // PP_CHANGES.md: rebuild on cpp
-		FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-		Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-		Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+		Engine:          engine,        // PP_CHANGES.md: rebuild on cpp
+		FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+		Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 		Logger:          log.NewNopLogger(),
 		NotifyFunc:      notifyFunc,
 		ResendDelay:     2 * time.Second,
@@ -1050,12 +1045,11 @@ func TestMetricsUpdate(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, opts)
 	ruleManager, err := NewManager(&ManagerOptions{
-		Engine:          engine,          // PP_CHANGES.md: rebuild on cpp
-		FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-		Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-		Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+		Engine:          engine,        // PP_CHANGES.md: rebuild on cpp
+		FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+		Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 		Logger:          log.NewNopLogger(),
 		Registerer:      registry,
 	})
@@ -1139,12 +1133,11 @@ func TestGroupStalenessOnRemoval(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, opts)
 	ruleManager, err := NewManager(&ManagerOptions{
-		Engine:          engine,          // PP_CHANGES.md: rebuild on cpp
-		FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-		Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-		Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+		Engine:          engine,        // PP_CHANGES.md: rebuild on cpp
+		FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+		Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 		Logger:          log.NewNopLogger(),
 	})
 	require.NoError(t, err)
@@ -1231,12 +1224,11 @@ func TestMetricsStalenessOnManagerShutdown(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, opts)
 	ruleManager, err := NewManager(&ManagerOptions{
-		Engine:          engine,          // PP_CHANGES.md: rebuild on cpp
-		FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-		Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-		Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+		Engine:          engine,        // PP_CHANGES.md: rebuild on cpp
+		FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+		Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 		Logger:          log.NewNopLogger(),
 	})
 	require.NoError(t, err)
@@ -1348,12 +1340,11 @@ func TestRuleHealthUpdates(t *testing.T) {
 	}
 	engine := promqltest.NewTestEngineWithOpts(t, engineOpts)
 	opts := &ManagerOptions{
-		Engine:          engine,          // PP_CHANGES.md: rebuild on cpp
-		FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-		Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-		Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-		Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+		Engine:          engine,        // PP_CHANGES.md: rebuild on cpp
+		FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+		Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 		Logger:          log.NewNopLogger(),
 	}
 
@@ -1458,12 +1449,11 @@ func TestRuleGroupEvalIterationFunc(t *testing.T) {
 	ng := testEngine(t)
 	testFunc := func(tst testInput) {
 		opts := &ManagerOptions{
-			Engine:          ng,              // PP_CHANGES.md: rebuild on cpp
-			FanoutQueryable: fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-			EngineQueryCtor: EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-			Batcher:         adapter,         // PP_CHANGES.md: rebuild on cpp
-			Queryable:       fanoutStorage,   // PP_CHANGES.md: rebuild on cpp
-			Context:         ctx,             // PP_CHANGES.md: rebuild on cpp
+			Engine:          ng,            // PP_CHANGES.md: rebuild on cpp
+			FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+			Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+			Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+			Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
 			Logger:          log.NewNopLogger(),
 			NotifyFunc:      func(ctx context.Context, expr string, alerts ...*Alert) {},
 			OutageTolerance: 30 * time.Minute,
@@ -1481,6 +1471,7 @@ func TestRuleGroupEvalIterationFunc(t *testing.T) {
 		rule := &AlertingRule{
 			name:                "HTTPRequestRateLow",
 			vector:              expr,
+			vectorText:          expr.String(),
 			holdDuration:        5 * time.Minute,
 			labels:              labels.FromStrings("severity", "critical"),
 			annotations:         labels.EmptyLabels(),
@@ -1608,15 +1599,10 @@ func TestManager_LoadGroups_ShouldCheckWhetherEachRuleHasDependentsAndDependenci
 
 	ruleManager, err := NewManager(&ManagerOptions{
 		FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
-		EngineQueryCtor: func(engine promql.QueryEngine, q storage.Queryable) QueryFunc {
-			return func(ctx context.Context, q string, ts time.Time) (promql.Vector, error) {
-				return nil, nil
-			}
-		},
-		Batcher:   adapter,       // PP_CHANGES.md: rebuild on cpp
-		Queryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
-		Context:   ctx,           // PP_CHANGES.md: rebuild on cpp
-		Logger:    log.NewNopLogger(),
+		Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
+		Queryable:       fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+		Context:         ctx,           // PP_CHANGES.md: rebuild on cpp
+		Logger:          log.NewNopLogger(),
 	})
 	require.NoError(t, err)
 
@@ -2404,8 +2390,8 @@ func optsFactory(
 		Logger:                 log.NewNopLogger(),
 		ConcurrentEvalsEnabled: concurrent,
 		MaxConcurrentEvals:     maxConcurrent,
-		EngineQueryCtor: func(engine promql.QueryEngine, q storage.Queryable) QueryFunc {
-			return func(ctx context.Context, q string, ts time.Time) (promql.Vector, error) {
+		EngineQueryCtor: func(RuleQueryEngine, storage.Queryable) RuleQueries {
+			return RuleQueries{Expr: func(_ context.Context, _ parser.Expr, _ string, ts time.Time) (promql.Vector, error) {
 				inflightMu.Lock()
 
 				current := inflightQueries.Add(1)
@@ -2427,7 +2413,7 @@ func optsFactory(
 				return promql.Vector{
 					promql.Sample{Metric: labels.FromStrings("__name__", "test"), T: ts.UnixMilli(), F: 12345},
 				}, nil
-			}
+			}}
 		},
 	}
 }

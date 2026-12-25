@@ -55,6 +55,7 @@ type Sample struct {
 	Value     float64
 }
 
+// RecodedChunk describes a chunk whose payload is borrowed from its [ChunkRecoder].
 type RecodedChunk struct {
 	TimeInterval
 	SeriesId     uint32
@@ -69,7 +70,8 @@ const (
 	UnlimitedLsIdBatchSize uint32 = math.MaxUint32
 )
 
-// ChunkRecoder is Go wrapper around C++ ChunkRecoder.
+// ChunkRecoder wraps a native recoder and keeps its input storage reachable.
+// It must not be copied or used after [ChunkRecoder.Close].
 type ChunkRecoder struct {
 	recoder      uintptr
 	recodedChunk RecodedChunk
@@ -79,6 +81,7 @@ type ChunkRecoder struct {
 	serializedData *DataStorageSerializedData
 }
 
+// NewChunkRecoder creates a recoder for block writing, with a finalizer as a fallback.
 func NewChunkRecoder(
 	lss *LabelSetStorage,
 	lsIdBatchSize uint32,
@@ -86,56 +89,68 @@ func NewChunkRecoder(
 	timeInterval TimeInterval,
 	downsamplingMs int64,
 ) *ChunkRecoder {
-	return initializeChunkRecoder(
-		lss,
-		dataStorage,
-		nil,
-		seriesDataChunkRecoderCtor(lss.Pointer(), lsIdBatchSize, dataStorage.dataStorage, timeInterval, downsamplingMs),
-	)
+	recoder := &ChunkRecoder{
+		recoder: seriesDataChunkRecoderCtor(
+			lss.Pointer(),
+			lsIdBatchSize,
+			dataStorage.dataStorage,
+			timeInterval,
+			downsamplingMs,
+		),
+		lss:         lss,
+		dataStorage: dataStorage,
+	}
+	runtime.KeepAlive(lss)
+	runtime.KeepAlive(dataStorage)
+	runtime.SetFinalizer(recoder, (*ChunkRecoder).Close)
+
+	return recoder
 }
 
-// NewSerializedChunkRecoder returns the recoder and its ordered [SeriesRefsView].
+// NewSerializedChunkRecoder borrows serializedData and returns the recoder with the ordered
+// [SeriesRefsView] of its series. The caller must close the recoder before closing serializedData.
 func NewSerializedChunkRecoder(
 	serializedData *DataStorageSerializedData, timeInterval TimeInterval,
 ) (*ChunkRecoder, SeriesRefsView) {
 	pointer, refs := seriesDataSerializedChunkRecoderCtor(serializedData.serializedData, timeInterval)
-
-	recoder := initializeChunkRecoder(nil, nil, serializedData, pointer)
 	runtime.KeepAlive(serializedData)
 
-	return recoder, SeriesRefsView{owner: serializedData, refs: refs}
+	return &ChunkRecoder{recoder: pointer, serializedData: serializedData},
+		SeriesRefsView{owner: serializedData, refs: refs}
 }
 
-func initializeChunkRecoder(
-	lss *LabelSetStorage,
-	dataStorage *DataStorage,
-	serializedData *DataStorageSerializedData,
-	recoder uintptr,
-) *ChunkRecoder {
-	chunkRecoder := &ChunkRecoder{
-		recoder:        recoder,
-		lss:            lss,
-		dataStorage:    dataStorage,
-		serializedData: serializedData,
+// Close destroys the recoder and invalidates borrowed payloads. It does not close the input.
+// Repeated calls, including calls on a nil or zero recoder, are no-ops.
+func (recoder *ChunkRecoder) Close() {
+	if recoder == nil || recoder.recoder == 0 {
+		return
 	}
 
-	runtime.SetFinalizer(chunkRecoder, func(chunkRecoder *ChunkRecoder) {
-		seriesDataChunkRecoderDtor(chunkRecoder.recoder)
-	})
+	if recoder.lss != nil {
+		runtime.SetFinalizer(recoder, nil)
+	}
 
-	return chunkRecoder
-}
-
-func (recoder *ChunkRecoder) RecodeNextChunk() RecodedChunk {
-	seriesDataChunkRecoderRecodeNextChunk(recoder.recoder, &recoder.recodedChunk)
+	seriesDataChunkRecoderDtor(recoder.recoder)
 	runtime.KeepAlive(recoder)
-
-	return recoder.recodedChunk
+	*recoder = ChunkRecoder{}
 }
 
+// NextBatch advances the block-writing recoder to the next batch.
 func (recoder *ChunkRecoder) NextBatch() bool {
 	result := seriesDataChunkRecoderNextBatch(recoder.recoder)
 	runtime.KeepAlive(recoder)
+
+	return result
+}
+
+// RecodeNextChunk returns metadata and a borrowed payload, valid until the next
+// recode, batch advance, or close. Keep the recoder reachable until the payload
+// is consumed or copied.
+func (recoder *ChunkRecoder) RecodeNextChunk() RecodedChunk {
+	seriesDataChunkRecoderRecodeNextChunk(recoder.recoder, &recoder.recodedChunk)
+	result := recoder.recodedChunk
+	runtime.KeepAlive(recoder)
+
 	return result
 }
 
@@ -209,22 +224,44 @@ func (i HeadDataStorageSerializedChunkIndex) Chunks(r *HeadDataStorageSerialized
 	return res
 }
 
+// DataStorageSerializedData owns the native buffer of a range query.
+// It must not be copied, and its owner must close it after deferred loading
+// and all borrowers have finished.
 type DataStorageSerializedData struct {
 	serializedData uintptr
 	ds             *DataStorage
 }
 
+// NewDataStorageSerializedData creates a range query result before the native buffer is available.
 func NewDataStorageSerializedData(ds *DataStorage) *DataStorageSerializedData {
-	sd := &DataStorageSerializedData{
-		ds: ds,
-	}
-	runtime.SetFinalizer(sd, func(sd *DataStorageSerializedData) {
-		seriesDataSerializedDataDtor(sd.serializedData)
-	})
-	return sd
+	return &DataStorageSerializedData{ds: ds}
 }
 
-// SeriesRefs returns a read-only [SeriesRefsView] that keeps sd alive.
+// Close frees the native buffer and releases the storage reference. The caller must first
+// finish or discard any deferred native query and close any recoder borrowing the buffer.
+// Close does nothing on a nil receiver and may be called repeatedly.
+func (sd *DataStorageSerializedData) Close() {
+	if sd == nil {
+		return
+	}
+
+	if sd.serializedData != 0 {
+		seriesDataSerializedDataDtor(sd.serializedData)
+		runtime.KeepAlive(sd)
+		sd.serializedData = 0
+	}
+
+	sd.ds = nil
+}
+
+// IsClosed reports whether there is no native buffer, including for a nil
+// receiver or a pending query whose buffer has not been populated.
+func (sd *DataStorageSerializedData) IsClosed() bool {
+	return sd == nil || sd.serializedData == 0
+}
+
+// SeriesRefs returns a read-only [SeriesRefsView] of the native slice owned by sd.
+// The view is valid until Close. It requires an open buffer.
 func (sd *DataStorageSerializedData) SeriesRefs() SeriesRefsView {
 	refs := seriesDataSerializedDataSeriesRefs(sd.serializedData)
 	runtime.KeepAlive(sd)
@@ -238,7 +275,8 @@ type SeriesRef struct {
 	ChunkRef uint32
 }
 
-// SeriesRefsView keeps the serialized result alive while exposing its native references by value.
+// SeriesRefsView exposes the native references of a serialized result by value.
+// The references are valid until the result is closed; the view must not be used after that.
 // Its zero value is empty.
 type SeriesRefsView struct {
 	owner *DataStorageSerializedData
@@ -296,15 +334,14 @@ type DataStorageSerializedDataSamplesIteratorControlBlock struct {
 	remainingSamples uint8
 }
 
-// DataStorageSerializedDataSamplesIterator holds native state for decoding a single series.
-// The caller must keep the associated [DataStorageSerializedData] alive while using the iterator.
+// DataStorageSerializedDataSamplesIterator borrows the buffer supplied on construction or reset.
 type DataStorageSerializedDataSamplesIterator struct {
 	DataStorageSerializedDataSamplesIteratorControlBlock
 	cppInternalData [unsafe.Sizeof(CppSerializedDataSamplesIterator{}) -
 		unsafe.Sizeof(DataStorageSerializedDataSamplesIteratorControlBlock{})]byte
 }
 
-// NewDataStorageSerializedDataSamplesIterator initializes a decoder at the first sample.
+// NewDataStorageSerializedDataSamplesIterator borrows serializedData for iteration.
 func NewDataStorageSerializedDataSamplesIterator(
 	serializedData *DataStorageSerializedData,
 	chunkRef uint32,
@@ -371,14 +408,13 @@ func (it *sampleControlBlock) Value() float64 {
 	return it.value
 }
 
-// DataStorageSerializedDataAggregationIterator holds native state for a windowed series.
-// The caller must keep the associated [DataStorageSerializedData] alive while using the iterator.
+// DataStorageSerializedDataAggregationIterator borrows the buffer supplied on construction or reset.
 type DataStorageSerializedDataAggregationIterator struct {
 	sampleControlBlock
 	cppInternalData [unsafe.Sizeof(CppSerializedDataAggregationIterator{}) - unsafe.Sizeof(sampleControlBlock{})]byte
 }
 
-// NewDataStorageSerializedDataAggregationIterator initializes an aggregation at its first sample.
+// NewDataStorageSerializedDataAggregationIterator borrows serializedData for iteration.
 func NewDataStorageSerializedDataAggregationIterator(
 	serializedData *DataStorageSerializedData,
 	chunkRef uint32,
@@ -403,14 +439,13 @@ func (it *DataStorageSerializedDataAggregationIterator) Reset(serializedData *Da
 	runtime.KeepAlive(it)
 }
 
-// DataStorageSerializedDataMultiSeriesIterator holds native state for a group of series.
-// The caller must keep the associated [DataStorageSerializedData] alive while using the iterator.
+// DataStorageSerializedDataMultiSeriesIterator borrows the buffer supplied on construction or reset.
 type DataStorageSerializedDataMultiSeriesIterator struct {
 	sampleControlBlock
 	cppInternalData [unsafe.Sizeof(CppSerializedDataMultiSeriesIterator{}) - unsafe.Sizeof(sampleControlBlock{})]byte
 }
 
-// NewDataStorageSerializedDataMultiSeriesIterator initializes an iterator and owns its native state until Close.
+// NewDataStorageSerializedDataMultiSeriesIterator borrows serializedData for iteration.
 func NewDataStorageSerializedDataMultiSeriesIterator(
 	serializedData *DataStorageSerializedData,
 	seriesIDs []uint32,
@@ -422,7 +457,7 @@ func NewDataStorageSerializedDataMultiSeriesIterator(
 	return it
 }
 
-// Close destroys native state. Do not copy the iterator or use it after calling Close.
+// Close frees the iterator's own allocations without reading the borrowed buffer.
 func (it *DataStorageSerializedDataMultiSeriesIterator) Close() {
 	seriesDataSerializedDataMultiSeriesIteratorDtor(it)
 	runtime.KeepAlive(it)
@@ -461,6 +496,7 @@ func (ds *DataStorage) CreateLoader(queriers []uintptr) *UnloadedDataLoader {
 		ds:     ds,
 	}
 	runtime.KeepAlive(queriers)
+	runtime.KeepAlive(ds)
 
 	runtime.SetFinalizer(result, func(loader *UnloadedDataLoader) {
 		seriesDataUnloadedDataLoaderDtor(loader.loader)

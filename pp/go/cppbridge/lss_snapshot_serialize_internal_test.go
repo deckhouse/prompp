@@ -103,7 +103,9 @@ func TestSerializeLabelSetsPrefix(t *testing.T) {
 		LabelSetIDs:      ids,
 	}, NoDownsampling, nil)
 	require.Equal(t, DataStorageQueryStatusSuccess, result.Status)
+	t.Cleanup(result.SerializedData.Close)
 	recoder, refs := NewSerializedChunkRecoder(result.SerializedData, interval)
+	t.Cleanup(recoder.Close)
 	chunk := recoder.RecodeNextChunk()
 	require.Equal(t, shortID, chunk.SeriesId)
 	require.NotEmpty(t, chunk.ChunkData)

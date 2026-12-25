@@ -53,7 +53,7 @@ func (css *ChunkSeriesSet) Err() error {
 
 // Next advances the iterator by one and returns false if there are no more values.
 func (css *ChunkSeriesSet) Next() bool {
-	if css.labelCursor.err != nil {
+	if css.chunkRecoder == nil || css.labelCursor.err != nil {
 		return false
 	}
 
@@ -135,6 +135,19 @@ func (css *ChunkSeriesSet) nextLabels(id uint32) labels.Labels {
 	}
 
 	return css.labelCursor.at(index)
+}
+
+// releaseRecoder invalidates the shard set and destroys its recoder
+// without touching previously returned Go-owned series.
+func (css *ChunkSeriesSet) releaseRecoder() {
+	recoder := css.chunkRecoder
+	css.chunkRecoder = nil
+	css.seriesRefs = cppbridge.SeriesRefsView{}
+	css.labelCursor.snapshot = nil
+	css.labelCursor.batch = cppbridge.SerializedLabelSets{}
+	css.lastRecodedChunk = nil
+	css.chunkSeries = nil
+	recoder.Close()
 }
 
 //

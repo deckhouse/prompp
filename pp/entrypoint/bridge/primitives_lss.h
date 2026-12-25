@@ -90,12 +90,12 @@ void prompp_primitives_lss_find_or_emplace_builder(void* args, void* res);
 void prompp_primitives_lss_query_selector(void* args, void* res);
 
 /**
- * @brief query selector from lss for label matchers
+ * @brief query a snapshot, consuming the selector
  *
  * @param args {
- *     snapshot     uintptr // pointer to snapshot
- *     selector     uintptr // pointer to constructed selector
- *     sort_series  bool    // order matches by label set instead of series id
+ *     snapshot    uintptr // pointer to snapshot
+ *     selector    uintptr // pointer to constructed selector
+ *     sort_series bool    // sort IDs by label sets
  * }
  *
  * @param res {

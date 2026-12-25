@@ -219,6 +219,16 @@ func (f ruleBenchFixture) query(queryable storage.Queryable) QueryFunc {
 	}
 }
 
+// ruleBenchQueries sends main expressions through the text path, so each benchmark keeps one query path.
+func ruleBenchQueries(query QueryFunc) RuleQueries {
+	return RuleQueries{
+		Expr: func(ctx context.Context, _ parser.Expr, text string, ts time.Time) (promql.Vector, error) {
+			return query(ctx, text, ts)
+		},
+		Text: query,
+	}
+}
+
 func (r ruleBenchRetention) report(b *testing.B) {
 	b.ReportMetric(float64(r.bytes), "retained-B")
 	b.ReportMetric(float64(r.rootedSeries), "rooted-source-series")
@@ -241,7 +251,7 @@ func BenchmarkRecordingRuleLabelMaterialization(b *testing.B) {
 			b.ReportAllocs()
 
 			for b.Loop() {
-				if _, err := rule.Eval(ctx, 0, f.second, query, nil, 0); err != nil {
+				if _, err := rule.Eval(ctx, 0, f.second, ruleBenchQueries(query), nil, 0); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -263,13 +273,13 @@ func BenchmarkAlertingRuleLabelMaterialization(b *testing.B) {
 			retention := alertRuleBenchRetention(b, f, parsed, tc.size)
 			rule := newRuleBenchAlert(parsed)
 			query := f.query(f.queryable)
-			_, err = rule.Eval(ctx, 0, f.first, query, nil, 0)
+			_, err = rule.Eval(ctx, 0, f.first, ruleBenchQueries(query), nil, 0)
 			require.NoError(b, err)
 
 			b.ReportAllocs()
 
 			for b.Loop() {
-				if _, err := rule.Eval(ctx, 0, f.second, query, nil, 0); err != nil {
+				if _, err := rule.Eval(ctx, 0, f.second, ruleBenchQueries(query), nil, 0); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -308,9 +318,9 @@ func alertRuleBenchRetention(b *testing.B, f ruleBenchFixture, expr parser.Expr,
 	query := f.query(ruleBenchProbedQueryable{Queryable: f.queryable, probe: &probe})
 	rule := newRuleBenchAlert(expr)
 	ctx := b.Context()
-	_, err := rule.Eval(ctx, 0, f.first, query, nil, 0)
+	_, err := rule.Eval(ctx, 0, f.first, ruleBenchQueries(query), nil, 0)
 	require.NoError(b, err)
-	result, err := rule.Eval(ctx, 0, f.second, query, nil, 0)
+	result, err := rule.Eval(ctx, 0, f.second, ruleBenchQueries(query), nil, 0)
 	require.NoError(b, err)
 	checkRuleBenchAlerts(b, rule, result, size, f)
 	require.Len(b, probe, 2*ruleBenchSeries)
@@ -411,7 +421,7 @@ func recordRuleBenchRetention(
 
 	probe := make(ruleBenchSourceProbe, 0, ruleBenchSeries)
 	query := f.query(ruleBenchProbedQueryable{Queryable: f.queryable, probe: &probe})
-	result, err := rule.Eval(b.Context(), 0, f.second, query, nil, 0)
+	result, err := rule.Eval(b.Context(), 0, f.second, ruleBenchQueries(query), nil, 0)
 	require.NoError(b, err)
 	checkRuleBenchRecording(b, result, size, f.second)
 	require.Len(b, probe, ruleBenchSeries)
