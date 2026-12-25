@@ -16,7 +16,6 @@
 package labels
 
 import (
-	"encoding/binary"
 	"slices"
 	"strings"
 	"unsafe"
@@ -315,9 +314,12 @@ func Compare(a, b Labels) int {
 		shorter, longer = b.data, a.data
 	}
 	i := 0
-	// A label set can start at any byte in a packed shard buffer.
+	// First, go 8 bytes at a time. A label set can start at any byte of a packed batch,
+	// so the loads can be unaligned; the supported platforms (amd64, arm64) allow that.
+	sp := unsafe.Pointer(unsafe.StringData(shorter))
+	lp := unsafe.Pointer(unsafe.StringData(longer))
 	for ; i < len(shorter)-8; i += 8 {
-		if binary.LittleEndian.Uint64([]byte(shorter[i:i+8])) != binary.LittleEndian.Uint64([]byte(longer[i:i+8])) {
+		if *(*uint64)(unsafe.Add(sp, i)) != *(*uint64)(unsafe.Add(lp, i)) {
 			break
 		}
 	}
