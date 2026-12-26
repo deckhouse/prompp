@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <type_traits>
 #include <variant>
@@ -45,7 +46,12 @@ class SerializedDataGo {
   [[nodiscard]] PROMPP(inline) auto get_chunks_view() const noexcept { return data_view_.get_chunks_view(); }
 
   [[nodiscard]] std::span<const SeriesRef> series_refs() noexcept {
-    if (!series_refs_ && !data_view_.get_chunks_view().empty()) {
+    if (data_view_.get_chunks_view().empty()) {
+      return {};
+    }
+
+    // Go slices alias this array. Publish it once so concurrent callers cannot invalidate an earlier slice.
+    std::call_once(series_refs_once_, [this] {
       std::size_t count = 0;
       data_view_.enumerate_series([&count](const auto&, auto) { ++count; });
 
@@ -55,7 +61,7 @@ class SerializedDataGo {
           [&](const auto& chunk, auto chunk_index) { refs[index++] = {.series_id = chunk.label_set_id, .chunk_ref = static_cast<uint32_t>(chunk_index)}; });
       series_refs_size_ = count;
       series_refs_ = std::move(refs);
-    }
+    });
 
     return {series_refs_.get(), series_refs_size_};
   }
@@ -81,6 +87,7 @@ class SerializedDataGo {
   ::series_data::serialization::SerializedDataView data_view_{data_};
   const SelectHints select_hints_;
   PromPP::Primitives::Timestamp downsampling_ms_{};
+  std::once_flag series_refs_once_;
   std::unique_ptr<SeriesRef[]> series_refs_;
   std::size_t series_refs_size_{};
 };

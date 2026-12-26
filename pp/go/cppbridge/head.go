@@ -107,13 +107,16 @@ func NewChunkRecoder(
 	return recoder
 }
 
-// NewSerializedChunkRecoder borrows serializedData. The caller must close the recoder
-// before closing serializedData.
-func NewSerializedChunkRecoder(serializedData *DataStorageSerializedData, timeInterval TimeInterval) *ChunkRecoder {
-	return &ChunkRecoder{
-		recoder:        seriesDataSerializedChunkRecoderCtor(serializedData, timeInterval),
-		serializedData: serializedData,
-	}
+// NewSerializedChunkRecoder borrows serializedData and returns the recoder with the ordered
+// [SeriesRefsView] of its series. The caller must close the recoder before closing serializedData.
+func NewSerializedChunkRecoder(
+	serializedData *DataStorageSerializedData, timeInterval TimeInterval,
+) (*ChunkRecoder, SeriesRefsView) {
+	pointer, refs := seriesDataSerializedChunkRecoderCtor(serializedData.serializedData, timeInterval)
+	runtime.KeepAlive(serializedData)
+
+	return &ChunkRecoder{recoder: pointer, serializedData: serializedData},
+		SeriesRefsView{owner: serializedData, refs: refs}
 }
 
 // Close destroys the recoder and invalidates borrowed payloads. It does not close the input.
@@ -257,19 +260,71 @@ func (sd *DataStorageSerializedData) IsClosed() bool {
 	return sd == nil || sd.serializedData == 0
 }
 
-// SeriesRefs returns a read-only native slice owned by sd. The slice is valid until Close.
-// It requires an open buffer.
-func (sd *DataStorageSerializedData) SeriesRefs() []SeriesRef {
+// SeriesRefs returns a read-only [SeriesRefsView] of the native slice owned by sd.
+// The view is valid until Close. It requires an open buffer.
+func (sd *DataStorageSerializedData) SeriesRefs() SeriesRefsView {
 	refs := seriesDataSerializedDataSeriesRefs(sd.serializedData)
 	runtime.KeepAlive(sd)
 
-	return refs
+	return SeriesRefsView{owner: sd, refs: refs}
 }
 
 // SeriesRef identifies a series and the first chunk of that series in the serialized result.
 type SeriesRef struct {
 	SeriesID uint32
 	ChunkRef uint32
+}
+
+// SeriesRefsView exposes the native references of a serialized result by value.
+// The references are valid until the result is closed; the view must not be used after that.
+// Its zero value is empty.
+type SeriesRefsView struct {
+	owner *DataStorageSerializedData
+	refs  []SeriesRef
+}
+
+// At returns the reference at index by value. It panics if index is out of bounds.
+func (v SeriesRefsView) At(index int) SeriesRef {
+	ref := v.refs[index]
+	runtime.KeepAlive(v.owner)
+
+	return ref
+}
+
+// Len returns the number of references in the view.
+func (v SeriesRefsView) Len() int {
+	return len(v.refs)
+}
+
+// SerializeLabelSetsPrefix packs the longest prefix of [start, end) fitting maxBytes, or only the first
+// set if it exceeds the budget. The caller bounds the number of references independently.
+// The snapshot must be the one used to select the series. The returned batch does not retain the snapshot or view.
+func (v SeriesRefsView) SerializeLabelSetsPrefix(
+	snapshot *LabelSetSnapshot,
+	start, end int,
+	maxBytes uint64,
+) (SerializedLabelSets, error) {
+	refs := v.refs[start:end]
+	if len(refs) == 0 {
+		return SerializedLabelSets{}, nil
+	}
+
+	var cursor serializedLabelSetCursor
+	prefix := seriesDataSeriesRefLabelsPrefixSize(snapshot.pointer, refs, maxBytes, &cursor)
+	runtime.KeepAlive(&cursor)
+
+	var batch SerializedLabelSets
+	var err error
+	if prefix.count == 0 {
+		batch, err = snapshot.serializeOversizedLabelSet(refs[0].SeriesID, prefix.bytes, maxBytes, &cursor)
+	} else {
+		batch, err = snapshot.serializeSeriesRefLabels(refs[:prefix.count], prefix.bytes)
+	}
+
+	runtime.KeepAlive(snapshot)
+	runtime.KeepAlive(v.owner)
+
+	return batch, err
 }
 
 // DataStorageSerializedDataSamplesIteratorControlBlock mirrors the native current sample and remaining count.

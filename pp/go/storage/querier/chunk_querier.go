@@ -172,7 +172,8 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 
 		resources.chunkSeriesSets[shardID] = NewChunkSeriesSet(
 			resources.snapshots[shardID],
-			cppbridge.NewSerializedChunkRecoder(serializedData, cppbridge.TimeInterval{MinT: q.mint, MaxT: q.maxt}),
+			serializedData,
+			cppbridge.TimeInterval{MinT: q.mint, MaxT: q.maxt},
 		)
 	}
 

@@ -138,9 +138,6 @@ var selectFuncOptimize = defaultOptimizeType
 // emptySelectHints is an empty select hints, it's used when no optimization is needed.
 var emptySelectHints = &storage.SelectHints{}
 
-// emptySeriesSet is an empty series set.
-var emptySeriesSet = &SeriesSet{}
-
 //
 // Querier
 //
@@ -325,7 +322,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	matchers ...*labels.Matcher,
 ) storage.SeriesSet {
 	if q.results.isClosed {
-		return emptySeriesSet
+		return storage.EmptySeriesSet()
 	}
 
 	if q.mint == q.maxt {
@@ -385,10 +382,14 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 	}
 
 	mint, maxt, sortSeries := window.mint, window.maxt, window.sortSeries
+	maxSeries := window.maxSeries
+	if maxSeries == 0 {
+		maxSeries = math.MaxInt
+	}
 	resources, err := beginSelectQuery(ctx, q.head, q.metrics, operationSelectInstant)
 	if err != nil {
 		if errors.Is(err, locker.ErrSemaphoreClosed) {
-			return emptySeriesSet
+			return storage.EmptySeriesSet()
 		}
 
 		logger.Warnf("[QUERIER]: select instant failed on the capture of the read lock query: %s", err)
@@ -427,46 +428,60 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 				return nil
 			}
 
+			ids := lssQueryResult.IDs()
 			instantSeries := NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
 			start := slots.Start()
 			result := s.DataStorage().InstantQuery(
 				maxt,
-				lssQueryResult.IDs(),
+				ids,
 				uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 // it's meant to be that way
 			)
 			slots.Since(shardID, slotDataStorageQuery, start)
 
+			set := &InstantSeriesSet{instantSeries: instantSeries}
+			seriesSets[shardID] = set
 			if result.Status == cppbridge.DataStorageQueryStatusNeedDataLoad {
+				set.needsLabels = true
 				loadAndQueryWaiter.Add(s, result.Querier)
+
+				return nil
 			}
 
-			seriesSets[shardID] = NewInstantSeriesSet(
-				snapshots[shardID],
-				valueNotFoundTimestampValue,
-				instantSeries,
-			)
+			set.prepareLabels(snapshots[shardID], valueNotFoundTimestampValue, maxSeries)
 
 			return nil
 		},
 	)
 	resources.addTask(tDataStorageQuery)
 	q.head.Enqueue(tDataStorageQuery)
-	_ = tDataStorageQuery.Wait()
+	queryErr := tDataStorageQuery.Wait()
 	stats.lap.Mark(stageDataStorageQuery)
 	stats.shards.ObserveMax(shardStageDataStorageQuery, slots, slotDataStorageQuery)
 
 	hasQueries := loadAndQueryWaiter.HasQueriesAfterPrimaryWait()
+	// Wait for all writes to the instant slots before compacting the sets that needed loading.
 	err = loadAndQueryWaiter.Wait()
+	if hasQueries || err != nil {
+		stats.lap.Mark(stageDataLoadWait)
+	}
 	if err != nil {
 		SendUnrecoverableError(err)
-		stats.lap.Mark(stageDataLoadWait)
 
-		return storage.ErrSeriesSet(err)
+		return storage.ErrSeriesSet(errors.Join(queryErr, err))
+	}
+	if queryErr != nil {
+		return storage.ErrSeriesSet(queryErr)
 	}
 
 	if hasQueries {
-		stats.lap.Mark(stageDataLoadWait)
+		for shardID, seriesSet := range seriesSets {
+			// Every shard uses [InstantSeriesSet], including shards without matches.
+			set := seriesSet.(*InstantSeriesSet)
+			if set.needsLabels {
+				set.prepareLabels(snapshots[shardID], valueNotFoundTimestampValue, maxSeries)
+			}
+		}
 	}
 
 	if load != nil {
@@ -499,6 +514,11 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectInstant(
 ) storage.SeriesSet {
 	mint, maxt := q.selectorTimeRange(hints)
 	window := instantSelectWindow{mint: mint, maxt: maxt, sortSeries: sortSeries}
+	if hints != nil && hints.Func == "series" && hints.Limit > 0 {
+		// The API has already allowed for one extra result to detect truncation.
+		window.maxSeries = hints.Limit
+	}
+
 	if !q.instantSelectCacheEligible || mint > maxt || !cacheableInstantSelect(hints) {
 		return q.readInstant(ctx, window, matchers, nil)
 	}
@@ -569,7 +589,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 	resources, err := beginSelectQuery(ctx, q.head, q.metrics, operationSelectRange)
 	if err != nil {
 		if errors.Is(err, locker.ErrSemaphoreClosed) {
-			return emptySeriesSet
+			return storage.EmptySeriesSet()
 		}
 
 		logger.Warnf("[QUERIER]: select range failed on the capture of the read lock query: %s", err)
@@ -656,7 +676,7 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeAggrSeriesSet(
 			continue
 		}
 
-		seriesSets[shardID] = emptySeriesSet
+		seriesSets[shardID] = storage.EmptySeriesSet()
 	}
 
 	return newShardSeriesSet(seriesSets, sortSeries)
@@ -681,7 +701,7 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeSeriesSet(
 			continue
 		}
 
-		seriesSets[shardID] = emptySeriesSet
+		seriesSets[shardID] = storage.EmptySeriesSet()
 	}
 
 	return newShardSeriesSet(seriesSets, sortSeries)
@@ -698,36 +718,35 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	sortSeries bool,
 	mint, maxt int64,
 ) storage.SeriesSet {
-	staleNaNSeries := make([][]StaleNaNSeries, len(lssQueryResults))
-	for i := range staleNaNSeries {
-		if lssQueryResults[i] == nil {
-			continue
-		}
-
-		staleNaNSeries[i] = NewStaleNaNSeriesSlice(lssQueryResults[i].Len(), DefaultNotFoundTimestampValue)
-	}
+	poolProvider := q.head.PoolProvider()
+	sNaNSeriesSets := poolProvider.GetSeriesSet()
+	defer poolProvider.PutSeriesSet(sNaNSeriesSets)
 
 	tds := q.head.CreateTask(
 		dsQueryFirstTimestampsQuerier,
 		func(shard TShard) error {
 			shardID := shard.ShardID()
 			res := lssQueryResults[shardID]
-			if res == nil {
+			if res == nil || shardedSerializedData[shardID] == nil {
+				sNaNSeriesSets[shardID] = storage.EmptySeriesSet()
 				return nil
 			}
 
+			series := NewStaleNaNSeriesSlice(res.Len(), DefaultNotFoundTimestampValue)
 			shard.DataStorage().QueryStaleNaNSeries(
 				res.IDs(),
-				uintptr(unsafe.Pointer(unsafe.SliceData(staleNaNSeries[shardID]))), // #nosec G103 // it's safe to use
+				uintptr(unsafe.Pointer(unsafe.SliceData(series))), // #nosec G103 -- native series slots.
 			)
+
+			sNaNSeriesSets[shardID] = NewStaleNaNSeriesSet(series, snapshots[shardID], DefaultNotFoundTimestampValue)
 
 			return nil
 		},
 	)
 	q.head.Enqueue(tds)
 
-	poolProvider := q.head.PoolProvider()
 	seriesGroups := poolProvider.GetSeriesGroups()
+	defer poolProvider.PutSeriesGroups(seriesGroups)
 	tlss := q.head.CreateTask(
 		lssGroupSeriesByLabelNames,
 		func(shard TShard) error {
@@ -753,19 +772,12 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 	q.head.PutTask(tlss)
 
 	seriesSets := poolProvider.GetSeriesSet()
-	sNaNSeriesSets := poolProvider.GetSeriesSet()
+	defer poolProvider.PutSeriesSet(seriesSets)
 	for shardID, serializedData := range shardedSerializedData {
 		if serializedData == nil {
-			sNaNSeriesSets[shardID] = emptySeriesSet
-			seriesSets[shardID] = emptySeriesSet
+			seriesSets[shardID] = storage.EmptySeriesSet()
 			continue
 		}
-
-		sNaNSeriesSets[shardID] = NewStaleNaNSeriesSet(
-			staleNaNSeries[shardID],
-			snapshots[shardID],
-			DefaultNotFoundTimestampValue,
-		)
 
 		seriesSets[shardID] = NewCrossSeriesSet(
 			serializedData,
@@ -779,13 +791,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeCrossSeriesSet(
 		)
 	}
 
-	resultSeriesSets := newManyShardSeriesSets(sortSeries, seriesSets, sNaNSeriesSets)
-
-	poolProvider.PutSeriesSet(sNaNSeriesSets)
-	poolProvider.PutSeriesSet(seriesSets)
-	poolProvider.PutSeriesGroups(seriesGroups)
-
-	return resultSeriesSets
+	return newManyShardSeriesSets(sortSeries, seriesSets, sNaNSeriesSets)
 }
 
 // SwitchFuncOptimize returns hints when the optimization mode and query shape permit optimization.
@@ -1214,6 +1220,7 @@ func closeLSSQueryResults(lssQueryResults []*cppbridge.LSSQueryResult) {
 }
 
 // queryLss resolves matchers and queries snapshots in one task, publishing results by shard ID.
+// It obtains only the matching series IDs, without calculating encoded label sizes.
 // With sortSeries the matched IDs of every shard are ordered by labels; otherwise the C++ sort is skipped.
 func queryLss[
 	TTask Task,

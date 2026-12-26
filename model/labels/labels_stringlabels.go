@@ -30,27 +30,6 @@ type Labels struct {
 	data string
 }
 
-func decodeSize(data string, index int) (int, int) {
-	// Fast-path for common case of a single byte, value 0..127.
-	b := data[index]
-	index++
-	if b < 0x80 {
-		return int(b), index
-	}
-	size := int(b & 0x7F)
-	for shift := uint(7); ; shift += 7 {
-		// Just panic if we go of the end of data, since all Labels strings are constructed internally and
-		// malformed data indicates a bug, or memory corruption.
-		b := data[index]
-		index++
-		size |= int(b&0x7F) << shift
-		if b < 0x80 {
-			break
-		}
-	}
-	return size, index
-}
-
 func decodeString(data string, index int) (string, int) {
 	var size int
 	size, index = decodeSize(data, index)
@@ -335,7 +314,8 @@ func Compare(a, b Labels) int {
 		shorter, longer = b.data, a.data
 	}
 	i := 0
-	// First, go 8 bytes at a time. Data strings are expected to be 8-byte aligned.
+	// First, go 8 bytes at a time. A label set can start at any byte of a packed batch,
+	// so the loads can be unaligned; the supported platforms (amd64, arm64) allow that.
 	sp := unsafe.Pointer(unsafe.StringData(shorter))
 	lp := unsafe.Pointer(unsafe.StringData(longer))
 	for ; i < len(shorter)-8; i += 8 {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -15,7 +16,9 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/model"
 	"github.com/prometheus/prometheus/pp/go/storage"
 	"github.com/prometheus/prometheus/pp/go/storage/catalog"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
@@ -414,6 +417,130 @@ func (s *QuerierSuite) TestInstantQuery() {
 	s.Equal(timeSeries, storagetest.TimeSeriesFromSeriesSet(seriesSet, true))
 }
 
+func (s *QuerierSuite) TestSparseLabelsAfterSelect() {
+	// Arrange
+	const (
+		metric         = "sparse_storage_labels"
+		seriesLabel    = "entry"
+		firstTimestamp = 12
+		lastTimestamp  = 13
+	)
+	s.Require().NoError(querier.SetSelectFuncOptimize("all"))
+	s.T().Cleanup(querier.SetDefaultOptimizeType)
+	h := s.head
+	s.T().Cleanup(func() { s.Require().NoError(h.Close()) })
+
+	// Each shard's native ID order is c, d, a, b; a and c have no samples.
+	want := make(map[string]cppbridge.Sample)
+	for _, sh := range s.head.Shards() {
+		s.Require().NoError(sh.LSSWithLock(func(target, _ *cppbridge.LabelSetStorage) error {
+			for i, entry := range []string{"c", "d", "a", "b"} {
+				name := fmt.Sprintf("%s-%d", entry, sh.ShardID())
+				id := target.FindOrEmplace(model.NewLabelSetBuilder().
+					Set(labels.MetricName, metric).
+					Set(seriesLabel, name).
+					Build()).LabelSetID
+
+				if i%2 == 0 {
+					continue
+				}
+
+				maxValue := float64(int(sh.ShardID())*10 + i)
+				sh.DataStorage().Encode(id, firstTimestamp, maxValue)
+				sh.DataStorage().Encode(id, lastTimestamp, -maxValue)
+				want[name] = cppbridge.Sample{Timestamp: firstTimestamp, Value: maxValue}
+			}
+
+			return nil
+		}))
+	}
+
+	q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 10, 15, s.scrapeInterval, 0, nil)
+	defer q.Close()
+
+	q.IsPossibleToOptimize = func([]*cppbridge.LSSQueryResult, *prom_storage.SelectHints, int64, int64) bool {
+		return true
+	}
+	matcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, metric)
+
+	for _, path := range []struct {
+		name       string
+		function   string
+		seriesType prom_storage.Series
+	}{
+		{name: "instant", seriesType: (*querier.InstantSeries)(nil)},
+		{name: "range", seriesType: (*querier.Series)(nil)},
+		{name: "aggregate", function: "max_over_time", seriesType: (*querier.AggrSeries)(nil)},
+		{name: "stale", function: "sum", seriesType: (*querier.StaleNaNSeries)(nil)},
+	} {
+		for _, order := range []struct {
+			name   string
+			sorted bool
+			labels []string
+		}{
+			{name: "id order", labels: []string{"d-0", "b-0", "d-1", "b-1"}},
+			{name: "label order", sorted: true, labels: []string{"b-0", "b-1", "d-0", "d-1"}},
+		} {
+			s.Run(path.name+"/"+order.name, func() {
+				// Act
+				hints := &prom_storage.SelectHints{Start: 10, End: 15, Step: 5, Range: 5, Func: path.function}
+				if path.name == "instant" {
+					hints = &prom_storage.SelectHints{Start: 10, End: firstTimestamp}
+				}
+
+				set := q.Select(s.context, order.sorted, hints, matcher)
+				runtime.GC()
+
+				var retained labels.Labels
+				var retainedValue string
+				results := make([]storagetest.TimeSeries, 0, len(want))
+
+				for set.Next() {
+					series := set.At()
+					lset := series.Labels()
+					if !lset.Has(seriesLabel) {
+						continue // The cross-series aggregate itself has no original series label.
+					}
+
+					s.Require().IsType(path.seriesType, series)
+
+					if len(results) == 0 {
+						retained = lset
+						retainedValue = lset.Get(seriesLabel)
+					}
+
+					results = append(results, storagetest.TimeSeriesFromSeries(series, nil, true)...)
+				}
+
+				s.Require().NoError(set.Err())
+				runtime.GC()
+
+				// Assert
+				s.Require().Len(results, len(order.labels))
+				s.Equal(order.labels[0], retained.Get(seriesLabel))
+				s.Equal(order.labels[0], retainedValue)
+
+				for i, name := range order.labels {
+					s.Equal(metric, results[i].Labels.Get(labels.MetricName))
+					s.Equal(name, results[i].Labels.Get(seriesLabel))
+					first := want[name]
+
+					switch path.name {
+					case "range":
+						s.Equal([]cppbridge.Sample{first, {Timestamp: lastTimestamp, Value: -first.Value}}, results[i].Samples)
+					case "instant", "aggregate":
+						s.Equal([]cppbridge.Sample{first}, results[i].Samples)
+					case "stale":
+						s.Require().Len(results[i].Samples, 1)
+						s.Equal(first.Timestamp, results[i].Samples[0].Timestamp)
+						s.True(value.IsStaleNaN(results[i].Samples[0].Value))
+					}
+				}
+			})
+		}
+	}
+}
+
 func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 	// Arrange
 	timeSeries := []storagetest.TimeSeries{
@@ -434,7 +561,20 @@ func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 			},
 		},
 	}
-	s.appendTimeSeries(timeSeries)
+	// Scope both emitted series and both skipped slots to one shard.
+	// Give both query orders a skipped slot before each emitted series.
+	sh := s.head.Shards()[0]
+	s.Require().NoError(sh.LSSWithLock(func(target, _ *cppbridge.LabelSetStorage) error {
+		for _, job := range []string{"test-absent", "test2", "skip-before", "test"} {
+			target.FindOrEmplace(model.NewLabelSetBuilder().
+				Set(labels.MetricName, "metric").
+				Set("job", job).
+				Build())
+		}
+
+		return nil
+	}))
+	storagetest.MustAppendTimeSeriesToLSSAndDataStorage(sh.LSS(), sh.DataStorage(), timeSeries...)
 
 	timeSeriesAfterUnload := []storagetest.TimeSeries{
 		{
@@ -462,11 +602,24 @@ func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 
 	// Act
 	s.Require().NoError(services.UnloadUnusedSeriesDataWithHead(s.head))
-	s.appendTimeSeries(timeSeriesAfterUnload)
-	seriesSet := q.Select(s.context, false, &prom_storage.SelectHints{}, matcher)
+	storagetest.MustAppendTimeSeriesToLSSAndDataStorage(sh.LSS(), sh.DataStorage(), timeSeriesAfterUnload...)
+	limitHints := &prom_storage.SelectHints{Func: "series", Limit: 1}
+	limitedSorted := q.Select(s.context, true, limitHints, matcher)
+	sorted := q.Select(s.context, true, &prom_storage.SelectHints{Func: limitHints.Func}, matcher)
+	byID := q.Select(s.context, false, &prom_storage.SelectHints{Limit: limitHints.Limit}, matcher)
+	limitedByID := q.Select(s.context, false, limitHints, matcher)
+	runtime.GC()
 
 	// Assert
-	s.Equal([]storagetest.TimeSeries{
+	s.Require().NoError(sorted.Err())
+	s.Require().NoError(byID.Err())
+	s.Require().True(sorted.Next())
+	first := sorted.At()
+	s.Require().IsType((*querier.InstantSeries)(nil), first)
+
+	actual := storagetest.TimeSeriesFromSeries(first, nil, true)
+	actual = append(actual, storagetest.TimeSeriesFromSeriesSet(sorted, true)...)
+	expected := []storagetest.TimeSeries{
 		{
 			Labels: timeSeries[0].Labels,
 			Samples: []cppbridge.Sample{
@@ -479,7 +632,13 @@ func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 				{Timestamp: 0, Value: 10},
 			},
 		},
-	}, storagetest.TimeSeriesFromSeriesSet(seriesSet, true))
+	}
+	s.Equal(expected, actual)
+	s.Equal([]storagetest.TimeSeries{expected[1], expected[0]}, storagetest.TimeSeriesFromSeriesSet(byID, true))
+	s.Equal(expected[:1], storagetest.TimeSeriesFromSeriesSet(limitedSorted, true))
+	s.Equal(expected[1:], storagetest.TimeSeriesFromSeriesSet(limitedByID, true))
+	s.Require().NoError(limitedSorted.Err())
+	s.Require().NoError(limitedByID.Err())
 }
 
 func (s *QuerierSuite) TestLabelNames() {

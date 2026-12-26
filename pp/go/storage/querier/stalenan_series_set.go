@@ -33,25 +33,25 @@ func NewStaleNaNSeriesSlice(size int, defaultTimestamp int64) []StaleNaNSeries {
 
 // StaleNaNSeriesSet contains a set of series that always return the staleNaN value for the specified timestamps.
 type StaleNaNSeriesSet struct {
-	series                      []StaleNaNSeries
-	labelSetSnapshot            *cppbridge.LabelSetSnapshot
-	valueNotFoundTimestampValue int64
-	nextSeriesIndex             int
+	series          []StaleNaNSeries
+	labelCursor     labelBatchCursor
+	nextSeriesIndex int
 }
 
-// NewStaleNaNSeriesSet creates a new [StaleNaNSeriesSet].
-// The seriesID is filled inline in each series by the C++ stalenan query (next to the
-// timestamp), so the query result buffer is not referenced here and can be released right
-// after the data storage query (see [cppbridge.LSSQueryResult.Close]).
+// NewStaleNaNSeriesSet takes ownership of the slots and removes those without a native result.
 func NewStaleNaNSeriesSet(
 	series []StaleNaNSeries,
-	labelSetSnapshot *cppbridge.LabelSetSnapshot,
+	snapshot *cppbridge.LabelSetSnapshot,
 	valueNotFoundTimestampValue int64,
 ) *StaleNaNSeriesSet {
+	series = compactStaleNaNSlots(series, valueNotFoundTimestampValue)
+	if len(series) == 0 {
+		return &StaleNaNSeriesSet{}
+	}
+
 	return &StaleNaNSeriesSet{
-		series:                      series,
-		labelSetSnapshot:            labelSetSnapshot,
-		valueNotFoundTimestampValue: valueNotFoundTimestampValue,
+		series:      series,
+		labelCursor: labelBatchCursor{snapshot: snapshot},
 	}
 }
 
@@ -61,28 +61,27 @@ func (ss *StaleNaNSeriesSet) At() storage.Series {
 	return &ss.series[ss.nextSeriesIndex-1]
 }
 
-// Err returns the error that iteration has failed with, always nil.
-// [storage.SeriesSet] interface implementation.
-func (*StaleNaNSeriesSet) Err() error {
-	return nil
+// Err returns the error that stopped iteration, if any.
+func (ss *StaleNaNSeriesSet) Err() error {
+	return ss.labelCursor.err
 }
 
 // Next advances the iterator by one and returns false if there are no more values.
 // [storage.SeriesSet] interface implementation.
 func (ss *StaleNaNSeriesSet) Next() bool {
-	for {
-		if ss.nextSeriesIndex >= len(ss.series) {
-			return false
-		}
-
-		if ss.series[ss.nextSeriesIndex].timestamp != ss.valueNotFoundTimestampValue {
-			break
-		}
-
-		ss.nextSeriesIndex++
+	index := ss.nextSeriesIndex
+	if index >= len(ss.series) || ss.labelCursor.err != nil {
+		return false
 	}
 
-	ss.series[ss.nextSeriesIndex].labelSet = labels.NewLabelsWithLSS(ss.labelSetSnapshot, ss.series[ss.nextSeriesIndex].seriesID)
+	if !ss.labelCursor.contains(index) {
+		ss.loadLabels(index)
+		if ss.labelCursor.err != nil {
+			return false
+		}
+	}
+
+	ss.series[index].labelSet = ss.labelCursor.at(index)
 	ss.nextSeriesIndex++
 
 	return true
@@ -92,6 +91,34 @@ func (ss *StaleNaNSeriesSet) Next() bool {
 // [storage.SeriesSet] interface implementation.
 func (*StaleNaNSeriesSet) Warnings() annotations.Annotations {
 	return nil
+}
+
+// loadLabels reads a batch from populated slots, compacted before the native match list was closed.
+func (ss *StaleNaNSeriesSet) loadLabels(first int) {
+	end := len(ss.series)
+	rows := ss.series[first:batchEnd(first, end)]
+	var ids [labelBatchRows]uint32
+	for i := range rows {
+		ids[i] = rows[i].seriesID
+	}
+
+	ss.labelCursor.loadIDs(ids[:len(rows)], first, end)
+}
+
+// compactStaleNaNSlots keeps populated slots in their existing order.
+func compactStaleNaNSlots(slots []StaleNaNSeries, missingTimestamp int64) []StaleNaNSeries {
+	count := 0
+	for i := range slots {
+		if slots[i].timestamp != missingTimestamp {
+			if count != i {
+				slots[count] = slots[i]
+			}
+
+			count++
+		}
+	}
+
+	return slots[:count]
 }
 
 //

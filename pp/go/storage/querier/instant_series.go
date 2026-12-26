@@ -22,31 +22,28 @@ func NewInstantSeriesSlice(size int, defaultTimestamp int64) []InstantSeries {
 	return seriesSlice
 }
 
-// InstantSeriesSet contains a instant set of series, allows to iterate over sorted, populated series.
+// InstantSeriesSet iterates over the populated slots of a shard's instant query.
 type InstantSeriesSet struct {
-	labelSetSnapshot            *cppbridge.LabelSetSnapshot
-	valueNotFoundTimestampValue int64
-	nextSeriesIndex             int
-	instantSeries               []InstantSeries
+	labelCursor     labelBatchCursor
+	nextSeriesIndex int
+	instantSeries   []InstantSeries
+	needsLabels     bool
 
-	// preparedUntil is the end of the prefix whose populated rows already own labels.
+	// preparedUntil is the end of the prefix whose rows already own labels.
 	preparedUntil int
 }
 
-// NewInstantSeriesSet init new [InstantSeriesSet].
-// The series id is filled inline in each instantSeries by the C++ instant query (next to the
-// sample), so the query result buffer is not referenced here and can be released right after
-// the data storage query (see [cppbridge.LSSQueryResult.Close]).
+// NewInstantSeriesSet takes ownership of the sample slots after the native query has finished.
+// The slots must contain the snapshot IDs written by the query.
 func NewInstantSeriesSet(
-	labelSetSnapshot *cppbridge.LabelSetSnapshot,
-	valueNotFoundTimestampValue int64,
 	instantSeries []InstantSeries,
+	snapshot *cppbridge.LabelSetSnapshot,
+	valueNotFoundTimestampValue int64,
 ) *InstantSeriesSet {
-	return &InstantSeriesSet{
-		labelSetSnapshot:            labelSetSnapshot,
-		valueNotFoundTimestampValue: valueNotFoundTimestampValue,
-		instantSeries:               instantSeries,
-	}
+	set := &InstantSeriesSet{instantSeries: instantSeries}
+	set.prepareLabels(snapshot, valueNotFoundTimestampValue, len(instantSeries))
+
+	return set
 }
 
 // At returns full series. Returned series should be iterable even after Next is called.
@@ -54,37 +51,85 @@ func (ss *InstantSeriesSet) At() storage.Series {
 	return &ss.instantSeries[ss.nextSeriesIndex-1]
 }
 
-// Err the error that iteration as failed with.
-func (*InstantSeriesSet) Err() error {
-	return nil
+// Err returns the error that stopped iteration, if any.
+func (ss *InstantSeriesSet) Err() error {
+	return ss.labelCursor.err
 }
 
 // Next return true if exist there is a next series and false otherwise.
 func (ss *InstantSeriesSet) Next() bool {
-	for {
-		if ss.nextSeriesIndex >= len(ss.instantSeries) {
-			return false
-		}
-
-		if ss.instantSeries[ss.nextSeriesIndex].Timestamp != ss.valueNotFoundTimestampValue {
-			break
-		}
-
-		ss.nextSeriesIndex++
+	index := ss.nextSeriesIndex
+	if index >= len(ss.instantSeries) || ss.labelCursor.err != nil {
+		return false
 	}
 
-	if ss.nextSeriesIndex >= ss.preparedUntil {
-		series := &ss.instantSeries[ss.nextSeriesIndex]
-		series.LabelSet = labels.NewLabelsWithLSS(ss.labelSetSnapshot, series.SeriesID)
+	if index >= ss.preparedUntil && !ss.materializeLabels(index) {
+		return false
 	}
 
 	ss.nextSeriesIndex++
+
 	return true
 }
 
 // Warnings a collection of warnings for the whole set.
 func (*InstantSeriesSet) Warnings() annotations.Annotations {
 	return nil
+}
+
+// materializeLabels gives the row at index its labels without advancing the set.
+// Rows must be requested in ascending order. It returns false if the labels cannot be loaded.
+func (ss *InstantSeriesSet) materializeLabels(index int) bool {
+	if !ss.labelCursor.contains(index) {
+		ss.loadLabels(index)
+		if ss.labelCursor.err != nil {
+			return false
+		}
+	}
+
+	ss.instantSeries[index].LabelSet = ss.labelCursor.at(index)
+	ss.preparedUntil = index + 1
+
+	return true
+}
+
+// loadLabels reads the next label prefix from populated slots without borrowing the LSS match list.
+func (ss *InstantSeriesSet) loadLabels(first int) {
+	end := len(ss.instantSeries)
+	rows := ss.instantSeries[first:batchEnd(first, end)]
+	var ids [labelBatchRows]uint32
+	for i := range rows {
+		ids[i] = rows[i].SeriesID
+	}
+
+	ss.labelCursor.loadIDs(ids[:len(rows)], first, end)
+}
+
+// prepareLabels compacts up to maxSeries populated slots in order after the last native write.
+func (ss *InstantSeriesSet) prepareLabels(snapshot *cppbridge.LabelSetSnapshot, missingTimestamp int64, maxSeries int) {
+	ss.needsLabels = false
+	slots := ss.instantSeries
+	maxCount := min(maxSeries, len(slots))
+	count := 0
+	for count < maxCount && slots[count].Timestamp != missingTimestamp {
+		count++
+	}
+
+	for i := count + 1; i < len(slots) && count < maxCount; i++ {
+		if slots[i].Timestamp != missingTimestamp {
+			slots[count] = slots[i]
+			count++
+		}
+	}
+
+	if count == 0 {
+		ss.instantSeries = nil
+
+		return
+	}
+
+	ss.instantSeries = slots[:count]
+	ss.labelCursor.snapshot = snapshot
 }
 
 //
