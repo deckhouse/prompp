@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <parallel_hashmap/phmap.h>
 #include <roaring/roaring.hh>
@@ -123,8 +124,8 @@ struct InnerSerie {
 
 // InnerSeries - vector with relabeled result.
 //
-// size          - number of timeseries processed;
-// data          - vector with timeseries;
+// size          - number of samples collected;
+// data          - vector with samples;
 // time_interval - timestamp bounds of the collected samples, invalid while empty;
 class InnerSeries {
   size_t size_{0};
@@ -519,6 +520,10 @@ class PerGoroutineRelabeler {
   Primitives::TimeseriesSemiview timeseries_buf_;
   uint16_t number_of_shards_;
   uint16_t shard_id_;
+  // Number of this shard's series that the read-only pass has handled before the series it could not resolve.
+  // The next relabeling pass continues from that series, so it must get the same hashdex. Each read-only pass sets
+  // the position again, and the relabeling pass clears it.
+  size_t resume_position_{0};
 
  public:
   // PerShardRelabeler constructor.
@@ -541,7 +546,7 @@ class PerGoroutineRelabeler {
                                                                     Primitives::Timestamp def_timestamp) {
     bool result{true};
     size_t samples_count{};
-    fill_inner_series(hashdex, hashdex.begin(), shards_inner_series, [&](auto& item) {
+    const size_t handled_series = fill_inner_series(hashdex, hashdex.begin(), shards_inner_series, [&](auto& item) {
       const auto check_result = cache.check(input_lss, target_lss, timeseries_buf_.label_set(), item.hash());
       switch (check_result.status) {
         case Cache::CheckResult::kNotFound: {
@@ -581,6 +586,7 @@ class PerGoroutineRelabeler {
       return true;
     });
 
+    resume_position_ = result ? 0 : handled_series;
     return result;
   }
 
@@ -596,7 +602,7 @@ class PerGoroutineRelabeler {
                                                          SeriesContainer<RelabeledSeries>& shards_relabeled_series,
                                                          Primitives::Timestamp def_timestamp) {
     size_t samples_count{};
-    fill_inner_series(hashdex, skip_shard_inner_series(hashdex, shards_inner_series[shard_id_].size()), shards_inner_series, [&](auto& item) {
+    fill_inner_series(hashdex, skip_shard_inner_series(hashdex, std::exchange(resume_position_, 0)), shards_inner_series, [&](auto& item) {
       const auto check_result = cache.check(input_lss, target_lss, timeseries_buf_.label_set(), item.hash());
       switch (check_result.status) {
         case Cache::CheckResult::kNotFound: {
@@ -846,7 +852,7 @@ class PerGoroutineRelabeler {
                                                         const Hashdex& hashdex,
                                                         Stats& stats,
                                                         SeriesContainer<InnerSeries>& shards_inner_series) {
-    fill_inner_series(hashdex, skip_shard_inner_series(hashdex, shards_inner_series[shard_id_].size()), shards_inner_series, [&](auto& item) {
+    fill_inner_series(hashdex, skip_shard_inner_series(hashdex, std::exchange(resume_position_, 0)), shards_inner_series, [&](auto& item) {
       const auto previous_size = target_lss.items_count();
       auto ls_id = target_lss.find_or_emplace(timeseries_buf_.label_set(), item.hash());
       shards_inner_series[shard_id_].emplace_back(timeseries_buf_.samples(), ls_id, false);
@@ -866,7 +872,7 @@ class PerGoroutineRelabeler {
                                                                      Stats& stats,
                                                                      SeriesContainer<InnerSeries>& shards_inner_series) {
     bool result = true;
-    fill_inner_series(hashdex, hashdex.begin(), shards_inner_series, [&](auto& item) {
+    const size_t handled_series = fill_inner_series(hashdex, hashdex.begin(), shards_inner_series, [&](auto& item) {
       if (auto ls_id = target_lss.find(timeseries_buf_.label_set(), item.hash()); ls_id.has_value()) {
         shards_inner_series[shard_id_].emplace_back(timeseries_buf_.samples(), *ls_id, false);
 
@@ -882,6 +888,7 @@ class PerGoroutineRelabeler {
       return false;
     });
 
+    resume_position_ = result ? 0 : handled_series;
     return result;
   }
 
@@ -905,8 +912,9 @@ class PerGoroutineRelabeler {
     }
   }
 
+  // fill_inner_series returns the number of this shard's series for which the handler returned true.
   template <hashdex::HashdexInterface Hashdex, class Handler>
-  void fill_inner_series(const Hashdex& hashdex, auto hashdex_it, SeriesContainer<InnerSeries>& shards_inner_series, Handler handler) {
+  size_t fill_inner_series(const Hashdex& hashdex, auto hashdex_it, SeriesContainer<InnerSeries>& shards_inner_series, Handler handler) {
     assert(number_of_shards_ > 0);
 
     const size_t n = std::min(static_cast<size_t>(hashdex.size()), static_cast<size_t>((hashdex.size() * 1.1) / number_of_shards_));
@@ -914,6 +922,7 @@ class PerGoroutineRelabeler {
       shards_inner_series[i].reserve(n);
     }
 
+    size_t handled_series = 0;
     for (; hashdex_it != hashdex.end(); ++hashdex_it) {
       if ((hashdex_it->hash() % number_of_shards_) != shard_id_) {
         continue;
@@ -925,7 +934,10 @@ class PerGoroutineRelabeler {
       if (!handler(*hashdex_it)) {
         break;
       }
+      ++handled_series;
     }
+
+    return handled_series;
   }
 
   static void track_stale_nans(SeriesContainer<InnerSeries>& inner_series, StaleNaNsState& state, Primitives::Timestamp def_timestamp) {
