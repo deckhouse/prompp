@@ -20,3 +20,6 @@ overrides:
   serialize-javascript: ^7.1.3
   svgo: ^2.8.4
   underscore: ^1.13.8
+minimumReleaseAgeExclude:
+  # Renovate security update: sanitize-html@2.18.2
+  - sanitize-html@2.18.2
