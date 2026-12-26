@@ -17,12 +17,9 @@ extern "C" void prompp_series_data_serialization_serialized_data_series_refs(voi
   static_assert(sizeof(Result) == 2 * sizeof(void*) && alignof(Result) == alignof(void*));
   static_assert(offsetof(Result, refs) == 0 && offsetof(Result, size) == sizeof(void*));
 
-  std::visit(
-      [res](auto& serialized_data) {
-        const auto refs = serialized_data.series_refs();
-        new (res) Result{.refs = refs.data(), .size = refs.size()};
-      },
-      *static_cast<const Arguments*>(args)->serialized_data);
+  const auto in = static_cast<const Arguments*>(args);
+  const auto refs = std::visit([](auto& data) { return data.series_refs(); }, *in->serialized_data);
+  new (res) Result{.refs = refs.data(), .size = refs.size()};
 }
 
 extern "C" void prompp_series_data_serialization_serialized_data_iterator_ctor(void* args) {

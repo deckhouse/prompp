@@ -1,9 +1,12 @@
 package cppbridge_test
 
 import (
+	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/stretchr/testify/require"
 
@@ -125,7 +128,7 @@ func (s *HeadSuite) TestSerializedChunkRecoder() {
 	)
 	defer result.SerializedData.Close()
 
-	recoder := cppbridge.NewSerializedChunkRecoder(result.SerializedData, timeInterval)
+	recoder, _ := cppbridge.NewSerializedChunkRecoder(result.SerializedData, timeInterval)
 	defer recoder.Close()
 
 	// Act
@@ -240,7 +243,12 @@ func (s *HeadSuite) TestInstantQuery() {
 		dataStorage.Encode(serie.SeriesID, serie.Timestamp, serie.Value)
 	}
 
-	seriesIDs := []uint32{0, 1, 2, 3}
+	jobs := [...]string{"zero", "one", "two", "three"}
+	seriesIDs := make([]uint32, 0, len(jobs))
+	for _, job := range jobs {
+		seriesIDs = append(seriesIDs, s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", job).Build()).LabelSetID)
+	}
+	snapshot := s.lss.CreateLabelSetSnapshot()
 	targetTimestamp := int64(5)
 	defaultTimestamp := int64(-1)
 	instantSeries := make([]querier.InstantSeries, len(seriesIDs))
@@ -249,15 +257,22 @@ func (s *HeadSuite) TestInstantQuery() {
 	}
 	// Act
 
-	result := dataStorage.InstantQuery(targetTimestamp, seriesIDs, uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))))
+	result := dataStorage.InstantQuery(
+		targetTimestamp, seriesIDs,
+		uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 -- native sample slots.
+	)
+	batch, err := snapshot.SerializeLabelSetsPrefix(seriesIDs, 1<<10)
+	s.Require().NoError(err)
 
 	// Assert
 	require.Equal(s.T(), cppbridge.DataStorageQueryStatusSuccess, result.Status)
 
 	s.Equal(defaultTimestamp, instantSeries[0].Timestamp)
-	s.Equal(series[2].Sample, cppbridge.Sample{Timestamp: instantSeries[1].Timestamp, Value: instantSeries[1].Value})
-	s.Equal(series[5].Sample, cppbridge.Sample{Timestamp: instantSeries[2].Timestamp, Value: instantSeries[2].Value})
-	s.Equal(series[6].Sample, cppbridge.Sample{Timestamp: instantSeries[3].Timestamp, Value: instantSeries[3].Value})
+	s.Equal(cppbridge.Sample{Timestamp: instantSeries[1].Timestamp, Value: instantSeries[1].Value}, series[2].Sample)
+	s.Equal(cppbridge.Sample{Timestamp: instantSeries[2].Timestamp, Value: instantSeries[2].Value}, series[5].Sample)
+	s.Equal(cppbridge.Sample{Timestamp: instantSeries[3].Timestamp, Value: instantSeries[3].Value}, series[6].Sample)
+	s.Equal("zero", labels.FromSerialized(batch.At(0)).Get("job"))
+	s.Equal("three", labels.FromSerialized(batch.At(3)).Get("job"))
 }
 
 func (s *HeadSuite) TestQueryFirstTimestampsWithEmptySeriesIds() {
@@ -285,6 +300,57 @@ func (s *HeadSuite) TestQueryFirstTimestamps() {
 
 	// Assert
 	s.Equal([]int64{2, 5}, timestamps)
+}
+
+func (s *HeadSuite) TestSeriesRefsLabelBatches() {
+	// Arrange
+	largeValue := strings.Repeat("x", 1<<16)
+	shortID := s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", "short").Build()).LabelSetID
+	skippedID := s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", "outside").Build()).LabelSetID
+	longID := s.lss.FindOrEmplace(model.NewLabelSetBuilder().Set("job", largeValue).Build()).LabelSetID
+	s.dataStorage.Encode(shortID, 1, 1)
+	s.dataStorage.Encode(skippedID, 10, 2)
+	s.dataStorage.Encode(longID, 1, 3)
+	snapshot := s.lss.CreateLabelSetSnapshot()
+
+	for _, tc := range []struct {
+		name   string
+		mint   int64
+		ids    []uint32
+		values []string
+	}{
+		{name: "non-numeric order with a gap", mint: 0, ids: []uint32{longID, shortID}, values: []string{largeValue, "short"}},
+		{name: "no chunks in range", mint: 20},
+	} {
+		s.Run(tc.name, func() {
+			// Act
+			result := s.dataStorage.Query(cppbridge.DataStorageQuery{
+				StartTimestampMs: tc.mint,
+				EndTimestampMs:   tc.mint + 2,
+				LabelSetIDs:      []uint32{longID, skippedID, shortID},
+			})
+			s.Require().Equal(cppbridge.DataStorageQueryStatusSuccess, result.Status)
+			defer result.SerializedData.Close()
+
+			refs := result.SerializedData.SeriesRefs()
+			runtime.GC()
+			runtime.GC()
+
+			// Assert
+			s.Require().Equal(len(tc.ids), refs.Len())
+			for i := range refs.Len() {
+				ref := refs.At(i)
+				s.Equal(tc.ids[i], ref.SeriesID)
+
+				ref.SeriesID = skippedID
+				s.NotEqual(ref, refs.At(i))
+				batch, err := refs.SerializeLabelSetsPrefix(snapshot, i, refs.Len(), 16<<10)
+				s.Require().NoError(err)
+				s.Require().Equal(1, batch.Len())
+				s.Equal(tc.values[i], labels.FromSerialized(batch.At(0)).Get("job"))
+			}
+		})
+	}
 }
 
 func (s *HeadSuite) TestQueryFirstTimestampsInFinalizedChunk() {

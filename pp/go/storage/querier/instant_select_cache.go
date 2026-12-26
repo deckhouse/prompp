@@ -21,7 +21,7 @@ const (
 	instantSelectCacheEntries = 128
 	// instantSelectCacheBytes limits the accounted matcher keys, rows and owned labels in a phase.
 	instantSelectCacheBytes = 1 << 20
-	// instantSelectCancelMask polls cancellation every 256 scanned rows, including rows without a sample.
+	// instantSelectCancelMask polls cancellation every 256 rows while their labels are materialized.
 	instantSelectCancelMask = (1 << 8) - 1
 	// instantSelectRowBytes accounts for each row in the cache's compact result slice.
 	instantSelectRowBytes = int(unsafe.Sizeof(cachedInstantSeries{}))
@@ -180,6 +180,9 @@ func (k instantSelectKey) bytes() int {
 type instantSelectWindow struct {
 	mint, maxt int64
 	sortSeries bool
+	// maxSeries caps the populated rows kept per shard; zero means no cap.
+	// Cacheable selections never set it, see [cacheableInstantSelect].
+	maxSeries int
 }
 
 //
@@ -244,14 +247,16 @@ func (l *instantSelectLoad) appendShardRows(
 			return nil, false
 		}
 
-		series := &set.instantSeries[i]
-		if series.Timestamp == set.valueNotFoundTimestampValue {
-			continue
+		// Keep the prepared labels on the original row so that a budget rejection does not decode them again.
+		// A label error stays in the set, and the uncached read reports it.
+		if i >= set.preparedUntil && !set.materializeLabels(i) {
+			// Waiters must not repeat a read that fails.
+			l.rejected = true
+
+			return nil, false
 		}
 
-		// Keep the prepared labels on the original row so that a budget rejection does not decode them again.
-		series.LabelSet = labels.NewLabelsWithLSS(set.labelSetSnapshot, series.SeriesID)
-		set.preparedUntil = i + 1
+		series := &set.instantSeries[i]
 		if !l.reserve(instantSelectOwnedLabelBytes(series.LabelSet)) {
 			return nil, false
 		}
@@ -336,26 +341,18 @@ func (l *instantSelectLoad) measureRows(
 			return 0, 0, false
 		}
 
-		before := count
-		for i := range shardSet.instantSeries {
-			if (i+1)&instantSelectCancelMask == 0 && ctx.Err() != nil {
-				return 0, 0, false
-			}
-
-			if shardSet.instantSeries[i].Timestamp == shardSet.valueNotFoundTimestampValue {
-				continue
-			}
-
-			count++
-			if count > rowLimit {
-				l.rejected = true
-				return 0, 0, false
-			}
+		// The shard read has already compacted the set to its populated rows.
+		if len(shardSet.instantSeries) == 0 {
+			continue
 		}
 
-		if count != before {
-			populatedShards++
+		count += len(shardSet.instantSeries)
+		if count > rowLimit {
+			l.rejected = true
+			return 0, 0, false
 		}
+
+		populatedShards++
 	}
 
 	return count, populatedShards, true
@@ -444,9 +441,9 @@ func (*cachedInstantSeriesSet) Warnings() annotations.Annotations {
 // cacheableInstantSelect excludes hints not supported by a simple instant vector selection.
 func cacheableInstantSelect(h *storage.SelectHints) bool {
 	// This size check identifies the packed stringlabels representation, selected by
-	// !slicelabels && !dedupelabels. In that build, [labels.NewLabelsWithLSS] serializes
-	// into a Go-owned buffer. The cache can retain it after the LSS snapshot is released
-	// without another copy, and its byte budget assumes that packed encoding.
+	// !slicelabels && !dedupelabels. In that build, [labels.FromSerialized] aliases a Go-owned
+	// label batch. The cache retains every row of a batch, so it can keep the batch after the
+	// LSS snapshot is released without another copy, and its byte budget assumes that packed encoding.
 	if labels.LabelsStructSize != uint8(unsafe.Sizeof("")) {
 		return false
 	}

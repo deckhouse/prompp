@@ -14,13 +14,14 @@ type mergeShardSeriesSet struct {
 	result     sampleQueryResult
 	heap       seriesSetHeap
 	currentSet storage.SeriesSet
+	err        error
 }
 
 // NewMergeShardSeriesSet returns a implementation of [storage.SeriesSet]
 // that merges only many local SeriesSets together.
 // The implementation assumes only our shard-local sets are passed in:
 //   - always no nil sets;
-//   - always no Err()/Warnings() - because shards should not have any errors and warnings;
+//   - no warnings;
 //   - always sorted output sets;
 //   - always no identical label sets across shards.
 func NewMergeShardSeriesSet(sets []storage.SeriesSet) storage.SeriesSet {
@@ -32,9 +33,10 @@ func NewMergeShardSeriesSet(sets []storage.SeriesSet) storage.SeriesSet {
 		heap: make(seriesSetHeap, 0, len(sets)),
 	}
 	for _, set := range sets {
-		// shard series don't have errors and not nil, so we can safely call Next
 		if set.Next() {
 			heap.Push(&s.heap, set)
+		} else if err := set.Err(); err != nil {
+			return storage.ErrSeriesSet(err)
 		}
 	}
 
@@ -60,17 +62,25 @@ func (s *mergeShardSeriesSet) At() storage.Series {
 	return s.currentSet.At()
 }
 
-// Err returns the error of the current [SeriesSet], implement [storage.SeriesSet] interface.
-// Always returns nil, because shards should not have any errors.
-func (*mergeShardSeriesSet) Err() error {
-	return nil
+// Err returns the shard error that stopped the merge, if any.
+func (s *mergeShardSeriesSet) Err() error {
+	return s.err
 }
 
 // Next advances the iterator by one and returns false if there are no more values,
 // implement [storage.SeriesSet] interface.
 func (s *mergeShardSeriesSet) Next() bool {
-	if s.currentSet != nil && s.currentSet.Next() {
-		heap.Push(&s.heap, s.currentSet)
+	if s.err != nil {
+		return false
+	}
+
+	if s.currentSet != nil {
+		if s.currentSet.Next() {
+			heap.Push(&s.heap, s.currentSet)
+		} else if err := s.currentSet.Err(); err != nil {
+			s.err = err
+			return false
+		}
 	}
 
 	if len(s.heap) == 0 {
@@ -150,7 +160,7 @@ type concatShardSeriesSet struct {
 // that concatenates many local SeriesSets without ordering them by labels.
 // The implementation assumes only our shard-local sets are passed in:
 //   - always no nil sets;
-//   - always no Err()/Warnings() - because shards should not have any errors and warnings;
+//   - no warnings;
 //   - always no identical label sets across shards.
 //
 // The sets slice is copied, so a pooled buffer can be returned right after the call.
@@ -171,18 +181,26 @@ func (s *concatShardSeriesSet) At() storage.Series {
 	return s.currentSet.At()
 }
 
-// Err returns the error of the current [SeriesSet], implement [storage.SeriesSet] interface.
-// Always returns nil, because shards should not have any errors.
-func (*concatShardSeriesSet) Err() error {
-	return nil
+// Err returns the shard error that stopped iteration, if any.
+func (s *concatShardSeriesSet) Err() error {
+	if s.currentSet == nil {
+		return nil
+	}
+
+	return s.currentSet.Err()
 }
 
 // Next advances the iterator by one and returns false if there are no more values,
 // implement [storage.SeriesSet] interface.
 func (s *concatShardSeriesSet) Next() bool {
 	for {
-		if s.currentSet != nil && s.currentSet.Next() {
-			return true
+		if s.currentSet != nil {
+			if s.currentSet.Next() {
+				return true
+			}
+			if s.currentSet.Err() != nil {
+				return false
+			}
 		}
 
 		if len(s.sets) == 0 {
@@ -222,13 +240,14 @@ type mergeShardChunkSeriesSet struct {
 	result     chunkQueryResult
 	heap       chunkSeriesSetHeap
 	currentSet storage.ChunkSeriesSet
+	err        error
 }
 
 // NewMergeShardChunkSeriesSet returns a implementation of [storage.ChunkSeriesSet]
 // that merges only many local ChunkSeriesSet together.
 // The implementation assumes only our shard-local sets are passed in:
 //   - always no nil sets;
-//   - always no Err()/Warnings() - because shards should not have any errors and warnings;
+//   - no warnings;
 //   - always sorted output sets;
 //   - always no identical label sets across shards.
 func NewMergeShardChunkSeriesSet(sets []storage.ChunkSeriesSet) storage.ChunkSeriesSet {
@@ -240,9 +259,10 @@ func NewMergeShardChunkSeriesSet(sets []storage.ChunkSeriesSet) storage.ChunkSer
 		heap: make(chunkSeriesSetHeap, 0, len(sets)),
 	}
 	for _, set := range sets {
-		// shard series don't have errors and not nil, so we can safely call Next
 		if set.Next() {
 			heap.Push(&s.heap, set)
+		} else if err := set.Err(); err != nil {
+			return storage.ErrChunkSeriesSet(err)
 		}
 	}
 
@@ -258,17 +278,25 @@ func (s *mergeShardChunkSeriesSet) At() storage.ChunkSeries {
 	return s.currentSet.At()
 }
 
-// Err returns the error of the current [ChunkSeries], implement [storage.ChunkSeriesSet] interface.
-// Always returns nil, because shards should not have any errors.
-func (*mergeShardChunkSeriesSet) Err() error {
-	return nil
+// Err returns the shard error that stopped the merge, if any.
+func (s *mergeShardChunkSeriesSet) Err() error {
+	return s.err
 }
 
 // Next advances the iterator by one and returns false if there are no more values,
 // implement [storage.ChunkSeriesSet] interface.
 func (s *mergeShardChunkSeriesSet) Next() bool {
-	if s.currentSet != nil && s.currentSet.Next() {
-		heap.Push(&s.heap, s.currentSet)
+	if s.err != nil {
+		return false
+	}
+
+	if s.currentSet != nil {
+		if s.currentSet.Next() {
+			heap.Push(&s.heap, s.currentSet)
+		} else if err := s.currentSet.Err(); err != nil {
+			s.err = err
+			return false
+		}
 	}
 
 	if len(s.heap) == 0 {
