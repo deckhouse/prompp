@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.8.22 / 2026-12-27
+
+### Features
+1. **`prompptool head-log` prints the head catalog.** The new subcommand lists the heads of `head.log` with their creation time, status and corruption mark; `-t` adds totals by status, `-d` includes deleted heads and `-r` prints the raw records. The file is opened read-only, so the command is safe next to a running server (#636).
+2. **Block files can be marked cold to lower the container working set.** With `PROMPP_FEATURES=enable_madvise_cold[=interval]` (default `1m`, minimum `10s`), Prom++ periodically calls `madvise(MADV_COLD)` on the mapped index and chunk files of blocks. The pages stay in the page cache and readahead keeps working, but they no longer count in `container_memory_working_set_bytes`. It needs Linux 5.4 or newer; on an older kernel one warning is logged and nothing starts. Without the feature option nothing changes (#641).
+
+### Fixes
+1. **Relabeling no longer loses or duplicates series of a request.** The second relabeling pass could start from the wrong series. A remote write request with several samples in one time series could then silently lose the first new series of a shard, with a success response to the sender. A scrape with dropped series or with target labels on a head with several shards could write duplicate samples to the WAL and inflate `scrape_samples_post_metric_relabeling` and the sample limit count (#647).
+2. **Series with duplicate label names are rejected.** Remote Write requests and Prometheus and OpenMetrics scrape responses that repeat a label name, including a second `__name__` and duplicates with an empty value, now fail with an error instead of being stored (#611).
+3. **Remote write counts failed and retried samples as upstream Prometheus does.** `prometheus_remote_storage_samples_failed_total` now counts only samples that are dropped after a non-recoverable answer (4xx except 429, 3xx) and no longer grows on recoverable errors; those are counted in `prometheus_remote_storage_samples_retried_total`. Delivered messages are no longer counted again in `bytes_total` and `samples_retried_total` on each retry. An alert on `samples_failed_total` stops firing during a receiver outage with 5xx answers and starts firing on rejected data (#637).
+4. **Head queries release native memory when the querier closes.** The buffers of a query and of a streamed remote read are freed at `Close` instead of at a later garbage collection, and an iterator that is used after `Close` stops instead of reading freed memory (#614).
+5. **Dependency security updates.** Updated the web UI package `sanitize-html` to 2.18.2 (GHSA-8g6g-w2rq-xcmc) and its dependency `domutils` to 4.1.2 (GHSA-pvqx-4ghw-x6gp, GHSA-67qx-9g9r-35qr); the production npm audit reports no known vulnerabilities. `github.com/grpc-ecosystem/grpc-gateway` v1 is no longer a direct dependency (GHSA-6gx8-r37x-4vw8, #645), and `golang.org/x/net` is updated to v0.64.0 in the `remote_storage` example and the block converter tool (GO-2026-7052, GO-2026-7051, #644). The two AWS S3 Crypto SDK advisories (GO-2022-0646 and GO-2022-0635) remain covered by the existing VEX exclusions because the affected package is absent from the shipped binaries.
+
+### Performance
+1. **Head queries build series labels in batches.** Labels of range, instant and chunk queries are serialized in batches of up to 64 series and 16 KiB instead of one call and one buffer for each series, and the references of a shard's series are fetched in one call. In the benchmarks of the pull requests, a full `/api/v1/series` request made about 90% fewer Go allocations, and sorted iteration over sparse range results used 42% less CPU. `/api/v1/series` with `limit` builds labels only for the series it returns. A failure of label serialization or of an instant read of the head is now returned as a query error (#629, #633).
+2. **Compaction of persisted blocks uses less CPU.** Vertical merges skip heap updates for consecutive non-overlapping chunks and reuse their iterators, and the index writer builds postings in batches twice as large: about 8% less CPU for a full compaction of three 6-hour blocks, for about 12 MiB more peak Go heap. The on-disk format is unchanged (#620, #623).
+
 ## v0.8.21 / 2026-12-19
 
 ### Features
