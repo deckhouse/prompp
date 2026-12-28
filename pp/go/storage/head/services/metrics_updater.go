@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"sync/atomic"
 
@@ -109,15 +108,17 @@ func NewMetricsUpdater[
 	}
 }
 
-// Execute registers the active shard collector until ctx is canceled or the timer stops.
+// Execute samples head metrics until ctx is canceled or the timer stops.
+// A registration failure is logged without stopping collection.
 //
 //revive:disable-next-line:confusing-naming // other type of Service.
 func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) Execute(ctx context.Context) error {
 	if s.registerer != nil {
 		if err := s.registerer.Register(s); err != nil {
-			return fmt.Errorf("register active shard metrics: %w", err)
+			logger.Warnf("Failed to register active shard metrics: %v", err)
+		} else {
+			defer s.registerer.Unregister(s)
 		}
-		defer s.registerer.Unregister(s)
 	}
 
 	logger.Infof("The MetricsUpdater is running.")
@@ -159,7 +160,7 @@ func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) Collect(ch
 	}
 }
 
-// collect periodically samples the active shard gauges and the series count and memory of heads.
+// collect samples the active shard gauges and the series count and memory of heads.
 func (s *MetricsUpdater[TTask, TShard, TGoShard, THead, THeadStatus]) collect(ctx context.Context) {
 	ahead := s.proxyHead.Get()
 	s.collectShardGauges(ahead)

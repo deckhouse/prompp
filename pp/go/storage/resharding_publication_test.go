@@ -184,9 +184,8 @@ func TestReshardingShardMetrics(t *testing.T) {
 			querier.QueryHeadStatus,
 			s.registry,
 		)
-		var registerErr prometheus.AlreadyRegisteredError
-		require.ErrorAs(t, duplicate.Execute(metricsCtx), &registerErr)
-		require.Same(t, updater, registerErr.ExistingCollector)
+		require.NoError(t, duplicate.Execute(metricsCtx))
+		requireReshardingShardGauges(t, s.registry, old.ID(), wideIDs)
 
 		// After publication, a scrape returns the last sample until the next tick.
 		s.rotate(narrowShards)

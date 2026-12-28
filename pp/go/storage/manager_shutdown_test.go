@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -22,22 +23,41 @@ import (
 
 func TestManagerShutdownAfterServiceError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		registry := prometheus.NewRegistry()
-		allowRegistration := make(chan struct{})
-		manager, readyChan, _ := newShutdownTestManager(t, metricsGateRegisterer{registry, allowRegistration})
-		existing := services.NewMetricsUpdater(manager.Proxy(), nil, querier.QueryHeadStatus, registry)
-		registry.MustRegister(existing)
+		manager, readyChan, _ := newShutdownTestManager(t, nil)
+		failed := make(chan struct{})
+		serviceErr := errors.New("service failed")
+		manager.g.Add(func() error {
+			<-failed
+
+			return serviceErr
+		}, func(error) {})
 
 		runErr := make(chan error, 1)
 		go func() { runErr <- manager.Run() }()
 		<-readyChan
-		synctest.Wait()
-		close(allowRegistration)
-
-		var conflict prometheus.AlreadyRegisteredError
-		require.ErrorAs(t, <-runErr, &conflict)
-		require.Same(t, existing, conflict.ExistingCollector)
+		close(failed)
+		require.ErrorIs(t, <-runErr, serviceErr)
 		require.NoError(t, manager.Shutdown(t.Context()))
+	})
+}
+
+func TestManagerContinuesAfterMetricsRegistrationConflict(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		registry := prometheus.NewRegistry()
+		manager, readyChan, _ := newShutdownTestManager(t, registry)
+		existing := services.NewMetricsUpdater(manager.Proxy(), nil, querier.QueryHeadStatus, nil)
+		registry.MustRegister(existing)
+
+		runErr := make(chan error, 1)
+		go func() { runErr <- manager.Run() }()
+		t.Cleanup(func() {
+			require.NoError(t, manager.Shutdown(context.WithoutCancel(t.Context())))
+			require.NoError(t, <-runErr)
+		})
+		<-readyChan
+		synctest.Wait()
+
+		require.Empty(t, runErr, "a collector registration conflict must not stop the manager")
 	})
 }
 
@@ -150,18 +170,4 @@ func newShutdownTestManager(
 	)
 	require.NoError(t, err)
 	return manager, notifier.ReadyChan(), journal
-}
-
-// metricsGateRegisterer delays the service collector until the manager has announced readiness.
-type metricsGateRegisterer struct {
-	prometheus.Registerer
-	allow <-chan struct{}
-}
-
-// Register delegates registration, blocking only the collector owned by a running service.
-func (r metricsGateRegisterer) Register(c prometheus.Collector) error {
-	if _, ok := c.(interface{ Execute(context.Context) error }); ok {
-		<-r.allow
-	}
-	return r.Registerer.Register(c)
 }
