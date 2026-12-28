@@ -3,7 +3,6 @@ package storage
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -185,7 +184,7 @@ func (b *Builder) CreatedAt(headID string) (time.Time, error) {
 // PrepareRotation creates a head and its WAL without exposing it in the catalog.
 // The caller must register the candidate before publishing it, or discard it if publication is abandoned.
 // Discard may be repeated but returns an error without touching the head after successful registration.
-// A crash before registration can leave a WAL directory, but startup does not replay uncatalogued heads.
+// A durable preparation marker lets startup reclaim the WAL if preparation is interrupted.
 func (b *Builder) PrepareRotation(generation uint64, numberOfShards uint16) (*PreparedRotation, error) {
 	headRecord, err := b.catalog.Prepare(numberOfShards)
 	if err != nil {
@@ -193,9 +192,8 @@ func (b *Builder) PrepareRotation(generation uint64, numberOfShards uint16) (*Pr
 	}
 
 	id := headRecord.ID()
-	headDir := filepath.Join(b.dataDir, id)
-	//revive:disable-next-line:add-constant // this is already a constant
-	if err := os.Mkdir(headDir, 0o777); err != nil { //nolint:gosec // need this permissions
+	dir, err := newPreparedHeadDir(b.dataDir, id)
+	if err != nil {
 		return nil, err
 	}
 
@@ -203,7 +201,7 @@ func (b *Builder) PrepareRotation(generation uint64, numberOfShards uint16) (*Pr
 	swn := writer.NewSegmentWriteNotifier(numberOfShards, headRecord.SetLastAppendedSegmentID)
 
 	for shardID := range numberOfShards {
-		s, err := b.createShardOnDisk(headDir, swn, headRecord, shardID)
+		s, err := b.createShardOnDisk(dir.path, swn, headRecord, shardID)
 		if err != nil {
 			for _, built := range shards[:shardID] {
 				if closeErr := built.Close(); closeErr != nil {
@@ -211,7 +209,7 @@ func (b *Builder) PrepareRotation(generation uint64, numberOfShards uint16) (*Pr
 				}
 			}
 
-			return nil, errors.Join(err, os.RemoveAll(headDir))
+			return nil, errors.Join(err, dir.discard())
 		}
 
 		shards[shardID] = s
@@ -220,7 +218,7 @@ func (b *Builder) PrepareRotation(generation uint64, numberOfShards uint16) (*Pr
 	return &PreparedRotation{
 		builder: b,
 		record:  headRecord,
-		dir:     headDir,
+		dir:     dir,
 		head: head.NewHead(
 			id,
 			shards,
@@ -305,7 +303,7 @@ type PreparedRotation struct {
 	builder      *Builder
 	head         *Head
 	record       *catalog.Record
-	dir          string
+	dir          preparedHeadDir
 	mtx          sync.Mutex
 	isRegistered bool
 	isDiscarded  bool
@@ -323,7 +321,7 @@ func (p *PreparedRotation) Discard() error {
 
 	if !p.isDiscarded {
 		p.isDiscarded = true
-		p.discardErr = errors.Join(p.head.Close(), os.RemoveAll(p.dir))
+		p.discardErr = errors.Join(p.head.Close(), p.dir.discard())
 	}
 
 	return p.discardErr
@@ -334,7 +332,7 @@ func (p *PreparedRotation) Head() *Head {
 	return p.head
 }
 
-// Register transfers ownership once the catalog has durably recorded the candidate.
+// Register durably records the candidate and retires its preparation marker before transferring ownership.
 func (p *PreparedRotation) Register() error {
 	p.mtx.Lock()
 	defer p.mtx.Unlock()
@@ -349,6 +347,15 @@ func (p *PreparedRotation) Register() error {
 
 	if err := p.builder.catalog.Register(p.record); err != nil {
 		return err
+	}
+
+	if err := p.dir.retireMarker(); err != nil {
+		// The catalog can recover the head, but this process must not publish it
+		// while its cleanup marker may still exist.
+		p.isDiscarded = true
+		p.discardErr = p.head.Close()
+
+		return fmt.Errorf("retire preparation marker for head %s: %w", p.head.ID(), err)
 	}
 
 	p.isRegistered = true

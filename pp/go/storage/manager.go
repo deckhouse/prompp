@@ -151,6 +151,10 @@ func NewManager(
 		return nil, fmt.Errorf("%s is not directory", o.DataDir)
 	}
 
+	if reclaimErr := reclaimPreparedHeads(dataDir, hcatalog); reclaimErr != nil {
+		return nil, fmt.Errorf("reclaim prepared heads: %w", reclaimErr)
+	}
+
 	unloadDataStorageInterval := DefaultUnloadDataStorageInterval
 
 	builder := NewBuilder(hcatalog, o.DataDir, o.MaxSegmentSize, r, unloadDataStorageInterval)

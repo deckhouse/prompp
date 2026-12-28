@@ -286,6 +286,7 @@ func (s *V3FileTestSuite) TestV3Catalog_RestoresLostInitialRecord() {
 				if !scenario.keep {
 					_, getErr := c.Get(scenario.id.String())
 					s.Require().Error(getErr)
+					s.Equal(scenario.pending, c.HasHeadRecord(scenario.id.String()))
 					s.Len(c.List(nil, nil), 1)
 					s.Require().NoError(fl.Close())
 					fl, err = NewFileLog(path, target)

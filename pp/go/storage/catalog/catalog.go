@@ -241,6 +241,14 @@ func (c *Catalog) Get(id string) (*Record, error) {
 	return r, nil
 }
 
+// HasHeadRecord reports whether id is cataloged, including heads awaiting metadata recovery.
+func (c *Catalog) HasHeadRecord(id string) bool {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+
+	return c.records[id] != nil || c.pendingRecords[id] != nil
+}
+
 // List returns slice of records with filter and sort.
 func (c *Catalog) List(filterFn func(record *Record) bool, sortLess func(lhs, rhs *Record) bool) []*Record {
 	records := c.listWithFilter(filterFn)
