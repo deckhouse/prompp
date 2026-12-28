@@ -64,9 +64,10 @@ type RotationRequest struct {
 	Target      uint16
 	Reason      string
 
-	// ProbeBefore is an optional exclusive probe cutoff, strictly earlier than PublishBefore.
+	// ProbeBefore is an optional exclusive cutoff for starting probe registration, before PublishBefore.
 	ProbeBefore time.Time
-	// PublishBefore is the exclusive publication cutoff, inherited by a live return. Zero imposes no request cutoff.
+	// PublishBefore is the exclusive cutoff for starting registration, inherited by a live return.
+	// Zero imposes no request cutoff. After durable registration, the swap proceeds even if the cutoff passes.
 	PublishBefore time.Time
 }
 

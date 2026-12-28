@@ -25,6 +25,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services/mock"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/ready"
+	"github.com/prometheus/prometheus/pp/go/util/locker"
 )
 
 const (
@@ -75,13 +76,112 @@ func (s *RotationRequestsSuite) TestAppliedReceiptSurvivesCleanupFailure() {
 	})
 }
 
+func (s *RotationRequestsSuite) TestRegistrationFailureDiscardsCandidateAndReleasesKeeper() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		f := newRotationFixture(t)
+		old := f.manager.proxy.Get()
+		writeErr := errors.New("catalog write failed")
+		f.journal.beforeWrite = func() error { return writeErr }
+		f.start()
+
+		result := <-f.submit(t.Context(), f.request())
+		candidate := <-f.prepared
+
+		require.ErrorIs(t, result.Err, writeErr)
+		require.False(t, result.Applied)
+		require.Same(t, old, f.manager.proxy.Get())
+		require.Empty(t, f.manager.proxy.Heads())
+		require.NoDirExists(t, filepath.Join(f.dir, candidate))
+		require.Len(t, f.catalog.List(nil, nil), 1)
+		slots, err := f.manager.proxy.ReserveRotation()
+		require.NoError(t, err, "both keeper slots must be reusable")
+		f.manager.proxy.ReleaseRotation(slots)
+	})
+}
+
+func (s *RotationRequestsSuite) TestClosedContainerPreservesRegisteredCandidateForRecovery() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		f := newRotationFixture(t)
+		old := f.manager.proxy.Get()
+		started, release := f.journal.blockNextWrite()
+		defer release()
+		f.start()
+		completion := f.submit(t.Context(), f.request())
+		<-started
+		candidate := <-f.prepared
+
+		// Exercise a closed container independently of the coordinated Manager shutdown.
+		require.NoError(t, f.closeProxy())
+		release()
+		result := <-completion
+
+		require.ErrorIs(t, result.Err, locker.ErrSemaphoreClosed)
+		require.False(t, result.Applied)
+		require.Same(t, old, f.manager.proxy.Get())
+		require.Empty(t, f.manager.proxy.Heads())
+		record, err := f.catalog.Get(candidate)
+		require.NoError(t, err)
+		require.Equal(t, catalog.StatusNew, record.Status())
+		require.DirExists(t, filepath.Join(f.dir, candidate))
+		require.Zero(t, record.ReferenceCount(), "the unpublished candidate must be closed")
+		slots, err := f.manager.proxy.ReserveRotation()
+		require.NoError(t, err)
+		f.manager.proxy.ReleaseRotation(slots)
+	})
+}
+
+func (s *RotationRequestsSuite) TestPinAndCancellationDuringRegistrationDoNotVetoSwap() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		f := newRotationFixture(t)
+		started, release := f.journal.blockNextWrite()
+		defer release()
+		f.start()
+		old := f.manager.proxy.Get()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		request := f.request()
+		request.PublishBefore = f.clock.Now().Add(time.Second)
+		completion := f.submit(ctx, request)
+		<-started
+
+		cancel()
+		f.clock.Advance(time.Second)
+		synctest.Wait()
+		require.Empty(t, completion)
+		require.Same(t, old, f.manager.proxy.Get())
+
+		pinStarted, pinRead := make(chan struct{}), make(chan *Head, 1)
+		go func() {
+			close(pinStarted)
+			var seen *Head
+			f.manager.rotationRequests.Reconfigure(rotationTestTarget, func() uint16 {
+				seen = f.manager.proxy.Get()
+				return seen.NumberOfShards()
+			})
+			pinRead <- seen
+		}()
+		<-pinStarted
+
+		release()
+		result := <-completion
+		seenByReload := <-pinRead
+		require.NoError(t, result.Err)
+		require.True(t, result.Applied)
+		require.Equal(t, result.Actual, f.source())
+		require.Same(t, f.manager.proxy.Get(), seenByReload)
+		require.Equal(t, uint16(rotationTestTarget), f.manager.ShardingState().PinnedShards)
+		require.Equal(t, []*Head{old}, f.manager.proxy.Heads())
+	})
+}
+
 func (s *RotationRequestsSuite) TestCancellationBeforePublicationDiscardsCandidate() {
 	synctest.Test(s.T(), func(t *testing.T) {
 		// Arrange
 		f := newRotationFixture(t)
 		f.start()
 		old := f.manager.proxy.Get()
-		release := f.holdAppend()
+		release := f.holdPreparation()
+		defer release()
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		completion := f.submit(ctx, f.request())
@@ -90,8 +190,8 @@ func (s *RotationRequestsSuite) TestCancellationBeforePublicationDiscardsCandida
 
 		// Act
 		cancel()
-		result := <-completion
 		release()
+		result := <-completion
 
 		// Assert
 		check := require.New(t)
@@ -114,7 +214,8 @@ func (s *RotationRequestsSuite) TestEarlierPeriodicDeadlineRejectsCandidateAtPub
 		f := newRotationFixture(t)
 		f.start()
 		old := f.source()
-		release := f.holdAppend()
+		release := f.holdPreparation()
+		defer release()
 		request := f.request()
 		request.ProbeBefore = f.clock.Now().Add(time.Minute)
 		request.PublishBefore = f.clock.Now().Add(2 * time.Minute)
@@ -297,9 +398,9 @@ func (s *RotationRequestsSuite) TestLateReturnAdmissionCannotReplayAfterResource
 	})
 }
 
-func (s *RotationRequestsSuite) TestLateReturnCutoffDuringAppendDiscardsCandidate() {
+func (s *RotationRequestsSuite) TestLateReturnCutoffBeforeRegistrationDiscardsCandidate() {
 	synctest.Test(s.T(), func(t *testing.T) {
-		// Arrange: an admitted append blocks publication, not candidate preparation.
+		// Arrange: pause after building the candidate, before durable registration.
 		f := newRotationFixture(t)
 		f.start()
 		check := require.New(t)
@@ -310,7 +411,8 @@ func (s *RotationRequestsSuite) TestLateReturnCutoffDuringAppendDiscardsCandidat
 		requests := f.manager.rotationRequests
 		requests.ReleaseReturn(probe.Return)
 		f.clock.Advance(rotationTestMinInterval)
-		release := f.holdAppend()
+		release := f.holdPreparation()
+		defer release()
 		request := services.RotationRequest{
 			Source: probe.Actual, Target: rotationTestSeed, PolicyEpoch: requests.PolicyEpoch(),
 			PublishBefore: f.clock.Now().Add(time.Second),
@@ -366,7 +468,8 @@ func (s *RotationRequestsSuite) TestManualReloadSupersedesCandidateAtPublication
 		check := require.New(t)
 		f.start()
 		old := f.manager.proxy.Get()
-		release := f.holdAppend()
+		release := f.holdPreparation()
+		defer release()
 		completion := f.submit(t.Context(), f.request())
 		synctest.Wait()
 		candidate := <-f.prepared
@@ -397,7 +500,8 @@ func (s *RotationRequestsSuite) TestPinABAInvalidatesOlderEpoch() {
 		// Arrange
 		f := newRotationFixture(t)
 		f.start()
-		release := f.holdAppend()
+		release := f.holdPreparation()
+		defer release()
 		completion := f.submit(t.Context(), f.request())
 		synctest.Wait()
 		candidate := <-f.prepared
@@ -484,7 +588,8 @@ func (s *RotationRequestsSuite) TestPublicationAcknowledgesActualAndTimerKeepsTa
 		check := require.New(t)
 		f.start()
 		old := f.manager.proxy.Get()
-		release := f.holdAppend()
+		release := f.holdPreparation()
+		defer release()
 		request := f.request()
 		completion := f.submit(t.Context(), request)
 		synctest.Wait()
@@ -639,13 +744,16 @@ func (s *RotationRequestsSuite) TestReshardIntervalStartsAtSwap() {
 		check.ErrorIs(tooEarly.Err, services.ErrRotationInterval)
 		check.Empty(f.prepared)
 
-		// Act: the boundary admits a probe, but publication waits for append admission.
+		// Act: durable registration completes, but the swap still waits for the admitted append.
 		f.clock.Advance(time.Nanosecond)
 		release := f.holdAppend()
+		defer release()
 		completion := f.submit(t.Context(), request)
 		synctest.Wait()
 		check.NotEmpty(f.prepared)
-		check.Zero(requests.ReshardStatus().Publications)
+		check.Empty(completion)
+		check.Equal(request.Source, f.source())
+		check.Len(f.catalog.List(nil, nil), 2)
 		f.clock.Advance(rotationTestMinInterval)
 		release()
 		result := <-completion
@@ -898,12 +1006,15 @@ type rotationFixture struct {
 	t                 *testing.T
 	ctx               context.Context
 	stop              context.CancelFunc
+	closeProxy        func() error
 	catalog           *catalog.Catalog
+	journal           *rotationTestJournal
 	manager           *Manager
 	informer          *mock.HeadInformerMock
 	registry          *prometheus.Registry
 	dir               string
 	prepared          chan string
+	prepareGate       <-chan struct{}
 	timer             chan struct{}
 	capacity          services.RotationCapacity
 	clock             *clockwork.FakeClock
@@ -929,9 +1040,10 @@ func newRotationFixtureInDir(t *testing.T, dir string) *rotationFixture {
 // newRotationFixtureWithKeeper sets the retention envelope for native rotation scenarios.
 func newRotationFixtureWithKeeper(t *testing.T, dir string, capacity int) *rotationFixture {
 	t.Helper()
-	journal, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
+	fileLog, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, journal.Close()) })
+	t.Cleanup(func() { require.NoError(t, fileLog.Close()) })
+	journal := &rotationTestJournal{Log: fileLog}
 	registry := prometheus.NewRegistry()
 	clock := clockwork.NewFakeClockAt(time.Unix(1000, 0))
 	ctlg, err := catalog.New(
@@ -952,14 +1064,16 @@ func newRotationFixtureWithKeeper(t *testing.T, dir string, capacity int) *rotat
 		keeper.NewKeeper[Head](capacity, NewTriggerNotifier()),
 		services.CFSViaRange[*shard.Shard, *Head],
 	)
-	t.Cleanup(func() { require.NoError(t, proxy.Close()) })
+	closeProxy := sync.OnceValue(proxy.Close)
+	t.Cleanup(func() { require.NoError(t, closeProxy()) })
 	cfg := NewConfig(rotationTestSeed)
 	manager := &Manager{cfg: cfg, proxy: proxy, builder: builder}
 	ctx, stop := context.WithCancel(t.Context())
 	t.Cleanup(stop)
 
 	f := &rotationFixture{
-		t: t, ctx: ctx, stop: stop, catalog: ctlg, manager: manager, registry: registry, dir: dir,
+		t: t, ctx: ctx, stop: stop, catalog: ctlg, journal: journal, manager: manager, registry: registry, dir: dir,
+		closeProxy: closeProxy,
 		informer: &mock.HeadInformerMock{
 			CreatedAtFunc: info.CreatedAt, SetActiveStatusFunc: info.SetActiveStatus,
 			SetRotatedStatusFunc: info.SetRotatedStatus,
@@ -999,6 +1113,45 @@ func (f *rotationFixture) applyPin(shards uint16) {
 	require.NoError(f.t, err)
 
 	require.NoError(f.t, f.manager.ApplyConfig(cfg))
+}
+
+// holdPreparation pauses a detached candidate before the owner's final veto checks.
+func (f *rotationFixture) holdPreparation() func() {
+	gate := make(chan struct{})
+	f.prepareGate = gate
+
+	return sync.OnceFunc(func() { close(gate) })
+}
+
+// rotationTestJournal controls the next durable write while still using the real file log.
+type rotationTestJournal struct {
+	catalog.Log
+	beforeWrite func() error
+}
+
+// blockNextWrite stops before delegating the next write and fsync to the actual journal.
+func (j *rotationTestJournal) blockNextWrite() (<-chan struct{}, func()) {
+	started, resume := make(chan struct{}), make(chan struct{})
+	j.beforeWrite = func() error {
+		close(started)
+		<-resume
+
+		return nil
+	}
+
+	return started, sync.OnceFunc(func() { close(resume) })
+}
+
+// Write runs the one-shot test hook and persists the record unless the hook fails.
+func (j *rotationTestJournal) Write(record *catalog.SerializedRecord) error {
+	if hook := j.beforeWrite; hook != nil {
+		j.beforeWrite = nil
+		if err := hook(); err != nil {
+			return err
+		}
+	}
+
+	return j.Log.Write(record)
 }
 
 // holdAppend keeps one admitted operation active until the test calls the returned release.
@@ -1048,6 +1201,9 @@ func (f *rotationFixture) start() {
 			prepared, err := m.builder.PrepareRotation(generation, shards)
 			if err == nil {
 				f.prepared <- prepared.Head().ID()
+				if f.prepareGate != nil {
+					<-f.prepareGate
+				}
 			}
 
 			return prepared, err

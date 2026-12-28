@@ -24,7 +24,7 @@ func TestManagerShutdownAfterServiceError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		registry := prometheus.NewRegistry()
 		allowRegistration := make(chan struct{})
-		manager, readyChan := newShutdownTestManager(t, metricsGateRegisterer{registry, allowRegistration})
+		manager, readyChan, _ := newShutdownTestManager(t, metricsGateRegisterer{registry, allowRegistration})
 		existing := services.NewMetricsUpdater(manager.Proxy(), nil, querier.QueryHeadStatus, registry)
 		registry.MustRegister(existing)
 
@@ -43,7 +43,7 @@ func TestManagerShutdownAfterServiceError(t *testing.T) {
 
 func TestManagerShutdownWaitsForServices(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		manager, readyChan := newShutdownTestManager(t, nil)
+		manager, readyChan, _ := newShutdownTestManager(t, nil)
 		interrupt, finish := make(chan struct{}), make(chan struct{})
 		release := sync.OnceFunc(func() { close(finish) })
 		defer release()
@@ -70,9 +70,45 @@ func TestManagerShutdownWaitsForServices(t *testing.T) {
 	})
 }
 
+func TestManagerShutdownWaitsForRotationRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager, readyChan, journal := newShutdownTestManager(t, nil)
+		proxy := manager.Proxy()
+		old := proxy.Get()
+		started, release := journal.blockNextWrite()
+		defer release()
+
+		runErr := make(chan error, 1)
+		go func() { runErr <- manager.Run() }()
+		t.Cleanup(func() {
+			require.NoError(t, manager.Shutdown(context.WithoutCancel(t.Context())))
+			require.NoError(t, <-runErr)
+		})
+		<-readyChan
+		target := old.NumberOfShards() + 1
+		manager.rotationRequests.Reconfigure(target, old.NumberOfShards)
+		<-started
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.ErrorIs(t, manager.Shutdown(ctx), context.DeadlineExceeded)
+		require.NoError(t, proxy.With(t.Context(), func(h *Head) error {
+			require.Same(t, old, h)
+
+			return nil
+		}))
+
+		release()
+		require.NoError(t, manager.Shutdown(t.Context()))
+		require.Equal(t, old.Generation()+1, proxy.Get().Generation())
+		require.Equal(t, target, proxy.Get().NumberOfShards())
+		require.True(t, old.IsReadOnly())
+	})
+}
+
 func TestManagerShutdownBeforeRun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		manager, readyChan := newShutdownTestManager(t, nil)
+		manager, readyChan, _ := newShutdownTestManager(t, nil)
 		require.NoError(t, manager.Shutdown(t.Context()))
 		require.NoError(t, manager.Run())
 		select {
@@ -84,13 +120,16 @@ func TestManagerShutdownBeforeRun(t *testing.T) {
 }
 
 // newShutdownTestManager starts the native resources and leaves the service group unstarted.
-func newShutdownTestManager(t *testing.T, registerer prometheus.Registerer) (*Manager, <-chan struct{}) {
+func newShutdownTestManager(
+	t *testing.T, registerer prometheus.Registerer,
+) (*Manager, <-chan struct{}, *rotationTestJournal) {
 	t.Helper()
 	dir := t.TempDir()
 	clock := clockwork.NewFakeClock()
-	journal, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
+	fileLog, err := catalog.NewFileLogV2(filepath.Join(dir, "catalog.log"))
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, journal.Close()) })
+	t.Cleanup(func() { require.NoError(t, fileLog.Close()) })
+	journal := &rotationTestJournal{Log: fileLog}
 	ctlg, err := catalog.New(clock, journal, catalog.DefaultIDGenerator{}, catalog.DefaultMaxLogFileSize, nil)
 	require.NoError(t, err)
 	notifier := ready.NewNotifiableNotifier()
@@ -110,7 +149,7 @@ func newShutdownTestManager(t *testing.T, registerer prometheus.Registerer) (*Ma
 		registerer,
 	)
 	require.NoError(t, err)
-	return manager, notifier.ReadyChan()
+	return manager, notifier.ReadyChan(), journal
 }
 
 // metricsGateRegisterer delays the service collector until the manager has announced readiness.

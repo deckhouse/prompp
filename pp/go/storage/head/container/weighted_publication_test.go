@@ -10,10 +10,12 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/container"
 )
 
-func (s *WeightedSuite) TestCanceledReplacePreservesHeadAndUnblocksAdmission() {
+func (s *WeightedSuite) TestCanceledReplaceUnblocksQueuedAppend() {
 	synctest.Test(s.T(), func(t *testing.T) {
+		// Arrange
 		ctx := context.Background()
 		oldHead := &testHead{c: 2}
+		newHead := &testHead{c: 1}
 		c := container.NewWeighted(oldHead, 1)
 		release := make(chan struct{})
 		defer close(release)
@@ -32,7 +34,8 @@ func (s *WeightedSuite) TestCanceledReplacePreservesHeadAndUnblocksAdmission() {
 		replaceCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		replaced := make(chan error, 1)
-		go func() { replaced <- c.ReplaceWith(replaceCtx, &testHead{c: 1}, commitReplacement) }()
+		var committed bool
+		go func() { replaced <- c.ReplaceWith(replaceCtx, newHead, func() { committed = true }) }()
 		synctest.Wait()
 		require.Empty(t, replaced)
 
@@ -48,23 +51,19 @@ func (s *WeightedSuite) TestCanceledReplacePreservesHeadAndUnblocksAdmission() {
 		require.Empty(t, queued)
 		require.Same(t, oldHead, c.Get())
 
+		// Act
 		cancel()
 		synctest.Wait()
 		require.ErrorIs(t, <-replaced, context.Canceled)
 		require.NoError(t, <-queuedDone)
 		require.Same(t, oldHead, <-queued)
-		require.Same(t, oldHead, c.Get())
+		require.False(t, committed)
 		require.Empty(t, finished)
+		require.Same(t, oldHead, c.Get())
 
+		// The admitted operation did not need to drain to cancel the replacement.
 		release <- struct{}{}
-		synctest.Wait()
 		require.NoError(t, <-finished)
-		var actualHead *testHead
-		require.NoError(t, c.With(ctx, func(h *testHead) error {
-			actualHead = h
-			return nil
-		}))
-		require.Same(t, oldHead, actualHead)
 	})
 }
 
@@ -99,7 +98,7 @@ func (s *WeightedSuite) TestReplaceResizesAdmission() {
 				require.Same(t, oldHead, <-oldAdmitted)
 
 				replaced := make(chan error, 1)
-				go func() { replaced <- c.ReplaceWith(ctx, newHead, commitReplacement) }()
+				go func() { replaced <- c.ReplaceWith(ctx, newHead, nil) }()
 				synctest.Wait()
 				require.Empty(t, replaced)
 
@@ -182,7 +181,7 @@ func (s *WeightedSuite) TestReplaceWaitsForAdmittedWithAndPrecedesQueuedWith() {
 		require.Empty(t, queued)
 
 		replaced := make(chan error, 1)
-		go func() { replaced <- c.ReplaceWith(ctx, newHead, commitReplacement) }()
+		go func() { replaced <- c.ReplaceWith(ctx, newHead, nil) }()
 		synctest.Wait()
 		require.Empty(t, replaced)
 		require.Empty(t, queued)

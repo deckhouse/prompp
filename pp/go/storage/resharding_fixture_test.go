@@ -154,7 +154,7 @@ func (s *ReshardingSuite) query(heads ...*storage.Head) map[string][]reshardingS
 		))
 	}
 
-	q := querier.NewMultiQuerier(qs, nil)
+	q := querier.NewMultiQuerier(qs)
 	defer func() { s.NoError(q.Close()) }()
 
 	result := make(map[string][]reshardingSample)

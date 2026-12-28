@@ -194,12 +194,10 @@ func TestReshardingShardMetrics(t *testing.T) {
 		requireReshardingShardGauges(t, s.registry, old.ID(), wideIDs)
 
 		// The tick publishes the new topology even while rotation holds write admission.
-		require.NoError(t, s.proxy.ReplaceWith(s.ctx, s.proxy.Get(), func(*storage.Head, func()) error {
+		require.NoError(t, s.proxy.ReplaceWith(s.ctx, s.proxy.Get(), func() {
 			ticks <- struct{}{}
 			synctest.Wait()
 			requireReshardingShardGauges(t, s.registry, old.ID(), narrowIDs)
-
-			return nil
 		}))
 
 		s.rotate(wideShards)

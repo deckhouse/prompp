@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"testing"
 	"testing/synctest"
-	"unsafe"
 
 	"github.com/stretchr/testify/suite"
 
@@ -31,31 +30,36 @@ func (s *WeightedSuite) TestGet() {
 }
 
 func (s *WeightedSuite) TestReplace() {
+	// Arrange
 	baseCtx := context.Background()
 	expectedHead := &testHead{c: 2}
 	newHead := &testHead{c: 3}
 	c := container.NewWeighted(expectedHead, 0)
 
-	err := c.ReplaceWith(baseCtx, newHead, commitReplacement)
+	// Act
+	err := c.ReplaceWith(baseCtx, newHead, nil)
+
+	// Assert
 	s.Require().NoError(err)
-
-	actualHead := c.Get()
-
-	s.NotEqual(expectedHead, actualHead)
-	s.NotEqual(unsafe.Pointer(expectedHead), unsafe.Pointer(actualHead))
-	s.Equal(newHead, actualHead)
-	s.Equal(unsafe.Pointer(newHead), unsafe.Pointer(actualHead))
+	s.Same(newHead, c.Get())
 }
 
-func (s *WeightedSuite) TestReplaceError() {
+func (s *WeightedSuite) TestReplaceCanceledBeforeCommit() {
+	// Arrange
 	expectedHead := &testHead{c: 2}
 	newHead := &testHead{c: 3}
 	c := container.NewWeighted(expectedHead, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := c.ReplaceWith(ctx, newHead, commitReplacement)
-	s.Error(err)
+	// Act
+	var committed bool
+	err := c.ReplaceWith(ctx, newHead, func() { committed = true })
+
+	// Assert
+	s.ErrorIs(err, context.Canceled)
+	s.False(committed)
+	s.Same(expectedHead, c.Get())
 }
 
 func (s *WeightedSuite) TestWith() {
@@ -119,8 +123,10 @@ func (s *WeightedSuite) TestClose() {
 	s.Require().NotNil(actualHead)
 	s.Equal(expectedHead.c, actualHead.c)
 
-	err = c.ReplaceWith(baseCtx, &testHead{c: 3}, commitReplacement)
+	var committed bool
+	err = c.ReplaceWith(baseCtx, &testHead{c: 3}, func() { committed = true })
 	s.Require().ErrorIs(err, locker.ErrSemaphoreClosed)
+	s.False(committed)
 
 	err = c.With(baseCtx, func(h *testHead) error {
 		if expectedHead.c != h.c {
@@ -144,11 +150,4 @@ type testHead struct {
 // Concurrency implementation [container.Head].
 func (h *testHead) Concurrency() int64 {
 	return h.c
-}
-
-// commitReplacement publishes under the admission lock without an additional guard.
-func commitReplacement(_ *testHead, replace func()) error {
-	replace()
-
-	return nil
 }

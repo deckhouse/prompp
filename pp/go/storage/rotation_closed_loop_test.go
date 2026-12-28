@@ -46,6 +46,39 @@ const (
 	closedLoopHeadRetention = 5 * time.Minute
 )
 
+func TestTimedRotationDoesNotBlockAppendDuringRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newClosedLoopFixture(t, keeper.MinHeadConvertingQueueSize)
+		old := f.manager.proxy.Get()
+		started, release := f.journal.blockNextWrite()
+		defer release()
+
+		f.timer <- struct{}{}
+		<-started
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		f.appendSample(ctx, 0)
+		snapshot := f.appendStats.Snapshot()
+		load := snapshot.Load()
+		require.Equal(t, old.ID(), load.HeadID)
+		require.Equal(t, uint64(1), load.AcceptedSamples)
+
+		heads := make(chan []*Head, 1)
+		go func() { heads <- f.manager.proxy.Heads() }()
+		synctest.Wait()
+		require.NotEmpty(t, heads, "keeper reads must not wait for the catalog")
+		require.Empty(t, <-heads)
+
+		f.stop()
+		release()
+		synctest.Wait()
+		require.Equal(t, old.Generation()+1, f.source().Generation)
+		require.Equal(t, old.NumberOfShards(), f.source().Shards)
+		require.Equal(t, []*Head{old}, f.manager.proxy.Heads())
+		require.True(t, old.IsReadOnly())
+	})
+}
+
 func TestExperimentalTrialTracksLoadCycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Arrange: a deterministic load model exercises the real controller, WAL, and query paths.
@@ -156,7 +189,7 @@ func TestExperimentalTrialRequalifiesAfterKeeperRetirement(t *testing.T) {
 		// Arrange: a same-shard timer rotation leaves one persisted predecessor in the two-slot keeper.
 		f := newClosedLoopFixture(t, keeper.MinHeadConvertingQueueSize)
 		retired := f.manager.proxy.Get()
-		f.appendSample(0)
+		f.appendSample(t.Context(), 0)
 		f.timer <- struct{}{}
 		synctest.Wait()
 		require.Len(t, f.prepared, 1)
@@ -288,7 +321,7 @@ func (f *closedLoopFixture) retentionPass() func() {
 }
 
 // appendSample commits one ordinary sample to the active WAL under the real append gate.
-func (f *closedLoopFixture) appendSample(wait time.Duration) {
+func (f *closedLoopFixture) appendSample(ctx context.Context, wait time.Duration) {
 	point := promql.FPoint{T: int64(len(f.offered)) + 1, F: float64(len(f.offered))}
 	batch := []model.TimeSeries{{LabelSet: f.labels, Timestamp: uint64(point.T), Value: point.F}}
 	hashdex, err := (cppbridge.HashdexFactory{}).GoModel(batch, cppbridge.DefaultWALHashdexLimits())
@@ -297,10 +330,10 @@ func (f *closedLoopFixture) appendSample(wait time.Duration) {
 	observation.SetInput(1, 1)
 	observation.Wait()
 	f.clock.Advance(wait)
-	err = f.manager.proxy.With(f.t.Context(), func(h *Head) error {
+	err = f.manager.proxy.With(ctx, func(h *Head) error {
 		observation.Admit(h.ID(), h.Generation())
 		stats, errAppend := appender.New(h, services.CFViaRangeByMask, appender.Stats{}).Append(
-			f.t.Context(), &appender.IncomingData{Hashdex: hashdex}, f.state, true,
+			ctx, &appender.IncomingData{Hashdex: hashdex}, f.state, true,
 		)
 		observation.Finish(uint64(stats.SamplesAdded), uint64(stats.SeriesAccepted), uint64(stats.SeriesAdded), errAppend)
 
@@ -372,7 +405,7 @@ func (f *closedLoopFixture) runQuery(expr string, check func(*promql.Result)) {
 			qs = append(qs, headQuerier(h))
 		}
 
-		return querier.NewMultiQuerier(qs, nil), nil
+		return querier.NewMultiQuerier(qs), nil
 	})
 	at := time.UnixMilli(f.offered[len(f.offered)-1].T)
 	query, err := f.engine.NewInstantQuery(f.t.Context(), queryable, nil, expr, at)
@@ -395,7 +428,7 @@ func (f *closedLoopFixture) runWindowWithQueries(calls, queries int) {
 	started := f.clock.Now()
 	wait := f.appendWait(calls)
 	for range calls {
-		f.appendSample(wait)
+		f.appendSample(f.t.Context(), wait)
 	}
 
 	for range queries {

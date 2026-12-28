@@ -22,7 +22,7 @@ type Head[T any] interface {
 	*T
 }
 
-// Weighted container for [Head] with weighted locker.
+// Weighted controls concurrent access to the active [Head].
 type Weighted[T any, THead Head[T]] struct {
 	wlocker      *locker.Weighted
 	head         *T
@@ -42,7 +42,7 @@ func NewWeighted[T any, THead Head[T]](head THead, backPressure int64) *Weighted
 	}
 }
 
-// Close closes wlocker semaphore for the inability work with [Head].
+// Close drains admitted work and closes the semaphore to new operations.
 func (c *Weighted[T, THead]) Close() error {
 	return c.wlocker.Close()
 }
@@ -54,20 +54,26 @@ func (c *Weighted[T, THead]) Get() THead {
 	)
 }
 
-// ReplaceWith runs publish under the priority lock. The callback may veto replacement
-// or call replace once synchronously before returning.
+// ReplaceWith drains admitted work, then runs the optional in-memory commit and
+// installs newHead under the priority lock. If acquisition fails, neither happens.
 func (c *Weighted[T, THead]) ReplaceWith(
 	ctx context.Context,
 	newHead THead,
-	publish func(current THead, replace func()) error,
+	commit func(),
 ) error {
 	unlock, err := c.wlocker.LockWithPriority(ctx)
 	if err != nil {
-		return fmt.Errorf("weighted lock with priority: %w", err)
+		return fmt.Errorf("lock weighted head for replacement: %w", err)
 	}
 	defer unlock()
 
-	return publish(c.head, func() { c.replaceHead(newHead) })
+	if commit != nil {
+		commit()
+	}
+
+	c.replaceHead(newHead)
+
+	return nil
 }
 
 // With calls fn(h Head) under the non-exlusive lock.

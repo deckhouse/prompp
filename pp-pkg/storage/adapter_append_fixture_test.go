@@ -116,31 +116,26 @@ func prepareTestRotation(
 	next := prepared.Head()
 
 	return next, func(ctx context.Context) error {
-		published := false
-		err := proxy.ReplaceWith(ctx, next, func(current *pp_storage.Head, replace func()) error {
-			if current != old {
-				return services.ErrStaleRotation
-			}
+		if proxy.Get() != old {
+			return errors.Join(services.ErrStaleRotation, prepared.Discard())
+		}
 
-			_, err := proxy.Admit(
-				current,
-				0,
-				false,
-				prepared.Register,
-			)
-			if err != nil {
-				return err
-			}
+		admit, cancel, err := proxy.PrepareAdmission(old, 0)
+		if err != nil {
+			return errors.Join(err, prepared.Discard())
+		}
+		if err := prepared.Register(); err != nil {
+			cancel()
 
-			replace()
-			published = true
-
-			return nil
-		})
-		if !published {
 			return errors.Join(err, prepared.Discard())
 		}
 
-		return err
+		if err := proxy.ReplaceWith(context.WithoutCancel(ctx), next, func() { admit() }); err != nil {
+			cancel()
+
+			return errors.Join(err, next.Close())
+		}
+
+		return nil
 	}
 }

@@ -1,7 +1,6 @@
 package keeper
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
@@ -74,120 +73,112 @@ func (s *KeeperSuite) TestAdd() {
 	s.Equal(err, ErrorNoSlots)
 }
 
-func (s *KeeperSuite) TestAdmitDoesNotEvictSameAge() {
-	// Arrange
-	removedHeadNotifier := &testRemovedHeadNotifier{}
-	s.keeper = NewKeeper[headForTest](2, removedHeadNotifier)
-
-	// Act
-	_ = s.keeper.Add(newHeadForTest("d"), 4)
-	_ = s.keeper.Add(newHeadForTest("c"), 3)
-	evicted, err := s.keeper.Admit(
-		newHeadForTest("b"),
-		3,
-		true,
-		nil,
-	)
-
-	// Assert
-	s.Equal(sortedSlice{
-		{head: newHeadForTest("c"), createdAt: 3},
-		{head: newHeadForTest("d"), createdAt: 4},
-	}, s.keeper.heads)
-	s.Require().ErrorIs(err, ErrorNoSlots)
-	s.Nil(evicted)
-}
-
-func (s *KeeperSuite) TestAdmitEvictsOldestHead() {
-	// Arrange
-	removedHeadNotifier := &testRemovedHeadNotifier{}
-	s.keeper = NewKeeper[headForTest](2, removedHeadNotifier)
-
-	// Act
-	_ = s.keeper.Add(newHeadForTest("d"), 4)
-	_ = s.keeper.Add(newHeadForTest("c"), 3)
-	evicted, err := s.keeper.Admit(
-		newHeadForTest("b"),
-		4,
-		true,
-		nil,
-	)
-
-	// Assert
-	s.Equal(sortedSlice{
-		{head: newHeadForTest("b"), createdAt: 4},
-		{head: newHeadForTest("d"), createdAt: 4},
-	}, s.keeper.heads)
-	s.Require().NoError(err)
-	s.Equal(newHeadForTest("c"), evicted)
-}
-
-func (s *KeeperSuite) TestAdmitReservedFailureKeepsReservation() {
+func (s *KeeperSuite) TestPrepareAdmissionCancelKeepsOldestHead() {
 	// Arrange
 	s.keeper = NewKeeper[headForTest](MinHeadConvertingQueueSize, &testRemovedHeadNotifier{})
-	reservation, err := s.keeper.ReserveRotation()
+	older := newHeadForTest("older")
+	newer := newHeadForTest("newer")
+	candidate := newHeadForTest("candidate")
+	s.Require().NoError(s.keeper.Add(older, 1))
+	s.Require().NoError(s.keeper.Add(newer, 2))
+	_, cancel, err := s.keeper.PrepareAdmission(candidate, 3)
 	s.Require().NoError(err)
-	probe := newHeadForTest(rotationTestProbeHeadID)
-	registerErr := errors.New("register failed")
-	var registerCalls int
-	register := func() error {
-		registerCalls++
-
-		return registerErr
-	}
 
 	// Act
-	err = s.keeper.AdmitReserved(
-		reservation,
-		probe,
-		1,
-		register,
-	)
+	cancel()
 
 	// Assert
-	s.Require().ErrorIs(err, registerErr)
-	s.Empty(s.keeper.Heads())
-	s.Equal(1, registerCalls)
-	s.False(s.keeper.HasSlot())
-
-	// Retrying the failed admission and then admitting the return still uses both slots.
-	registerErr = nil
-	s.Require().NoError(s.keeper.AdmitReserved(
-		reservation,
-		probe,
-		1,
-		register,
-	))
-	s.Equal(2, registerCalls)
-
-	err = s.keeper.AdmitReserved(
-		reservation,
-		newHeadForTest(probe.ID()),
-		2,
-		register,
-	)
-	s.Require().ErrorIs(err, ErrHeadRetained)
-	s.Equal(2, registerCalls)
-
-	restored := newHeadForTest(rotationTestReturnHeadID)
-	s.Require().NoError(s.keeper.AdmitReserved(
-		reservation,
-		restored,
-		3,
-		nil,
-	))
-	s.ElementsMatch([]*headForTest{probe, restored}, s.keeper.Heads())
-
-	err = s.keeper.AdmitReserved(
-		reservation,
-		newHeadForTest("extra"),
-		4,
-		nil,
-	)
-	s.ErrorIs(err, ErrInvalidSlotReservation)
+	s.ElementsMatch([]*headForTest{older, newer}, s.keeper.Heads())
+	commit, _, err := s.keeper.PrepareAdmission(candidate, 3)
+	s.Require().NoError(err)
+	s.Same(older, commit())
 }
 
-func (s *KeeperSuite) TestAdmitRespectsRotationReservation() {
+func (s *KeeperSuite) TestPrepareAdmissionDoesNotEvictSameAge() {
+	// Arrange
+	s.keeper = NewKeeper[headForTest](MinHeadConvertingQueueSize, &testRemovedHeadNotifier{})
+	oldest := newHeadForTest("c")
+	newest := newHeadForTest("d")
+	s.Require().NoError(s.keeper.Add(newest, 4))
+	s.Require().NoError(s.keeper.Add(oldest, 3))
+
+	// Act
+	commit, cancel, err := s.keeper.PrepareAdmission(newHeadForTest("b"), 3)
+
+	// Assert
+	s.Require().ErrorIs(err, ErrorNoSlots)
+	s.Nil(commit)
+	s.Nil(cancel)
+	s.ElementsMatch([]*headForTest{oldest, newest}, s.keeper.Heads())
+}
+
+func (s *KeeperSuite) TestPrepareAdmissionEvictsOldestHeadOnCommit() {
+	// Arrange
+	s.keeper = NewKeeper[headForTest](MinHeadConvertingQueueSize, &testRemovedHeadNotifier{})
+	oldest := newHeadForTest("c")
+	newest := newHeadForTest("d")
+	replacement := newHeadForTest("b")
+	s.Require().NoError(s.keeper.Add(newest, 4))
+	s.Require().NoError(s.keeper.Add(oldest, 3))
+
+	// Act
+	commit, _, err := s.keeper.PrepareAdmission(replacement, 4)
+	s.Require().NoError(err)
+	s.ElementsMatch([]*headForTest{oldest, newest}, s.keeper.Heads())
+	evicted := commit()
+
+	// Assert
+	s.Same(oldest, evicted)
+	s.ElementsMatch([]*headForTest{newest, replacement}, s.keeper.Heads())
+}
+
+func (s *KeeperSuite) TestPrepareAdmissionHoldsSlotFreedByRemoval() {
+	// Arrange
+	s.keeper = NewKeeper[headForTest](MinHeadConvertingQueueSize, &testRemovedHeadNotifier{})
+	oldest := newHeadForTest("old")
+	persisted := newHeadForTest("persisted")
+	candidate := newHeadForTest("incoming")
+	s.Require().NoError(s.keeper.Add(oldest, 1))
+	s.Require().NoError(s.keeper.Add(persisted, 2))
+	commit, _, err := s.keeper.PrepareAdmission(candidate, 3)
+	s.Require().NoError(err)
+
+	// Act
+	s.keeper.Remove([]*headForTest{persisted})
+	addErr := s.keeper.Add(newHeadForTest("competing"), 4)
+	_, reserveErr := s.keeper.ReserveLateReturn()
+	evicted := commit()
+
+	// Assert
+	s.ErrorIs(addErr, ErrorNoSlots)
+	s.ErrorIs(reserveErr, ErrorNoSlots)
+	s.Nil(evicted)
+	s.ElementsMatch([]*headForTest{oldest, candidate}, s.keeper.Heads())
+}
+
+func (s *KeeperSuite) TestPrepareAdmissionRejectsDuplicateWhileHoldingSlot() {
+	// Arrange
+	s.keeper = NewKeeper[headForTest](MinHeadConvertingQueueSize, &testRemovedHeadNotifier{})
+	candidate := newHeadForTest("first")
+	other := newHeadForTest("second")
+	commit, _, err := s.keeper.PrepareAdmission(candidate, 1)
+	s.Require().NoError(err)
+
+	// Act
+	duplicateErr := s.keeper.Add(newHeadForTest(candidate.ID()), 2)
+	_, _, prepareErr := s.keeper.PrepareAdmission(other, 2)
+	addErr := s.keeper.Add(other, 2)
+	evicted := commit()
+
+	// Assert
+	s.ErrorIs(duplicateErr, ErrHeadRetained)
+	s.ErrorIs(prepareErr, ErrorNoSlots)
+	s.Require().NoError(addErr)
+	s.Nil(evicted)
+	s.ElementsMatch([]*headForTest{candidate, other}, s.keeper.Heads())
+}
+
+func (s *KeeperSuite) TestPrepareAdmissionRespectsRotationReservation() {
 	// Arrange
 	s.keeper = NewKeeper[headForTest](MinHeadConvertingQueueSize+1, &testRemovedHeadNotifier{})
 	reservation, err := s.keeper.ReserveRotation()
@@ -200,41 +191,88 @@ func (s *KeeperSuite) TestAdmitRespectsRotationReservation() {
 	s.Require().NoError(s.keeper.Add(oldest, 1))
 
 	// Act
-	addResult := make(chan error)
-	go func() {
-		addResult <- s.keeper.Add(extra, 2)
-	}()
-
-	evicted, err := s.keeper.Admit(
-		replacement,
-		2,
-		true,
-		nil,
-	)
-	addErr := <-addResult
+	commit, _, err := s.keeper.PrepareAdmission(replacement, 2)
+	s.Require().NoError(err)
+	addErr := s.keeper.Add(extra, 2)
+	evicted := commit()
 
 	// Assert
-	s.Require().NoError(err)
 	s.Same(oldest, evicted)
 	s.Require().ErrorIs(addErr, ErrorNoSlots)
 	s.False(s.keeper.HasSlot())
 
 	probe := newHeadForTest(rotationTestProbeHeadID)
 	restored := newHeadForTest(rotationTestReturnHeadID)
-	s.Require().NoError(s.keeper.AdmitReserved(
-		reservation,
-		probe,
-		3,
-		nil,
-	))
+	commit, _, err = s.keeper.PrepareReservedAdmission(reservation, probe, 3)
+	s.Require().NoError(err)
+	s.Nil(commit())
 	s.False(s.keeper.HasSlot())
-	s.Require().NoError(s.keeper.AdmitReserved(
-		reservation,
-		restored,
-		4,
-		nil,
-	))
+	commit, _, err = s.keeper.PrepareReservedAdmission(reservation, restored, 4)
+	s.Require().NoError(err)
+	s.Nil(commit())
 	s.ElementsMatch([]*headForTest{replacement, probe, restored}, s.keeper.Heads())
+}
+
+func (s *KeeperSuite) TestPrepareReservedAdmissionCancelKeepsReservation() {
+	// Arrange
+	s.keeper = NewKeeper[headForTest](MinHeadConvertingQueueSize, &testRemovedHeadNotifier{})
+	reservation, err := s.keeper.ReserveRotation()
+	s.Require().NoError(err)
+	probe := newHeadForTest(rotationTestProbeHeadID)
+	_, cancel, err := s.keeper.PrepareReservedAdmission(reservation, probe, 1)
+	s.Require().NoError(err)
+
+	// Act
+	cancel()
+
+	// Assert
+	s.Empty(s.keeper.Heads())
+	s.False(s.keeper.HasSlot())
+
+	// Both slots are still usable.
+	commit, _, err := s.keeper.PrepareReservedAdmission(reservation, probe, 1)
+	s.Require().NoError(err)
+	s.Nil(commit())
+
+	_, _, err = s.keeper.PrepareReservedAdmission(reservation, newHeadForTest(probe.ID()), 2)
+	s.Require().ErrorIs(err, ErrHeadRetained)
+
+	restored := newHeadForTest(rotationTestReturnHeadID)
+	commit, _, err = s.keeper.PrepareReservedAdmission(reservation, restored, 3)
+	s.Require().NoError(err)
+	s.Nil(commit())
+	s.ElementsMatch([]*headForTest{probe, restored}, s.keeper.Heads())
+
+	_, _, err = s.keeper.PrepareReservedAdmission(reservation, newHeadForTest("extra"), 4)
+	s.ErrorIs(err, ErrInvalidSlotReservation)
+}
+
+func (s *KeeperSuite) TestReleaseRotationDoesNotRevokePreparedAdmission() {
+	// Arrange
+	s.keeper = NewKeeper[headForTest](MinHeadConvertingQueueSize, &testRemovedHeadNotifier{})
+	reservation, err := s.keeper.ReserveRotation()
+	s.Require().NoError(err)
+	probe := newHeadForTest(rotationTestProbeHeadID)
+	commit, _, err := s.keeper.PrepareReservedAdmission(reservation, probe, 1)
+	s.Require().NoError(err)
+
+	// Act
+	s.keeper.ReleaseRotation(reservation)
+	lateReturn, err := s.keeper.ReserveLateReturn()
+	s.Require().NoError(err)
+	addErr := s.keeper.Add(newHeadForTest("competing"), 2)
+	evicted := commit()
+
+	// Assert
+	s.ErrorIs(addErr, ErrorNoSlots)
+	s.Nil(evicted)
+	s.ElementsMatch([]*headForTest{probe}, s.keeper.Heads())
+
+	restored := newHeadForTest(rotationTestReturnHeadID)
+	commit, _, err = s.keeper.PrepareReservedAdmission(lateReturn, restored, 3)
+	s.Require().NoError(err)
+	s.Nil(commit())
+	s.ElementsMatch([]*headForTest{probe, restored}, s.keeper.Heads())
 }
 
 func (s *KeeperSuite) TestReleaseRotationFreesOnlyUnusedSlots() {
@@ -243,12 +281,9 @@ func (s *KeeperSuite) TestReleaseRotationFreesOnlyUnusedSlots() {
 	reservation, err := s.keeper.ReserveRotation()
 	s.Require().NoError(err)
 	probe := newHeadForTest(rotationTestProbeHeadID)
-	s.Require().NoError(s.keeper.AdmitReserved(
-		reservation,
-		probe,
-		1,
-		nil,
-	))
+	commit, _, err := s.keeper.PrepareReservedAdmission(reservation, probe, 1)
+	s.Require().NoError(err)
+	s.Nil(commit())
 
 	// Act
 	s.keeper.ReleaseRotation(reservation)
@@ -298,41 +333,26 @@ func (s *KeeperSuite) TestReleaseRotationIgnoresInvalidTokens() {
 		s.Run(tc.name, func() {
 			// Arrange
 			head := newHeadForTest(tc.name)
-			var registered bool
 
 			// Act
 			s.keeper.ReleaseRotation(tc.token)
-			err := s.keeper.AdmitReserved(
-				tc.token,
-				head,
-				1,
-				func() error {
-					registered = true
-
-					return nil
-				},
-			)
+			commit, cancel, err := s.keeper.PrepareReservedAdmission(tc.token, head, 1)
 
 			// Assert
 			s.Require().ErrorIs(err, ErrInvalidSlotReservation)
-			s.False(registered)
+			s.Nil(commit)
+			s.Nil(cancel)
 		})
 	}
 
 	probe := newHeadForTest(rotationTestProbeHeadID)
 	restored := newHeadForTest(rotationTestReturnHeadID)
-	s.Require().NoError(s.keeper.AdmitReserved(
-		active,
-		probe,
-		1,
-		nil,
-	))
-	s.Require().NoError(s.keeper.AdmitReserved(
-		active,
-		restored,
-		2,
-		nil,
-	))
+	commit, _, err := s.keeper.PrepareReservedAdmission(active, probe, 1)
+	s.Require().NoError(err)
+	s.Nil(commit())
+	commit, _, err = s.keeper.PrepareReservedAdmission(active, restored, 2)
+	s.Require().NoError(err)
+	s.Nil(commit())
 	s.ElementsMatch([]*headForTest{probe, restored}, s.keeper.Heads())
 }
 
@@ -368,16 +388,12 @@ func (s *KeeperSuite) TestReserveRotationBlocksEvictionWithoutRetainedHead() {
 	s.Require().NoError(err)
 
 	// Act
-	evicted, err := s.keeper.Admit(
-		newHeadForTest("ordinary"),
-		1,
-		true,
-		nil,
-	)
+	commit, cancel, err := s.keeper.PrepareAdmission(newHeadForTest("ordinary"), 1)
 
 	// Assert
 	s.Require().ErrorIs(err, ErrorNoSlots)
-	s.Nil(evicted)
+	s.Nil(commit)
+	s.Nil(cancel)
 	s.Empty(s.keeper.Heads())
 	s.False(s.keeper.HasSlot())
 }

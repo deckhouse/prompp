@@ -34,24 +34,26 @@ type RotatorConfig interface {
 
 // RotationProxy provides the keeper admission and active-head swap primitives used by [Rotator].
 type RotationProxy[THead, TSlot any] interface {
-	// Admit retains the old head and returns its evicted predecessor or the zero value.
-	// The caller must close any evicted head.
-	Admit(head THead, createdAt time.Duration, mayEvict bool, register func() error) (THead, error)
-	// AdmitReserved consumes one leased slot without eviction.
-	AdmitReserved(reservation TSlot, head THead, createdAt time.Duration, register func() error) error
+	// PrepareAdmission holds capacity to retain the old head. Call exactly one of commit or cancel.
+	// The caller must close any head returned by commit.
+	PrepareAdmission(head THead, createdAt time.Duration) (commit func() THead, cancel func(), err error)
+	// PrepareReservedAdmission holds one leased slot without eviction. Call exactly one of commit or cancel.
+	PrepareReservedAdmission(
+		reservation TSlot, head THead, createdAt time.Duration,
+	) (commit func() THead, cancel func(), err error)
 	// Get returns the current active head.
 	Get() THead
 	// ReleaseRotation relinquishes any unconsumed slots.
 	ReleaseRotation(reservation TSlot)
-	// ReplaceWith runs publish under the append priority lock. The callback may veto the swap.
-	ReplaceWith(ctx context.Context, newHead THead, publish func(current THead, replace func()) error) error
+	// ReplaceWith runs the in-memory commit and swaps the head under the append priority lock.
+	ReplaceWith(ctx context.Context, newHead THead, commit func()) error
 	// ReserveLateReturn claims one slot without evicting retained heads.
 	ReserveLateReturn() (TSlot, error)
 	// ReserveRotation claims capacity for the probe and its possible return.
 	ReserveRotation() (TSlot, error)
 }
 
-// rotationHead supports identity checks under the append lock.
+// rotationHead supports identity checks before registering a candidate.
 type rotationHead[TTask Task, TShard, TGoShard Shard] interface {
 	Head[TTask, TShard, TGoShard]
 	comparable
@@ -246,96 +248,19 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) matchesAutom
 		s.cfg.NumberOfShards() == request.Source.Shards && rotationIdentity(s.proxyHead.Get()) == request.Source
 }
 
-// publish retries only fixed rotations denied a keeper slot, without holding either gate during the delay.
-//
-//revive:disable-next-line:function-length // this is a complex algorithm.
-//revive:disable-next-line:cyclomatic // this is a complex algorithm.
-//revive:disable-next-line:cognitive-complexity // this is a complex algorithm.
+// publish retries only fixed rotations denied a keeper slot, without holding the config gate during the delay.
+// The automatic owner makes one attempt and relinquishes its candidate on refusal.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
-	ctx context.Context, oldHead, newHead THead, prepared TPrepared, pending *pendingRotation[TSlot],
+	ctx context.Context,
+	oldHead, newHead THead,
+	prepared TPrepared,
+	pending *pendingRotation[TSlot],
 ) *RotationResult {
 	result := &RotationResult{Actual: rotationIdentity(oldHead)}
-	target := newHead.NumberOfShards()
-	createdAt := s.headInformer.CreatedAt(oldHead.ID())
-	var evicted THead
-
-	now := time.Now
-	if s.requests != nil {
-		now = s.requests.clock.Now
-	}
-
-	commit := func(current THead, replace func()) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		if current != oldHead {
-			return ErrStaleRotation
-		}
-
-		return s.guard(ctx, target, pending, func() error {
-			register := func() error {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-
-				// Keeper admission can wait for its own lock. Recheck the cutoff before
-				// registration, the point after which the swap cannot be vetoed.
-				if pending != nil && s.requests.deadlineExpired(&pending.request) {
-					return ErrStaleRotation
-				}
-
-				return prepared.Register()
-			}
-
-			if pending == nil {
-				retired, err := s.proxyHead.Admit(
-					current,
-					createdAt,
-					true,
-					register,
-				)
-				if err != nil {
-					return err
-				}
-
-				evicted = retired
-			} else if err := s.proxyHead.AdmitReserved(
-				pending.reservation().value,
-				current,
-				createdAt,
-				register,
-			); err != nil {
-				return err
-			}
-
-			replace()
-			result.Actual = rotationIdentity(newHead)
-			result.PublishedAt, result.Applied = now(), true
-			if s.requests != nil && current.NumberOfShards() != target {
-				s.requests.recordReshard(result.PublishedAt)
-			}
-			if pending != nil {
-				s.requests.config.SetNumberOfShards(target, false)
-			}
-
-			return nil
-		})
-	}
-
+	var registered bool
 	attempt := func() error {
-		start := now()
-		err := s.proxyHead.ReplaceWith(ctx, newHead, commit)
-		if result.Applied {
-			s.waitLockRotateDuration.Set(float64(result.PublishedAt.Sub(start).Nanoseconds()))
-		}
-
-		var zero THead
-		if evicted != zero {
-			if closeErr := evicted.Close(); closeErr != nil {
-				return errors.Join(err, fmt.Errorf("close evicted head %s: %w", evicted.ID(), closeErr))
-			}
-		}
+		var err error
+		registered, err = s.publishOnce(ctx, oldHead, newHead, prepared, pending, result)
 
 		return err
 	}
@@ -343,27 +268,149 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publish(
 	if pending != nil {
 		// Never hold an automatic candidate and its reserve while retrying in the owner loop.
 		result.Err = attempt()
+	} else {
+		result.Err = backoff.Retry(func() error {
+			err := attempt()
+			if err != nil && (registered || !errors.Is(err, keeper.ErrorNoSlots)) {
+				return backoff.Permanent(err)
+			}
 
-		return result
+			return err
+		}, backoff.WithContext(backoff.NewConstantBackOff(defaultRetryInterval), ctx))
 	}
 
-	result.Err = backoff.Retry(func() error {
-		err := attempt()
-		if err != nil && (result.Applied || !errors.Is(err, keeper.ErrorNoSlots)) {
-			return backoff.Permanent(err)
+	if !result.Applied {
+		if registered {
+			// A refused swap must not remove a WAL that startup can already discover.
+			result.Err = errors.Join(result.Err, newHead.Close())
+		} else {
+			result.Err = errors.Join(result.Err, prepared.Discard())
 		}
-
-		return err
-	}, backoff.WithContext(backoff.NewConstantBackOff(defaultRetryInterval), ctx))
+	}
 
 	return result
+}
+
+// publishOnce keeps reconfiguration serialized from the final checks through publication.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) publishOnce(
+	ctx context.Context,
+	oldHead, newHead THead,
+	prepared TPrepared,
+	pending *pendingRotation[TSlot],
+	result *RotationResult,
+) (bool, error) {
+	createdAt := s.headInformer.CreatedAt(oldHead.ID())
+	target := newHead.NumberOfShards()
+	now := time.Now
+	if s.requests != nil {
+		now = s.requests.clock.Now
+	}
+
+	var evicted THead
+	var registered bool
+	err := s.guard(ctx, target, pending, func() error {
+		if s.proxyHead.Get() != oldHead {
+			return ErrStaleRotation
+		}
+
+		admit, cancel, err := s.preparePublication(ctx, oldHead, createdAt, prepared, pending)
+		if err != nil {
+			return err
+		}
+		registered = true
+
+		// Once the WAL is discoverable, cancellation must not veto the swap.
+		// Manager waits for the rotation owner before closing the container.
+		start := now()
+		if err := s.proxyHead.ReplaceWith(
+			context.WithoutCancel(ctx),
+			newHead,
+			func() { evicted = admit() },
+		); err != nil {
+			cancel()
+
+			return err
+		}
+
+		result.Actual = rotationIdentity(newHead)
+		result.PublishedAt, result.Applied = now(), true
+		s.waitLockRotateDuration.Set(float64(result.PublishedAt.Sub(start).Nanoseconds()))
+		s.recordPublishedShards(result, oldHead.NumberOfShards(), pending)
+
+		return nil
+	})
+
+	var zero THead
+	if evicted != zero {
+		if closeErr := evicted.Close(); closeErr != nil {
+			return registered, errors.Join(err, fmt.Errorf("close evicted head %s: %w", evicted.ID(), closeErr))
+		}
+	}
+
+	return registered, err
+}
+
+// recordPublishedShards updates the reshard interval and desired count under the config gate.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) recordPublishedShards(
+	result *RotationResult,
+	previousShards uint16,
+	pending *pendingRotation[TSlot],
+) {
+	if s.requests != nil && previousShards != result.Actual.Shards {
+		s.requests.recordReshard(result.PublishedAt)
+	}
+
+	if pending != nil {
+		s.requests.config.SetNumberOfShards(result.Actual.Shards, false)
+	}
+}
+
+// preparePublication holds keeper capacity without changing the visible heads.
+// The config gate is held, but the append and keeper locks are not.
+func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) preparePublication(
+	ctx context.Context,
+	current THead,
+	createdAt time.Duration,
+	prepared TPrepared,
+	pending *pendingRotation[TSlot],
+) (commit func() THead, cancel func(), err error) {
+	if pending == nil {
+		commit, cancel, err = s.proxyHead.PrepareAdmission(current, createdAt)
+	} else {
+		commit, cancel, err = s.proxyHead.PrepareReservedAdmission(pending.reservation().value, current, createdAt)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		cancel()
+
+		return nil, nil, err
+	}
+
+	if pending != nil && s.requests.deadlineExpired(&pending.request) {
+		cancel()
+
+		return nil, nil, ErrStaleRotation
+	}
+
+	if err := prepared.Register(); err != nil {
+		cancel()
+
+		return nil, nil, fmt.Errorf("register rotation candidate: %w", err)
+	}
+
+	return commit, cancel, nil
 }
 
 // rotate performs one serialized build, guarded publication, and cleanup.
 //
 //revive:disable-next-line:function-length // this is a complex algorithm.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) rotate(
-	ctx context.Context, target uint16, pending *pendingRotation[TSlot],
+	ctx context.Context,
+	target uint16,
+	pending *pendingRotation[TSlot],
 ) *RotationResult {
 	start := time.Now()
 	oldHead := s.proxyHead.Get()
@@ -404,8 +451,6 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) rotate(
 		pending,
 	)
 	if !result.Applied {
-		result.Err = errors.Join(result.Err, prepared.Discard())
-
 		return result
 	}
 
@@ -426,7 +471,8 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) rotate(
 // reserveAutomatic checks live resources without holding the config or append locks.
 // Only a probe and a late return acquire new keeper slots.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) reserveAutomatic(
-	ctx context.Context, pending *pendingRotation[TSlot],
+	ctx context.Context,
+	pending *pendingRotation[TSlot],
 ) error {
 	capacity, err := s.requests.capacity(ctx)
 	if err != nil {
@@ -473,7 +519,8 @@ func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) reserveAutom
 
 // runAutomatic combines service shutdown and caller cancellation and completes the request once.
 func (s *Rotator[TTask, TShard, TGoShard, THead, TPrepared, TSlot]) runAutomatic(
-	ctx context.Context, pending *pendingRotation[TSlot],
+	ctx context.Context,
+	pending *pendingRotation[TSlot],
 ) {
 	runCtx, cancel := context.WithCancel(pending.ctx)
 	stop := context.AfterFunc(ctx, cancel)
