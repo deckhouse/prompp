@@ -222,10 +222,18 @@ Rules, alerts and instant queries are never split.
 
 | Option | Value | Lines |
 |---|---|---|
+| [`disable_new_sd_manager`](#disable_new_sd_manager) | none | next |
 | [`disable_scraper_full_utf8`](#disable_scraper_full_utf8) | none | both |
 | [`enable_skip_no_samples_series`](#enable_skip_no_samples_series) | none | both |
 
 See also [`disable_commits_on_remote_write`](#disable_commits_on_remote_write).
+
+### `disable_new_sd_manager`
+
+- **Value:** none.
+- **Default (next line):** the [service discovery manager](feature_flags.md#service-discovery-manager) keeps unchanged discoverers running across configuration reloads.
+- **Effect:** Prom++ uses the legacy service discovery manager, which stops and restarts all discoverers on each configuration reload.
+- **Versions:** next line only. This option is a temporary fallback.
 
 ### `disable_scraper_full_utf8`
 
@@ -275,6 +283,7 @@ See also [`disable_commits_on_remote_write`](#disable_commits_on_remote_write).
 | [`disable_block_compaction`](#disable_block_compaction) | none | both |
 | [`enable_block_shard_labels`](#enable_block_shard_labels) | none | both |
 | [`enable_madvise_random`](#enable_madvise_random) | none | both |
+| [`enable_madvise_cold`](#enable_madvise_cold) | duration, optional | next |
 
 Prom++ in server mode has two engines for persisted blocks:
 
@@ -321,6 +330,14 @@ The head and the WAL are the same with the two engines.
 - **Effect:** Prom++ calls `madvise(MADV_RANDOM)` on each such mapping. The kernel then does not read ahead, and the page cache that is counted for the container grows more slowly after a restart.
 - **Versions:** since `v0.8.11` (#489). The releases `v0.8.9` and `v0.8.10` always call `madvise(MADV_RANDOM)` and have no option (#427).
 - **Use and risk:** use it when the working set of the container is too large after a restart. Without read-ahead, the number of disk read operations can increase on some storage types.
+
+### `enable_madvise_cold`
+
+- **Value:** an optional Prometheus duration, for example `2m`. An empty value selects `1m`. Values below `10s` are raised to `10s`. An invalid duration leaves the option off and logs an error.
+- **Default:** off. Prom++ does not periodically mark mapped pages as cold.
+- **Effect:** at each interval, Prom++ calls `madvise(MADV_COLD)` on mapped files tracked by the storage engine. Linux can reclaim their resident pages sooner under memory pressure. The call does not evict pages immediately.
+- **Versions:** next line only. Requires Linux with `MADV_COLD` support. If the advice is unavailable, Prom++ logs a warning and leaves the option off.
+- **Use and risk:** can reduce the container's reported working set. Queries may need to read reclaimed pages from disk again.
 
 ## Diagnostics and other
 
