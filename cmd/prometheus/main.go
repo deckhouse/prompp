@@ -60,10 +60,10 @@ import (
 
 	"github.com/prometheus/prometheus/pp-pkg/blocks/block"
 	"github.com/prometheus/prometheus/pp-pkg/blocks/expirationpolicy"
-	"github.com/prometheus/prometheus/pp-pkg/blocks/fanout"
 	"github.com/prometheus/prometheus/pp-pkg/blocks/lcompactor"
 	"github.com/prometheus/prometheus/pp-pkg/blocks/manager" // PP_CHANGES.md: rebuild on cpp
 	"github.com/prometheus/prometheus/pp-pkg/blocks/tcompactor"
+	"github.com/prometheus/prometheus/pp-pkg/blocks/upsampler"
 	"github.com/prometheus/prometheus/pp-pkg/featuresflags"
 	v1 "github.com/prometheus/prometheus/web/api/v1"
 
@@ -1053,8 +1053,9 @@ func main() {
 		log.With(logger, "component", "remote"),
 		startTimeFn,
 	)
-	fanoutStorage := fanout.New(
+	fanoutStorage := newFanoutStorage(
 		logger,
+		downsamplingMS > 0,
 		adapter,
 		persistedStorage,
 		remoteRead,
@@ -1938,6 +1939,20 @@ func computeExternalURL(u, listenAddr string) (*url.URL, error) {
 	eu.Path = ppref
 
 	return eu, nil
+}
+
+// newFanoutStorage adds upsampling only when downsampling is enabled.
+func newFanoutStorage(
+	logger log.Logger,
+	enableDownsampling bool,
+	primary storage.Storage,
+	secondaries ...storage.Storage,
+) storage.Storage {
+	if !enableDownsampling {
+		return storage.NewFanout(logger, primary, secondaries...)
+	}
+
+	return storage.NewFanoutWithQuerierWrapper(logger, upsampler.WrapMergedQuerier, primary, secondaries...)
 }
 
 // PP_CHANGES.md: rebuild on cpp

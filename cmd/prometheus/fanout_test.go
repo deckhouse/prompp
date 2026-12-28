@@ -1,4 +1,4 @@
-package fanout_test
+package main
 
 import (
 	"context"
@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/prometheus/prometheus/pp-pkg/blocks/fanout"
 	"github.com/prometheus/prometheus/pp-pkg/blocks/upsampler"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -16,8 +15,10 @@ import (
 )
 
 const (
+	// upsamplerMetricName labels the test series split across the head and blocks.
 	upsamplerMetricName = "fanout_upsampler_metric"
-	minuteMS            = int64(60_000)
+	// minuteMS expresses the test time grid in the storage API's milliseconds.
+	minuteMS = int64(60_000)
 )
 
 // sample is one float sample of the series under test.
@@ -26,12 +27,34 @@ type sample struct {
 	v    float64
 }
 
+// FanoutUpsamplerSuite exercises the fanout used by the server with and without downsampling.
 type FanoutUpsamplerSuite struct {
 	suite.Suite
 }
 
 func TestFanoutUpsamplerSuite(t *testing.T) {
 	suite.Run(t, new(FanoutUpsamplerSuite))
+}
+
+func (s *FanoutUpsamplerSuite) TestDefaultFanoutKeepsRulePrimaryErrors() {
+	// Arrange
+	selectErr := errors.New("select from local head")
+	head := s.newSpyStorage(0)
+	head.selectErr = selectErr
+	fanout := newFanoutStorage(nil, false, head, s.newStorage())
+	rules := storage.NewFanoutQueryable(s.newStorage(), fanout)
+	q, err := rules.Querier(0, minuteMS)
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { s.Require().NoError(q.Close()) })
+
+	// Act
+	set := q.Select(s.T().Context(), true, nil, s.metricMatcher())
+	hasSeries := set.Next()
+
+	// Assert
+	s.Require().False(hasSeries)
+	s.Require().ErrorIs(set.Err(), selectErr)
+	s.Require().Empty(set.Warnings())
 }
 
 // TestQuerierUsesMaxResolution verifies that the interpolating wrapper is created with the
@@ -42,7 +65,8 @@ func (s *FanoutUpsamplerSuite) TestQuerierUsesMaxResolution() {
 	sparseSecondary := s.newSpyStorage(5 * minuteMS)
 	rawSecondary := s.newSpyStorage(0)
 
-	q, err := fanout.New(nil, primary, sparseSecondary, rawSecondary).Querier(0, 10*minuteMS)
+	q, err := newFanoutStorage(nil, true, primary, sparseSecondary, rawSecondary).
+		Querier(0, 10*minuteMS)
 	s.Require().NoError(err)
 	s.T().Cleanup(func() { _ = q.Close() })
 
@@ -68,7 +92,7 @@ func (s *FanoutUpsamplerSuite) TestQuerierWithoutResolutionIsNotWrapped() {
 	primary := s.newSpyStorage(0)
 	secondary := s.newSpyStorage(0)
 
-	q, err := fanout.New(nil, primary, secondary).Querier(0, 10*minuteMS)
+	q, err := newFanoutStorage(nil, true, primary, secondary).Querier(0, 10*minuteMS)
 	s.Require().NoError(err)
 	s.T().Cleanup(func() { _ = q.Close() })
 
@@ -93,7 +117,7 @@ func (s *FanoutUpsamplerSuite) TestQuerierSkipsNoopSecondary() {
 	noopSecondary := &spyStorage{noop: true}
 
 	// Act
-	q, err := fanout.New(nil, primary, noopSecondary).Querier(0, 10*minuteMS)
+	q, err := newFanoutStorage(nil, true, primary, noopSecondary).Querier(0, 10*minuteMS)
 	s.Require().NoError(err)
 	s.T().Cleanup(func() { _ = q.Close() })
 
@@ -111,7 +135,8 @@ func (s *FanoutUpsamplerSuite) TestQuerierClosesOpenedOnSecondaryError() {
 	failingSecondary := &spyStorage{err: errOpenQuerier}
 
 	// Act
-	q, err := fanout.New(nil, primary, openedSecondary, failingSecondary).Querier(0, 10*minuteMS)
+	q, err := newFanoutStorage(nil, true, primary, openedSecondary, failingSecondary).
+		Querier(0, 10*minuteMS)
 
 	// Assert
 	s.Require().ErrorIs(err, errOpenQuerier)
@@ -132,31 +157,45 @@ func (s *FanoutUpsamplerSuite) TestInterpolationAcrossStorageBoundary() {
 	blocks := s.newSampleStorage([]sample{{tsMS: 0, v: 0}, {tsMS: minuteMS, v: 1}, {tsMS: 2 * minuteMS, v: 2}})
 	head := s.newSampleStorage([]sample{{tsMS: 4 * minuteMS, v: 4}, {tsMS: 5 * minuteMS, v: 5}})
 
-	q, err := fanout.New(nil, head, resolutionStorage{Storage: blocks, resolutionMS: minuteMS}).
-		Querier(0, 5*minuteMS)
-	s.Require().NoError(err)
-	s.T().Cleanup(func() { _ = q.Close() })
-
-	s.Require().IsType(&upsampler.Querier{}, q)
-
-	// Act
 	hints := &storage.SelectHints{Start: 0, End: 5 * minuteMS, Range: 2 * minuteMS, Func: "rate"}
-	samples := s.collect(q.Select(s.T().Context(), true, hints, s.metricMatcher()))
+	realSamples := map[int64]float64{
+		0:            0,
+		minuteMS:     1,
+		2 * minuteMS: 2,
+		4 * minuteMS: 4,
+		5 * minuteMS: 5,
+	}
 
-	// Assert
-	// A synthetic sample lands in the middle of the block-to-head gap, interpolated between the
-	// real samples on both sides of the boundary.
-	s.Require().Equal(
-		map[int64]float64{
-			0:            0,
-			minuteMS:     1,
-			2 * minuteMS: 2,
-			3 * minuteMS: 3,
-			4 * minuteMS: 4,
-			5 * minuteMS: 5,
-		},
-		samples,
-	)
+	for _, tc := range []struct {
+		name               string
+		enableDownsampling bool
+		chunks             bool
+	}{
+		{name: "disabled"},
+		{name: "enabled samples", enableDownsampling: true},
+		{name: "enabled chunks", enableDownsampling: true, chunks: true},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange: advertise the same resolution in every case so the flag itself gates upsampling.
+			fanout := newFanoutStorage(
+				nil,
+				tc.enableDownsampling,
+				head,
+				resolutionStorage{Storage: blocks, resolutionMS: minuteMS},
+			)
+
+			// Act
+			samples := s.selectSamples(fanout, hints, tc.chunks)
+
+			// Assert
+			if tc.enableDownsampling && !tc.chunks {
+				s.Require().Equal(float64(3), samples[3*minuteMS])
+				delete(samples, 3*minuteMS)
+			}
+
+			s.Require().Equal(realSamples, samples)
+		})
+	}
 }
 
 // newSpyStorage returns an empty storage handing out queriers that record how they were used.
@@ -218,6 +257,28 @@ func (s *FanoutUpsamplerSuite) collect(ss storage.SeriesSet) map[int64]float64 {
 	return samples
 }
 
+// selectSamples reads both fanout paths as timestamp/value pairs.
+func (s *FanoutUpsamplerSuite) selectSamples(
+	fanout storage.Storage,
+	hints *storage.SelectHints,
+	chunks bool,
+) map[int64]float64 {
+	ctx, matcher := s.T().Context(), s.metricMatcher()
+	if chunks {
+		q, err := fanout.ChunkQuerier(hints.Start, hints.End)
+		s.Require().NoError(err)
+		defer func() { s.Require().NoError(q.Close()) }()
+
+		return s.collect(storage.NewSeriesSetFromChunkSeriesSet(q.Select(ctx, true, hints, matcher)))
+	}
+
+	q, err := fanout.Querier(hints.Start, hints.End)
+	s.Require().NoError(err)
+	defer func() { s.Require().NoError(q.Close()) }()
+
+	return s.collect(q.Select(ctx, true, hints, matcher))
+}
+
 // spyQueriers returns every querier handed out by the given storages, one per storage.
 func (s *FanoutUpsamplerSuite) spyQueriers(storages ...*spyStorage) []*spyQuerier {
 	queriers := make([]*spyQuerier, 0, len(storages))
@@ -240,6 +301,7 @@ type spyStorage struct {
 	resolutionMS int64 // above zero — queriers additionally declare Resolution()
 	noop         bool  // hand out an empty querier instead of a spy
 	err          error // fail on Querier()
+	selectErr    error // fail on Select to exercise primary/secondary error handling
 	queriers     []*spyQuerier
 }
 
@@ -250,7 +312,7 @@ func (s *spyStorage) Querier(mint, maxt int64) (storage.Querier, error) {
 	}
 
 	if s.noop {
-		return fanout.NoopQuerier(), nil
+		return storage.NoopQuerier(), nil
 	}
 
 	base, err := s.Storage.Querier(mint, maxt)
@@ -258,7 +320,7 @@ func (s *spyStorage) Querier(mint, maxt int64) (storage.Querier, error) {
 		return nil, err
 	}
 
-	q := &spyQuerier{Querier: base}
+	q := &spyQuerier{Querier: base, selectErr: s.selectErr}
 	s.queriers = append(s.queriers, q)
 
 	if s.resolutionMS > 0 {
@@ -277,8 +339,9 @@ func (s *spyStorage) Querier(mint, maxt int64) (storage.Querier, error) {
 type spyQuerier struct {
 	storage.Querier
 
-	hints  *storage.SelectHints
-	closed bool
+	hints     *storage.SelectHints
+	closed    bool
+	selectErr error
 }
 
 // Select implements [storage.Querier].
@@ -289,6 +352,9 @@ func (q *spyQuerier) Select(
 	matchers ...*labels.Matcher,
 ) storage.SeriesSet {
 	q.hints = hints
+	if q.selectErr != nil {
+		return storage.ErrSeriesSet(q.selectErr)
+	}
 
 	return q.Querier.Select(ctx, sortSeries, hints, matchers...)
 }

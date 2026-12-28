@@ -12,6 +12,11 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
+// resolutionQuerier exposes the nominal sample interval of a query source in milliseconds.
+type resolutionQuerier interface {
+	Resolution() int64
+}
+
 // Querier wraps a [storage.Querier] and conditionally injects interpolation logic
 // into Select() results when hints match the allow-list and gaps exceed half of
 // hints.Range.
@@ -119,6 +124,27 @@ func NewResolutionQuerier(q storage.Querier, resolutionMS int64) storage.Querier
 // Resolution returns the nominal resolution of the underlying data source.
 func (q *ResolutionQuerier) Resolution() int64 {
 	return q.resolutionMS
+}
+
+// WrapMergedQuerier applies upsampling once to the merged query using the coarsest source resolution.
+// When no source declares a positive resolution, merged is returned unchanged.
+func WrapMergedQuerier(merged, primary storage.Querier, secondaries []storage.Querier) storage.Querier {
+	var resolutionMS int64
+	if q, ok := primary.(resolutionQuerier); ok {
+		resolutionMS = q.Resolution()
+	}
+
+	for _, secondary := range secondaries {
+		if q, ok := secondary.(resolutionQuerier); ok {
+			resolutionMS = max(resolutionMS, q.Resolution())
+		}
+	}
+
+	if resolutionMS <= 0 {
+		return merged
+	}
+
+	return NewQuerier(merged, resolutionMS)
 }
 
 // typeOfFunc maps the query function to the way a gap must be filled for it. The

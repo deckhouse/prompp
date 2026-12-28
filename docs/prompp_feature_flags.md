@@ -299,7 +299,7 @@ The head and the WAL are the same with the two engines.
 ### `downsampling`
 
 - **Value:** a positive Prometheus duration, for example `5m`. It must be at least the global scrape interval.
-- **Default:** off.
+- **Default:** off. The server uses the standard fanout without an upsampler.
 - **Effect:** Prom++ writes downsampled blocks alongside raw blocks. With the block manager, queries can read
   downsampled blocks when raw history does not cover the requested time range. The time retention limit
   applies only to raw blocks; the size limit also applies to downsampled blocks.

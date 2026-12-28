@@ -27,6 +27,11 @@ import (
 	tsdb_errors "github.com/prometheus/prometheus/tsdb/errors"
 )
 
+// FanoutQuerierWrapper decorates the merged sample [Querier].
+// The returned querier owns merged; primary and secondaries are for inspection only.
+type FanoutQuerierWrapper func(merged, primary Querier, secondaries []Querier) Querier
+
+// fanout proxies requests while preserving the distinction between primary and secondary reads.
 type fanout struct {
 	logger log.Logger
 
@@ -73,6 +78,10 @@ func (f *fanout) StartTime() (int64, error) {
 }
 
 func (f *fanout) Querier(mint, maxt int64) (Querier, error) {
+	return f.querier(mint, maxt, nil)
+}
+
+func (f *fanout) querier(mint, maxt int64, wrap FanoutQuerierWrapper) (Querier, error) {
 	primary, err := f.primary.Querier(mint, maxt)
 	if err != nil {
 		return nil, err
@@ -93,7 +102,13 @@ func (f *fanout) Querier(mint, maxt int64) (Querier, error) {
 			secondaries = append(secondaries, querier)
 		}
 	}
-	return NewMergeQuerier([]Querier{primary}, secondaries, ChainedSeriesMerge), nil
+
+	merged := NewMergeQuerier([]Querier{primary}, secondaries, ChainedSeriesMerge)
+	if wrap != nil {
+		merged = wrap(merged, primary, secondaries)
+	}
+
+	return merged, nil
 }
 
 func (f *fanout) ChunkQuerier(mint, maxt int64) (ChunkQuerier, error) {
@@ -246,4 +261,33 @@ func (f *fanoutAppender) Rollback() (err error) {
 		}
 	}
 	return nil
+}
+
+//
+// fanoutWithQuerierWrapper
+//
+
+// fanoutWithQuerierWrapper decorates only sample queries and delegates all other operations to [fanout].
+type fanoutWithQuerierWrapper struct {
+	fanout
+	wrap FanoutQuerierWrapper
+}
+
+// NewFanoutWithQuerierWrapper uses the same storage and merge paths as [NewFanout] and
+// applies wrap after opening and merging sample queriers. It does not decorate chunk queries.
+func NewFanoutWithQuerierWrapper(
+	logger log.Logger,
+	wrap FanoutQuerierWrapper,
+	primary Storage,
+	secondaries ...Storage,
+) Storage {
+	return &fanoutWithQuerierWrapper{
+		fanout: fanout{logger: logger, primary: primary, secondaries: secondaries},
+		wrap:   wrap,
+	}
+}
+
+// Querier opens and decorates the merged sample querier.
+func (f *fanoutWithQuerierWrapper) Querier(mint, maxt int64) (Querier, error) {
+	return f.fanout.querier(mint, maxt, f.wrap)
 }
