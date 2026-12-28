@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp-pkg/blocks/upsampler"
+	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/teststorage"
@@ -34,27 +36,6 @@ type FanoutUpsamplerSuite struct {
 
 func TestFanoutUpsamplerSuite(t *testing.T) {
 	suite.Run(t, new(FanoutUpsamplerSuite))
-}
-
-func (s *FanoutUpsamplerSuite) TestDefaultFanoutKeepsRulePrimaryErrors() {
-	// Arrange
-	selectErr := errors.New("select from local head")
-	head := s.newSpyStorage(0)
-	head.selectErr = selectErr
-	fanout := newFanoutStorage(nil, false, head, s.newStorage())
-	rules := storage.NewFanoutQueryable(s.newStorage(), fanout)
-	q, err := rules.Querier(0, minuteMS)
-	s.Require().NoError(err)
-	s.T().Cleanup(func() { s.Require().NoError(q.Close()) })
-
-	// Act
-	set := q.Select(s.T().Context(), true, nil, s.metricMatcher())
-	hasSeries := set.Next()
-
-	// Assert
-	s.Require().False(hasSeries)
-	s.Require().ErrorIs(set.Err(), selectErr)
-	s.Require().Empty(set.Warnings())
 }
 
 // TestQuerierUsesMaxResolution verifies that the interpolating wrapper is created with the
@@ -196,6 +177,80 @@ func (s *FanoutUpsamplerSuite) TestInterpolationAcrossStorageBoundary() {
 			s.Require().Equal(realSamples, samples)
 		})
 	}
+}
+
+func (s *FanoutUpsamplerSuite) TestRuleFanoutKeepsPrimaryErrors() {
+	for _, tc := range []struct {
+		name               string
+		enableDownsampling bool
+	}{
+		{name: "disabled"},
+		{name: "enabled", enableDownsampling: true},
+	} {
+		s.Run(tc.name, func() {
+			// Arrange
+			selectErr := errors.New("select from local head")
+			head := s.newSpyStorage(minuteMS)
+			head.selectErr = selectErr
+			fanout := newFanoutStorage(nil, tc.enableDownsampling, head, s.newStorage())
+			queryable := storage.NewFanoutQueryable(s.newStorage(), fanout)
+			q, err := queryable.Querier(0, minuteMS)
+			s.Require().NoError(err)
+			s.T().Cleanup(func() { s.Require().NoError(q.Close()) })
+
+			// Act
+			hints := &storage.SelectHints{End: minuteMS, Range: minuteMS, Func: "rate"}
+			set := q.Select(s.T().Context(), true, hints, s.metricMatcher())
+			hasSeries := set.Next()
+
+			// Assert
+			s.Require().False(hasSeries)
+			s.Require().ErrorIs(set.Err(), selectErr)
+			s.Require().Empty(set.Warnings())
+		})
+	}
+}
+
+func (s *FanoutUpsamplerSuite) TestRuleFanoutKeepsUpsamplingOnRemoteError() {
+	// Arrange
+	remoteErr := errors.New("select from remote read")
+	remoteRead := s.newSpyStorage(0)
+	remoteRead.selectErr = remoteErr
+	head := s.newSampleStorage([]sample{{tsMS: 4 * minuteMS, v: 4}})
+	blocks := s.newSampleStorage([]sample{{tsMS: 2 * minuteMS, v: 2}})
+	fanout := newFanoutStorage(
+		nil,
+		true,
+		head,
+		resolutionStorage{Storage: blocks, resolutionMS: 2 * minuteMS},
+		remoteRead,
+	)
+	queryable := storage.NewFanoutQueryable(s.newStorage(), fanout)
+	engine := promql.NewEngine(promql.EngineOpts{MaxSamples: 100, Timeout: time.Second})
+	s.T().Cleanup(func() { s.Require().NoError(engine.Close()) })
+	ctx := s.T().Context()
+	q, err := engine.NewInstantQuery(
+		ctx,
+		queryable,
+		nil,
+		"sum_over_time("+upsamplerMetricName+"[3m])",
+		time.UnixMilli(4*minuteMS),
+	)
+	s.Require().NoError(err)
+	s.T().Cleanup(q.Close)
+
+	// Act
+	result := q.Exec(ctx)
+
+	// Assert
+	vector, err := result.Vector()
+	s.Require().NoError(err)
+	s.Require().Len(vector, 1)
+	// The point at 3m30s repeats the block value, so the sum is 2 + 2 + 4.
+	s.Require().Equal(float64(8), vector[0].F)
+	warnings := result.Warnings.AsErrors()
+	s.Require().Len(warnings, 1)
+	s.Require().ErrorIs(warnings[0], remoteErr)
 }
 
 // newSpyStorage returns an empty storage handing out queriers that record how they were used.
