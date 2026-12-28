@@ -48,6 +48,15 @@ func FuzzParseMetricText(f *testing.F) {
 		f.Add(corpus)
 	}
 
+	f.Add([]byte("A!"))
+	f.Add([]byte("{} "))
+	f.Add([]byte("\t\t00"))
+	f.Add([]byte("A000"))
+	f.Add([]byte("a 0\na"))
+	f.Add([]byte("m 0   "))
+	f.Add([]byte("     0"))
+	f.Add([]byte("\n\n\n\n\n\n"))
+
 	f.Fuzz(func(t *testing.T, in []byte) {
 		p, warning := textparse.New(in, "text/plain", false, symbolTable)
 		if p == nil || warning != nil {
@@ -78,6 +87,24 @@ func FuzzParseOpenMetric(f *testing.F) {
 	for _, corpus := range GetCorpusForFuzzParseOpenMetric() {
 		f.Add(corpus)
 	}
+
+	f.Add([]byte("\t"))
+	f.Add([]byte("\n"))
+	f.Add([]byte("AA"))
+	f.Add([]byte("Aa"))
+	f.Add([]byte("{}"))
+	f.Add([]byte("A "))
+	f.Add([]byte("A 0"))
+	f.Add([]byte("Aaaa"))
+	f.Add([]byte("A 00"))
+	f.Add([]byte("A 0 "))
+	f.Add([]byte("A 0\n"))
+	f.Add([]byte("A 0 0"))
+	f.Add([]byte("A 0 \n"))
+	f.Add([]byte("AAAAA"))
+	f.Add([]byte("a 0\na"))
+	f.Add([]byte("A 0  "))
+	f.Add([]byte("A 0 0\n"))
 
 	f.Fuzz(func(t *testing.T, in []byte) {
 		p, warning := textparse.New(in, "application/openmetrics-text", false, symbolTable)
@@ -110,6 +137,22 @@ func FuzzParseMetricSelector(f *testing.F) {
 		f.Add(corpus)
 	}
 
+	f.Add("1")
+	f.Add("-")
+	f.Add("!")
+	f.Add("0")
+	f.Add("(")
+	f.Add(":")
+	f.Add(" ")
+	f.Add(",")
+	f.Add("+")
+	f.Add("_")
+	f.Add(")")
+	f.Add("A")
+	f.Add("0E")
+	f.Add("0y")
+	f.Add("0A")
+
 	f.Fuzz(func(t *testing.T, in string) {
 		if len(in) > maxInputSize {
 			t.Skip()
@@ -128,6 +171,20 @@ func FuzzXORChunk(f *testing.F) {
 	for _, s := range GetCorpusForFuzzXORChunk() {
 		f.Add(s.Seed, s.N, s.NaNMask)
 	}
+
+	f.Add(int64(0), uint8(54), uint64(11))
+	f.Add(int64(-35), uint8(21), uint64(22))
+	f.Add(int64(290), uint8(9), uint64(304))
+	f.Add(int64(67), uint8(61), uint64(0))
+	f.Add(int64(0), uint8(62), uint64(1))
+	f.Add(int64(-34), uint8(42), uint64(86))
+	f.Add(int64(38), uint8(50), uint64(244))
+	f.Add(int64(163), uint8(151), uint64(18446744073709551447))
+	f.Add(int64(262), uint8(127), uint64(355))
+	f.Add(int64(24), uint8(128), uint64(475))
+	f.Add(int64(66), uint8(252), uint64(18446744073709551599))
+	f.Add(int64(42), uint8(2), uint64(252))
+	f.Add(int64(14), uint8(4), uint64(124))
 
 	f.Fuzz(func(t *testing.T, seed int64, n uint8, nanMask uint64) {
 		count := int(n)%130 + 1
@@ -190,6 +247,21 @@ func FuzzXOR2Chunk(f *testing.F) {
 	for _, s := range GetCorpusForFuzzXOR2Chunk() {
 		f.Add(s.Seed, s.N, s.NaNMask, s.STMode)
 	}
+
+	f.Add(int64(68), uint8(133), uint64(3), uint8(0))
+	f.Add(int64(111), uint8(154), uint64(67), uint8(66))
+	f.Add(int64(7), uint8(6), uint64(18446744073709551615), uint8(4))
+	f.Add(int64(42), uint8(0), uint64(0), uint8(27))
+	f.Add(int64(4), uint8(67), uint64(75), uint8(102))
+	f.Add(int64(152), uint8(113), uint64(380), uint8(87))
+	f.Add(int64(11), uint8(129), uint64(87), uint8(2))
+	f.Add(int64(8), uint8(6), uint64(34), uint8(68))
+	f.Add(int64(111), uint8(154), uint64(67), uint8(40))
+	f.Add(int64(4), uint8(67), uint64(75), uint8(136))
+	f.Add(int64(-92), uint8(0), uint64(18446744073709551536), uint8(41))
+	f.Add(int64(-92), uint8(0), uint64(18446744073709551536), uint8(53))
+	f.Add(int64(1234567862), uint8(191), uint64(243), uint8(159))
+	f.Add(int64(-78), uint8(129), uint64(48), uint8(7))
 
 	f.Fuzz(func(t *testing.T, seed int64, n uint8, nanMask uint64, stMode uint8) {
 		count := int(n)%130 + 1

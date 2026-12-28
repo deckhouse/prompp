@@ -193,35 +193,35 @@ func (s *UnloadedDataStorageSuite) TestReadInvalidSnapshot() {
 	s.Equal(fmt.Errorf("invalid snapshot at index 1"), err)
 }
 
-type QueriedSeriesStorageSuite struct {
+type PinnedSeriesStorageSuite struct {
 	suite.Suite
 	file1   *FileStorage
 	file2   *FileStorage
-	storage *QueriedSeriesStorage
+	storage *PinnedSeriesStorage
 }
 
-func TestQueriedSeriesStorageWriterSuite(t *testing.T) {
-	suite.Run(t, new(QueriedSeriesStorageSuite))
+func TestPinnedSeriesStorageWriterSuite(t *testing.T) {
+	suite.Run(t, new(PinnedSeriesStorageSuite))
 }
 
-func (s *QueriedSeriesStorageSuite) SetupTest() {
+func (s *PinnedSeriesStorageSuite) SetupTest() {
 	tempDir := s.T().TempDir()
 	s.file1 = &FileStorage{fileName: filepath.Join(tempDir, "file1")}
 	s.file2 = &FileStorage{fileName: filepath.Join(tempDir, "file2")}
-	s.storage = NewQueriedSeriesStorage(s.file1, s.file2)
+	s.storage = NewPinnedSeriesStorage(s.file1, s.file2)
 }
 
-func (s *QueriedSeriesStorageSuite) TearDownTest() {
+func (s *PinnedSeriesStorageSuite) TearDownTest() {
 	s.Require().NoError(s.storage.Close())
 }
 
-func (s *QueriedSeriesStorageSuite) writeFile(file *FileStorage, data []byte) {
+func (s *PinnedSeriesStorageSuite) writeFile(file *FileStorage, data []byte) {
 	s.Require().NoError(file.Open(os.O_RDWR | os.O_CREATE | os.O_TRUNC))
 	_, err := file.Write(data)
 	s.Require().NoError(err)
 }
 
-func (s *QueriedSeriesStorageSuite) readFile(file *FileStorage) []byte {
+func (s *PinnedSeriesStorageSuite) readFile(file *FileStorage) []byte {
 	_, err := file.Seek(0, io.SeekStart)
 	s.Require().NoError(err)
 
@@ -231,7 +231,7 @@ func (s *QueriedSeriesStorageSuite) readFile(file *FileStorage) []byte {
 	return data
 }
 
-func (s *QueriedSeriesStorageSuite) TestOpenErrorOnWrite() {
+func (s *PinnedSeriesStorageSuite) TestOpenErrorOnWrite() {
 	// Arrange
 	s.file1.fileName = ""
 
@@ -244,7 +244,7 @@ func (s *QueriedSeriesStorageSuite) TestOpenErrorOnWrite() {
 	s.Equal(s.file2, s.storage.storages[0])
 }
 
-func (s *QueriedSeriesStorageSuite) TestWriteInFirstStorage() {
+func (s *PinnedSeriesStorageSuite) TestWriteInFirstStorage() {
 	// Arrange
 
 	// Act
@@ -253,7 +253,7 @@ func (s *QueriedSeriesStorageSuite) TestWriteInFirstStorage() {
 	// Assert
 	s.Require().NoError(err)
 	s.Equal([]byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00, 0x00, // size
@@ -262,7 +262,7 @@ func (s *QueriedSeriesStorageSuite) TestWriteInFirstStorage() {
 	s.Nil(s.file2.file)
 }
 
-func (s *QueriedSeriesStorageSuite) TestWriteInAllStorages() {
+func (s *PinnedSeriesStorageSuite) TestWriteInAllStorages() {
 	// Arrange
 
 	// Act
@@ -273,14 +273,14 @@ func (s *QueriedSeriesStorageSuite) TestWriteInAllStorages() {
 	s.NoError(err1)
 	s.NoError(err2)
 	s.Equal([]byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00, 0x00, // size
 		'1', '2', '3', '4', '5', // content
 	}, s.readFile(s.file1))
 	s.Equal([]byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xb1, 0x68, 0xde, 0x3a, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x21, 0x33, 0xf7, 0xb8, // crc32
 		0x05, 0x00, 0x00, 0x00, // size
@@ -288,7 +288,7 @@ func (s *QueriedSeriesStorageSuite) TestWriteInAllStorages() {
 	}, s.readFile(s.file2))
 }
 
-func (s *QueriedSeriesStorageSuite) TestMultipleWriteInFirstStorage() {
+func (s *PinnedSeriesStorageSuite) TestMultipleWriteInFirstStorage() {
 	// Arrange
 
 	// Act
@@ -299,14 +299,14 @@ func (s *QueriedSeriesStorageSuite) TestMultipleWriteInFirstStorage() {
 
 	// Assert
 	s.Equal([]byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xb1, 0x68, 0xde, 0x3a, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x21, 0x33, 0xf7, 0xb8, // crc32
 		0x05, 0x00, 0x00, 0x00, // size
 		'6', '7', '8', '9', '0', // content
 	}, s.readFile(s.file1))
 	s.Equal([]byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00, 0x00, // size
@@ -314,7 +314,7 @@ func (s *QueriedSeriesStorageSuite) TestMultipleWriteInFirstStorage() {
 	}, s.readFile(s.file2))
 }
 
-func (s *QueriedSeriesStorageSuite) TestOpenErrorInRead() {
+func (s *PinnedSeriesStorageSuite) TestOpenErrorInRead() {
 	// Arrange
 	s.file1.fileName = ""
 
@@ -326,7 +326,7 @@ func (s *QueriedSeriesStorageSuite) TestOpenErrorInRead() {
 	s.Error(err)
 }
 
-func (s *QueriedSeriesStorageSuite) TestChangeActiveFileOnOpenErrorWithoutValidFile() {
+func (s *PinnedSeriesStorageSuite) TestChangeActiveFileOnOpenErrorWithoutValidFile() {
 	// Arrange
 	s.file1.fileName = ""
 
@@ -338,7 +338,7 @@ func (s *QueriedSeriesStorageSuite) TestChangeActiveFileOnOpenErrorWithoutValidF
 	s.Require().Error(writeErr1)
 	s.Require().NoError(writeErr2)
 	s.Equal([]byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00, 0x00, // size
@@ -346,11 +346,11 @@ func (s *QueriedSeriesStorageSuite) TestChangeActiveFileOnOpenErrorWithoutValidF
 	}, s.readFile(s.file2))
 }
 
-func (s *QueriedSeriesStorageSuite) TestNoChangeActiveFileOnOpenErrorWithValidFile() {
+func (s *PinnedSeriesStorageSuite) TestNoChangeActiveFileOnOpenErrorWithValidFile() {
 	// Arrange
 	s.file2.fileName = ""
 	s.writeFile(s.file1, []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00, 0x00,
@@ -369,7 +369,7 @@ func (s *QueriedSeriesStorageSuite) TestNoChangeActiveFileOnOpenErrorWithValidFi
 	s.Require().Error(writeErr2)
 }
 
-func (s *QueriedSeriesStorageSuite) TestReadEmptyFiles() {
+func (s *PinnedSeriesStorageSuite) TestReadEmptyFiles() {
 	// Arrange
 
 	// Act
@@ -377,26 +377,26 @@ func (s *QueriedSeriesStorageSuite) TestReadEmptyFiles() {
 
 	// Assert
 	s.Equal([]byte(nil), data)
-	s.Equal(errors.New("no valid queried series storage"), err)
+	s.Equal(errors.New("no valid pinned series storage"), err)
 }
 
-func (s *QueriedSeriesStorageSuite) TestInvalidVersionInAllStorages() {
+func (s *PinnedSeriesStorageSuite) TestInvalidVersionInAllStorages() {
 	// Arrange
-	s.writeFile(s.file1, []byte{QueriedSeriesStorageVersion + 1})
-	s.writeFile(s.file2, []byte{QueriedSeriesStorageVersion + 1})
+	s.writeFile(s.file1, []byte{PinnedSeriesStorageVersion + 1})
+	s.writeFile(s.file2, []byte{PinnedSeriesStorageVersion + 1})
 
 	// Act
 	data, err := s.storage.Read()
 
 	// Assert
 	s.Equal([]byte(nil), data)
-	s.Equal(errors.New("no valid queried series storage"), err)
+	s.Equal(errors.New("no valid pinned series storage"), err)
 }
 
-func (s *QueriedSeriesStorageSuite) TestInvalidHeaderInAllStorages() {
+func (s *PinnedSeriesStorageSuite) TestInvalidHeaderInAllStorages() {
 	// Arrange
 	invalidHeader := []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00,
@@ -409,13 +409,13 @@ func (s *QueriedSeriesStorageSuite) TestInvalidHeaderInAllStorages() {
 
 	// Assert
 	s.Equal([]byte(nil), data)
-	s.Equal(errors.New("no valid queried series storage"), err)
+	s.Equal(errors.New("no valid pinned series storage"), err)
 }
 
-func (s *QueriedSeriesStorageSuite) TestInvalidDataInAllStorages() {
+func (s *PinnedSeriesStorageSuite) TestInvalidDataInAllStorages() {
 	// Arrange
 	invalidData := []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00, 0x00,
@@ -429,13 +429,13 @@ func (s *QueriedSeriesStorageSuite) TestInvalidDataInAllStorages() {
 
 	// Assert
 	s.Equal([]byte(nil), data)
-	s.Equal(errors.New("no valid queried series storage"), err)
+	s.Equal(errors.New("no valid pinned series storage"), err)
 }
 
-func (s *QueriedSeriesStorageSuite) TestInvalidCrc32InAllStorages() {
+func (s *PinnedSeriesStorageSuite) TestInvalidCrc32InAllStorages() {
 	// Arrange
 	invalidCrc32 := []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf2, // crc32
 		0x05, 0x00, 0x00, 0x00,
@@ -449,13 +449,13 @@ func (s *QueriedSeriesStorageSuite) TestInvalidCrc32InAllStorages() {
 
 	// Assert
 	s.Equal([]byte(nil), data)
-	s.Equal(errors.New("no valid queried series storage"), err)
+	s.Equal(errors.New("no valid pinned series storage"), err)
 }
 
-func (s *QueriedSeriesStorageSuite) TestReadFromFirstStorageAndChangeActiveStorage() {
+func (s *PinnedSeriesStorageSuite) TestReadFromFirstStorageAndChangeActiveStorage() {
 	// Arrange
 	s.writeFile(s.file1, []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00, 0x00,
@@ -470,7 +470,7 @@ func (s *QueriedSeriesStorageSuite) TestReadFromFirstStorageAndChangeActiveStora
 	s.Require().NoError(readErr)
 	s.Equal([]byte("12345"), data)
 	s.Equal([]byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xb1, 0x68, 0xde, 0x3a, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x21, 0x33, 0xf7, 0xb8, // crc32
 		0x05, 0x00, 0x00, 0x00, // size
@@ -478,10 +478,10 @@ func (s *QueriedSeriesStorageSuite) TestReadFromFirstStorageAndChangeActiveStora
 	}, s.readFile(s.file2))
 }
 
-func (s *QueriedSeriesStorageSuite) TestReadFromSecondStorage() {
+func (s *PinnedSeriesStorageSuite) TestReadFromSecondStorage() {
 	// Arrange
 	s.writeFile(s.file2, []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd2, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x4e, 0x78, 0xf9, 0xf3, // crc32
 		0x05, 0x00, 0x00, 0x00,
@@ -496,17 +496,17 @@ func (s *QueriedSeriesStorageSuite) TestReadFromSecondStorage() {
 	s.Equal([]byte("12345"), data)
 }
 
-func (s *QueriedSeriesStorageSuite) TestReadFromStorageWithMaxTimestamp() {
+func (s *PinnedSeriesStorageSuite) TestReadFromStorageWithMaxTimestamp() {
 	// Arrange
 	s.writeFile(s.file1, []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xb1, 0x68, 0xde, 0x3a, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x21, 0x33, 0xf7, 0xb8, // crc32
 		0x05, 0x00, 0x00, 0x00, // size
 		'6', '7', '8', '9', '0', // content
 	})
 	s.writeFile(s.file2, []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xd3, 0x02, 0x96, 0x49, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0xfd, 0x12, 0xf7, 0xe0, // crc32
 		0x04, 0x00, 0x00, 0x00,
@@ -521,10 +521,10 @@ func (s *QueriedSeriesStorageSuite) TestReadFromStorageWithMaxTimestamp() {
 	s.Equal([]byte("6789"), data)
 }
 
-func (s *QueriedSeriesStorageSuite) TestReadEmptyContent() {
+func (s *PinnedSeriesStorageSuite) TestReadEmptyContent() {
 	// Arrange
 	s.writeFile(s.file1, []byte{
-		QueriedSeriesStorageVersion,                    // version
+		PinnedSeriesStorageVersion,                     // version
 		0xb1, 0x68, 0xde, 0x3a, 0x00, 0x00, 0x00, 0x00, // timestamp
 		0x41, 0x01, 0x44, 0x30, // crc32
 		0x00, 0x00, 0x00, 0x00, // size

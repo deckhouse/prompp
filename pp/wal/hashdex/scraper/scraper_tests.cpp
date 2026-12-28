@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <memory>
 #include <optional>
+#include <span>
+#include <string>
 
 #include "scraper.h"
 #include "wal/hashdex/metric.h"
@@ -81,6 +85,27 @@ TEST_P(PrometheusScraperFixture, LegacyPerTokenUtf8Validation) {
 }
 
 INSTANTIATE_TEST_SUITE_P(EmptyBuffer, PrometheusScraperFixture, testing::Values(ScraperCase{.buffer = "", .result = Error::kNoError, .floats = {}}));
+
+INSTANTIATE_TEST_SUITE_P(DuplicateLabelNames,
+                         PrometheusScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"api\",zone=\"east\",job=\"api\"} 1\n", .result = Error::kDuplicateLabelName},
+                                         ScraperCase{.buffer = "metric{job=\"api\",job=\"worker\"} 1\n", .result = Error::kDuplicateLabelName},
+                                         ScraperCase{.buffer = "metric{__name__=\"other\"} 1\n", .result = Error::kDuplicateLabelName}));
+
+INSTANTIATE_TEST_SUITE_P(RepeatedLabelNamesWithEmptyValues,
+                         PrometheusScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"api\",\"job\"=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}, {"job", "api"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}},
+                                         ScraperCase{.buffer = "metric{job=\"\",job=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}},
+                                         ScraperCase{.buffer = "metric{__name__=\"\"} 1\n",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}}));
 
 INSTANTIATE_TEST_SUITE_P(Comment, PrometheusScraperFixture, testing::Values(ScraperCase{.buffer = "# comment\n", .result = Error::kNoError, .floats = {}}));
 
@@ -176,7 +201,7 @@ INSTANTIATE_TEST_SUITE_P(
                     ScraperCase{.buffer = "go_gc_duration_seconds_count \n", .result = Error::kUnexpectedToken, .floats = {}},
                     ScraperCase{.buffer = "go_gc_duration_seconds_count\n", .result = Error::kUnexpectedToken, .floats = {}},
                     ScraperCase{.buffer = "go_gc_duration_seconds_count", .result = Error::kUnexpectedToken, .floats = {}},
-                    ScraperCase{.buffer = "go_gc_duration_seconds_count ", .result = Error::kInvalidValue, .floats = {}},
+                    ScraperCase{.buffer = "go_gc_duration_seconds_count ", .result = Error::kUnexpectedToken, .floats = {}},
                     ScraperCase{.buffer = "{\"a\"\n}\n", .result = Error::kUnexpectedToken, .floats = {}},
                     ScraperCase{.buffer = "{} 1\n", .result = Error::kNoMetricName, .floats = {}},
                     ScraperCase{.buffer = "{\"\xff\"\n}\n", .result = Error::kInvalidUtf8, .floats = {}},
@@ -534,6 +559,17 @@ INSTANTIATE_TEST_SUITE_P(EmptyBuffer,
                          OpenMetricsScraperFixture,
                          testing::Values(ScraperCase{.buffer = "# EOF", .result = Error::kNoError, .floats = {}},
                                          ScraperCase{.buffer = "# EOF\n", .result = Error::kNoError, .floats = {}}));
+
+INSTANTIATE_TEST_SUITE_P(DuplicateLabelNames,
+                         OpenMetricsScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"api\",job=\"worker\"} 1\n# EOF\n", .result = Error::kDuplicateLabelName}));
+
+INSTANTIATE_TEST_SUITE_P(RepeatedLabelNamesWithEmptyValues,
+                         OpenMetricsScraperFixture,
+                         testing::Values(ScraperCase{.buffer = "metric{job=\"\",job=\"api\"} 1\n# EOF\n",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}, {"job", "api"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}}));
 
 INSTANTIATE_TEST_SUITE_P(
     InvalidInput,
@@ -907,6 +943,91 @@ INSTANTIATE_TEST_SUITE_P(EscapedString,
                                                                                            },
                                                                                            BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1.1}}}}}}));
 
+// The body ends in the middle of a token, or its last line has no trailing newline. The body is
+// copied into a heap buffer of the exact size, without a terminator, so that a read past the end
+// is reported by ASan and the result cannot depend on the bytes after the buffer.
+template <class Scraper>
+class TruncatedBufferScraperFixture : public ScraperFixture<Scraper> {
+ protected:
+  std::unique_ptr<char[]> buffer_;
+  std::span<char> span_;
+
+  void SetUp() override {
+    calculate_labelset_hash(const_cast<ScraperCase&>(this->GetParam()).floats);
+
+    const auto body = this->GetParam().buffer;
+    buffer_ = std::make_unique_for_overwrite<char[]>(body.size());
+    std::ranges::copy(body, buffer_.get());
+    span_ = {buffer_.get(), body.size()};
+  }
+};
+
+class PrometheusScraperTruncatedBufferFixture : public TruncatedBufferScraperFixture<PrometheusScraper> {};
+
+TEST_P(PrometheusScraperTruncatedBufferFixture, Test) {
+  // Arrange
+
+  // Act
+  const auto result = scraper_.parse(span_, kDefaultTimestamp);
+  const auto floats = get_floats();
+  const auto metadata = get_metadata();
+
+  // Assert
+  EXPECT_EQ(GetParam().result, result);
+  EXPECT_EQ(GetParam().floats, floats);
+  EXPECT_EQ(GetParam().metadata, metadata);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TruncatedBuffer,
+    PrometheusScraperTruncatedBufferFixture,
+    testing::Values(ScraperCase{.buffer = "#1010101010101010\n# TYPE", .result = Error::kNoError},
+                    ScraperCase{.buffer = "# TYPE metric",
+                                .result = Error::kNoError,
+                                .metadata = {Metadata{.metric_name = "metric", .text = "", .type = MetadataType::kType}}},
+                    ScraperCase{.buffer = "metric ", .result = Error::kUnexpectedToken},
+                    ScraperCase{.buffer = "metric{a=\"b", .result = Error::kUnexpectedToken},
+                    ScraperCase{
+                        .buffer = "metric 1",
+                        .result = Error::kNoError,
+                        .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}}, BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}},
+                    ScraperCase{.buffer = "metric 1 2",
+                                .result = Error::kNoError,
+                                .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}}, BareBones::Vector<Sample>{Sample{2, 1}}}}}}));
+
+class OpenMetricsScraperTruncatedBufferFixture : public TruncatedBufferScraperFixture<OpenMetricsScraper> {};
+
+TEST_P(OpenMetricsScraperTruncatedBufferFixture, Test) {
+  // Arrange
+
+  // Act
+  const auto result = scraper_.parse(span_, kDefaultTimestamp);
+  const auto floats = get_floats();
+  const auto metadata = get_metadata();
+
+  // Assert
+  EXPECT_EQ(GetParam().result, result);
+  EXPECT_EQ(GetParam().floats, floats);
+  EXPECT_EQ(GetParam().metadata, metadata);
+}
+
+INSTANTIATE_TEST_SUITE_P(TruncatedBuffer,
+                         OpenMetricsScraperTruncatedBufferFixture,
+                         testing::Values(ScraperCase{.buffer = "#1010101010101010\n# TYPE", .result = Error::kUnexpectedToken},
+                                         ScraperCase{.buffer = "# TYPE", .result = Error::kUnexpectedToken},
+                                         ScraperCase{.buffer = "# TYPE metric", .result = Error::kUnexpectedToken},
+                                         ScraperCase{.buffer = "metric ", .result = Error::kUnexpectedToken},
+                                         ScraperCase{.buffer = "metric 1 ", .result = Error::kUnexpectedToken},
+                                         ScraperCase{.buffer = "metric 1 # ", .result = Error::kInvalidTimestamp},
+                                         ScraperCase{.buffer = "metric 1\n# EOF",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}},
+                                         ScraperCase{.buffer = "metric 1 # {a=\"b\"} 2\n# EOF",
+                                                     .result = Error::kNoError,
+                                                     .floats = {FloatMetric{.timeseries = {LabelViewSet{{"__name__", "metric"}},
+                                                                                           BareBones::Vector<Sample>{Sample{kDefaultTimestamp, 1}}}}}}));
+
 // A reused scraper must not expose the previous parse after a body is rejected as invalid UTF-8.
 template <class Scraper>
 class ScraperReuseFixture : public ::testing::Test {
@@ -937,6 +1058,69 @@ TYPED_TEST(ScraperReuseFixture, InvalidUtf8DiscardsPreviousParse) {
   EXPECT_EQ(Error::kInvalidUtf8, result);
   EXPECT_TRUE(floats.empty());
   EXPECT_TRUE(metadata.empty());
+}
+
+std::string make_wide_scrape(std::string_view last_label) {
+  std::string buffer = "metric{label_1000=\"east\",";
+  for (unsigned index = 1001; index <= 1300; ++index) {
+    buffer += "label_" + std::to_string(index) + "=\"\",";
+  }
+  buffer += "job=\"api\",";
+  buffer += last_label;
+  buffer += "} 1\n# EOF\n";
+  return buffer;
+}
+
+template <class Scraper>
+class WideScraperLabelsFixture : public ::testing::Test {};
+
+TYPED_TEST_SUITE(WideScraperLabelsFixture, ScraperTypes);
+
+TYPED_TEST(WideScraperLabelsFixture, PreservesHashWithWideLabelSet) {
+  // Arrange
+  TypeParam scraper;
+  auto buffer = make_wide_scrape("label_1301=\"\"");
+  const LabelViewSet expected{{"__name__", "metric"}, {"job", "api"}, {"label_1000", "east"}};
+
+  // Act
+  const auto error = scraper.parse(buffer, kDefaultTimestamp);
+  const auto floats = PromPP::WAL::hashdex::get_floats(scraper);
+
+  // Assert
+  ASSERT_EQ(Error::kNoError, error);
+  ASSERT_EQ(1U, floats.size());
+  EXPECT_EQ(expected, floats.front().timeseries.label_set());
+  EXPECT_EQ(hash_value(expected), floats.front().hash);
+}
+
+TYPED_TEST(WideScraperLabelsFixture, AcceptsRepeatedEmptyLabelInWideLabelSet) {
+  // Arrange
+  TypeParam scraper;
+  auto buffer = make_wide_scrape("label_1001=\"\"");
+  const LabelViewSet expected{{"__name__", "metric"}, {"job", "api"}, {"label_1000", "east"}};
+
+  // Act
+  const auto error = scraper.parse(buffer, kDefaultTimestamp);
+  const auto floats = PromPP::WAL::hashdex::get_floats(scraper);
+
+  // Assert
+  ASSERT_EQ(Error::kNoError, error);
+  ASSERT_EQ(1U, floats.size());
+  EXPECT_EQ(expected, floats.front().timeseries.label_set());
+  EXPECT_EQ(hash_value(expected), floats.front().hash);
+}
+
+TYPED_TEST(WideScraperLabelsFixture, RejectsDuplicateLabelInWideLabelSet) {
+  // Arrange
+  TypeParam scraper;
+  auto buffer = make_wide_scrape("label_1000=\"west\"");
+
+  // Act
+  const auto error = scraper.parse(buffer, kDefaultTimestamp);
+
+  // Assert
+  EXPECT_EQ(Error::kDuplicateLabelName, error);
+  EXPECT_EQ(0U, scraper.floats().size());
 }
 
 // Builds a scrape buffer whose real `# TYPE`/metric lines sit past the 4 GiB mark, preceded by

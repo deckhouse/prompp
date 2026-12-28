@@ -38,11 +38,11 @@ type ChunkQuerier[
 	maxt             int64
 	retentionMS      int64
 	downsamplingMS   int64
-	closer           func() error
 	metrics          *Metrics
+	results          queryResults[storage.ChunkSeries, chunkResultResources]
 }
 
-// NewChunkQuerier init new [ChunkQuerier].
+// NewChunkQuerier creates a chunk querier for the given head and time range.
 func NewChunkQuerier[
 	TTask Task,
 	TDataStorage DataStorage,
@@ -52,8 +52,7 @@ func NewChunkQuerier[
 ](
 	head THead,
 	deduplicatorCtor deduplicatorCtor,
-	mint, maxt, retentionMS, downsamplingMS int64,
-	closer func() error,
+	mint, maxt int64,
 	metrics *Metrics,
 ) *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead] {
 	return &ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]{
@@ -61,22 +60,23 @@ func NewChunkQuerier[
 		deduplicatorCtor: deduplicatorCtor,
 		mint:             mint,
 		maxt:             maxt,
-		retentionMS:      retentionMS,
-		downsamplingMS:   downsamplingMS,
-		closer:           closer,
 		metrics:          metrics,
 	}
 }
 
-// Close [ChunkQuerier] if need.
+// Close invalidates outstanding chunk selections and releases their native buffers and recoders.
+// It must not overlap with use of the querier or its results.
 //
 //revive:disable-next-line:confusing-naming // other type of querier.
 func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Close() error {
-	if q.closer != nil {
-		err := q.closer()
-		q.closer = nil
-		return err
-	}
+	q.results.releaseAll(func(resources chunkResultResources) {
+		closeChunkSeriesSets(resources.sets)
+		closeSerializedData(resources.serializedData)
+
+		pool := q.head.PoolProvider()
+		pool.PutChunkSeriesSet(resources.sets)
+		pool.PutSerializedData(resources.serializedData)
+	})
 
 	return nil
 }
@@ -124,7 +124,9 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) LabelValues(
 }
 
 // Select returns a chunk set of series that matches the given label matchers.
+// Consume the set before calling [ChunkQuerier.Close]; already emitted chunks own their payloads.
 //
+//revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:confusing-naming // other type of querier.
 //revive:disable-next-line:function-length // this is a complex algorithm
 func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
@@ -133,6 +135,10 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	hints *storage.SelectHints,
 	matchers ...*labels.Matcher,
 ) storage.ChunkSeriesSet {
+	if q.results.isClosed {
+		return storage.EmptyChunkSeriesSet()
+	}
+
 	resources, err := beginSelectQuery(ctx, q.head, q.metrics, operationSelectChunks)
 	if err != nil {
 		if errors.Is(err, locker.ErrSemaphoreClosed) {
@@ -143,7 +149,7 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 		return storage.ErrChunkSeriesSet(err)
 	}
 
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	stats := &resources.stats
 	poolProvider := resources.pool
@@ -170,14 +176,27 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 
 		resources.chunkSeriesSets[shardID] = NewChunkSeriesSet(
 			resources.snapshots[shardID],
-			cppbridge.NewSerializedChunkRecoder(serializedData, cppbridge.TimeInterval{MinT: q.mint, MaxT: q.maxt}),
+			serializedData,
+			cppbridge.TimeInterval{MinT: q.mint, MaxT: q.maxt},
 		)
 	}
 
-	result := NewMergeShardChunkSeriesSet(resources.chunkSeriesSets)
+	result := q.results.register(NewMergeShardChunkSeriesSet(resources.chunkSeriesSets), chunkResultResources{
+		sets:           resources.chunkSeriesSets,
+		serializedData: resources.serializedData,
+	})
+	resources.chunkSeriesSets = nil
+	resources.serializedData = nil
 	stats.lap.Mark(stageBuildResult)
 
 	return result
+}
+
+// SetDownsampling enables downsampling at resolutionMS for ranges wider than retentionMS.
+// Call it before using the querier. A zero resolution leaves downsampling disabled.
+func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) SetDownsampling(retentionMS, resolutionMS int64) {
+	q.retentionMS = retentionMS
+	q.downsamplingMS = resolutionMS
 }
 
 // getDownsamplingMs calculates the downsampling milliseconds based on the time range.

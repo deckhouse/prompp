@@ -15,8 +15,8 @@ const (
 	// UnloadedDataStorageVersion file version for [UnloadedDataStorageVersion].
 	UnloadedDataStorageVersion = 1
 
-	// QueriedSeriesStorageVersion file version for [QueriedSeriesStorage].
-	QueriedSeriesStorageVersion = 1
+	// PinnedSeriesStorageVersion file version for [PinnedSeriesStorage].
+	PinnedSeriesStorageVersion = 1
 )
 
 // StorageFile wrapper over [os.File] for convenient operation.
@@ -189,59 +189,59 @@ func (s *UnloadedDataStorage) IsEmpty() bool {
 	return len(s.snapshots) == 0
 }
 
-// QueriedSeriesStorage represents a queried series storage,
+// PinnedSeriesStorage represents a pinned series storage,
 // it contains two file stores that it swaps them as needed.
-type QueriedSeriesStorage struct {
+type PinnedSeriesStorage struct {
 	storages     [2]StorageFile
 	validStorage StorageFile
 }
 
-// NewQueriedSeriesStorage creates a new [QueriedSeriesStorage].
-func NewQueriedSeriesStorage(storage1, storage2 StorageFile) *QueriedSeriesStorage {
-	return &QueriedSeriesStorage{
+// NewPinnedSeriesStorage creates a new [PinnedSeriesStorage].
+func NewPinnedSeriesStorage(storage1, storage2 StorageFile) *PinnedSeriesStorage {
+	return &PinnedSeriesStorage{
 		storages: [2]StorageFile{storage1, storage2}, //revive:disable-line:add-constant // 2 working files
 	}
 }
 
-type queriedSeriesStorageHeader struct {
+type pinnedSeriesStorageHeader struct {
 	timestamp int64
 	crc32     uint32
 	size      uint32
 }
 
-func (h *queriedSeriesStorageHeader) toSlice() []byte {
-	return (*(*[unsafe.Sizeof(queriedSeriesStorageHeader{})]byte)(
+func (h *pinnedSeriesStorageHeader) toSlice() []byte {
+	return (*(*[unsafe.Sizeof(pinnedSeriesStorageHeader{})]byte)(
 		unsafe.Pointer(h),
 	))[:] // #nosec G103 // it's meant to be that way
 }
 
-func (h *queriedSeriesStorageHeader) CalculateCrc32(queriedSeriesBitset []byte) uint32 {
+func (h *pinnedSeriesStorageHeader) CalculateCrc32(pinnedSeriesBitset []byte) uint32 {
 	h.crc32 = 0
 
 	writer := crc32.NewIEEE()
 	_, _ = writer.Write(h.toSlice())
-	_, _ = writer.Write(queriedSeriesBitset)
+	_, _ = writer.Write(pinnedSeriesBitset)
 	h.crc32 = writer.Sum32()
 
 	return h.crc32
 }
 
-func (s *QueriedSeriesStorage) Write(queriedSeriesBitset []byte, timestamp int64) error {
+func (s *PinnedSeriesStorage) Write(pinnedSeriesBitset []byte, timestamp int64) error {
 	storage := s.storages[0]
 	if err := storage.Open(os.O_RDWR | os.O_CREATE | os.O_TRUNC); err != nil {
 		s.changeActiveStorageIfNoValidStorage()
 		return err
 	}
 
-	var headerBuffer [1 + unsafe.Sizeof(queriedSeriesStorageHeader{})]byte
+	var headerBuffer [1 + unsafe.Sizeof(pinnedSeriesStorageHeader{})]byte
 	headerBuffer[0] = UnloadedDataStorageVersion
 
-	header := (*queriedSeriesStorageHeader)(unsafe.Pointer(&headerBuffer[1])) // #nosec G103  it's meant to be that way
+	header := (*pinnedSeriesStorageHeader)(unsafe.Pointer(&headerBuffer[1])) // #nosec G103  it's meant to be that way
 	header.timestamp = timestamp
-	header.size = uint32(len(queriedSeriesBitset)) // #nosec G115 // no overflow
-	header.CalculateCrc32(queriedSeriesBitset)
+	header.size = uint32(len(pinnedSeriesBitset)) // #nosec G115 // no overflow
+	header.CalculateCrc32(pinnedSeriesBitset)
 
-	if err := s.writeToStorage(storage, headerBuffer[:], queriedSeriesBitset); err != nil {
+	if err := s.writeToStorage(storage, headerBuffer[:], pinnedSeriesBitset); err != nil {
 		s.changeActiveStorageIfNoValidStorage()
 		return err
 	}
@@ -251,7 +251,7 @@ func (s *QueriedSeriesStorage) Write(queriedSeriesBitset []byte, timestamp int64
 	return nil
 }
 
-func (*QueriedSeriesStorage) writeToStorage(storage StorageFile, headerBuffer, queriedSeriesBitset []byte) error {
+func (*PinnedSeriesStorage) writeToStorage(storage StorageFile, headerBuffer, pinnedSeriesBitset []byte) error {
 	if _, err := storage.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
@@ -260,7 +260,7 @@ func (*QueriedSeriesStorage) writeToStorage(storage StorageFile, headerBuffer, q
 		return err
 	}
 
-	if _, err := storage.Write(queriedSeriesBitset); err != nil {
+	if _, err := storage.Write(pinnedSeriesBitset); err != nil {
 		return err
 	}
 
@@ -268,20 +268,20 @@ func (*QueriedSeriesStorage) writeToStorage(storage StorageFile, headerBuffer, q
 		return err
 	}
 
-	return storage.Truncate(int64(len(headerBuffer) + len(queriedSeriesBitset)))
+	return storage.Truncate(int64(len(headerBuffer) + len(pinnedSeriesBitset)))
 }
 
-func (s *QueriedSeriesStorage) changeActiveStorage() {
+func (s *PinnedSeriesStorage) changeActiveStorage() {
 	s.storages[0], s.storages[1] = s.storages[1], s.storages[0]
 }
 
-func (s *QueriedSeriesStorage) changeActiveStorageIfNoValidStorage() {
+func (s *PinnedSeriesStorage) changeActiveStorageIfNoValidStorage() {
 	if s.validStorage == nil {
 		s.changeActiveStorage()
 	}
 }
 
-func (s *QueriedSeriesStorage) Read() (data []byte, err error) {
+func (s *PinnedSeriesStorage) Read() (data []byte, err error) {
 	readers, maxSize := s.readStorageHeaders()
 	data = make([]byte, 0, maxSize)
 
@@ -290,13 +290,13 @@ func (s *QueriedSeriesStorage) Read() (data []byte, err error) {
 
 		if len(data) > 0 {
 			if _, err = io.ReadFull(readers[i].storage, data); err != nil {
-				logger.Warnf("failed to read data from queried series storage: %v", err)
+				logger.Warnf("failed to read data from pinned series storage: %v", err)
 				continue
 			}
 		}
 
 		if storageCrc32 := readers[i].crc32; storageCrc32 != readers[i].CalculateCrc32(data) {
-			logger.Warnf("invalid queried series storage crc32: %d != %d", storageCrc32, readers[i].crc32)
+			logger.Warnf("invalid pinned series storage crc32: %d != %d", storageCrc32, readers[i].crc32)
 			continue
 		}
 
@@ -308,10 +308,10 @@ func (s *QueriedSeriesStorage) Read() (data []byte, err error) {
 		return data, nil
 	}
 
-	return nil, errors.New("no valid queried series storage")
+	return nil, errors.New("no valid pinned series storage")
 }
 
-func (s *QueriedSeriesStorage) readStorageHeaders() (result []storageHeaderReader, maxSize uint32) {
+func (s *PinnedSeriesStorage) readStorageHeaders() (result []storageHeaderReader, maxSize uint32) {
 	for _, storage := range s.storages {
 		reader := storageHeaderReader{storage: storage}
 
@@ -332,12 +332,12 @@ func (s *QueriedSeriesStorage) readStorageHeaders() (result []storageHeaderReade
 }
 
 // Close closes the storage.
-func (s *QueriedSeriesStorage) Close() error {
+func (s *PinnedSeriesStorage) Close() error {
 	return errors.Join(s.storages[0].Close(), s.storages[1].Close())
 }
 
 type storageHeaderReader struct {
-	queriedSeriesStorageHeader
+	pinnedSeriesStorageHeader
 	storage StorageFile
 }
 
@@ -364,8 +364,8 @@ func (s *storageHeaderReader) readAndValidateFormatVersion() error {
 		return err
 	}
 
-	if version[0] != QueriedSeriesStorageVersion {
-		return fmt.Errorf("QueriedSeriesStorage invalid version %d", version[0])
+	if version[0] != PinnedSeriesStorageVersion {
+		return fmt.Errorf("PinnedSeriesStorage invalid version %d", version[0])
 	}
 
 	return nil

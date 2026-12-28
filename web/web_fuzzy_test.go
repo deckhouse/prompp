@@ -54,6 +54,27 @@ func FuzzWeb(f *testing.F) {
 		}
 	}, 5*time.Second, 100*time.Millisecond, "Server hasn't start")
 
+	f.Add("0", []byte(""))
+	f.Add("))", []byte(""))
+	f.Add("01", []byte(""))
+	f.Add("0", []byte("89"))
+	f.Add("0", []byte("000000000"))
+	f.Add("", []byte("1211B000000008011"))
+	f.Add("\x17\xef", []byte(""))
+	f.Add("\x17\x80", []byte(""))
+	f.Add("\xcc,\xe4", []byte(""))
+	f.Add("\xdc\xec\xa6", []byte(""))
+	f.Add("", []byte("\xeah\xcfW"))
+	f.Add("", []byte("]V\xeb\xba"))
+	f.Add("", []byte("\xb8_|*"))
+	f.Add("\x17\x80", []byte("\x86\xe1"))
+	f.Add("\xe6cH\x90\xfe", []byte(""))
+	f.Add("D\xa9q\xbe\xa7", []byte(""))
+	f.Add("\x9e", []byte("]V0\xba"))
+	f.Add("\x80", []byte("\x80\x93\xebV"))
+	f.Add("\xff\xef", []byte("\x1f\x82\n"))
+	f.Add("\xe6", []byte("b\xc6BB0"))
+
 	f.Fuzz(func(t *testing.T, query string, body []byte) {
 		t.Log("fuzzing")
 		type Endpoint struct {

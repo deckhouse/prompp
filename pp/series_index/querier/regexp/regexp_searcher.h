@@ -13,8 +13,11 @@ class RegexpSearcher {
  public:
   explicit RegexpSearcher(MatchesList& matches) : matches_(matches) {}
 
+  [[nodiscard]] bool visited_alternatives() const noexcept { return visited_alternatives_; }
+
   [[nodiscard]] PromPP::Prometheus::MatchStatus search(const Trie& trie, const RegexpPtr& regexp) {
-    auto matches_count_before = matches_.count();
+    visited_alternatives_ = false;
+    const auto matches_count_before = matches_.count();
     process_subtrie(kProcessSubTrieDepthLimit, trie.make_traversal(), regexp.get());
     if (matches_.count() == matches_count_before) {
       return PromPP::Prometheus::MatchStatus::kEmptyMatch;
@@ -29,6 +32,7 @@ class RegexpSearcher {
 
   MatchesList& matches_;
   RegexpCompiledProg prepared_prog_;
+  bool visited_alternatives_{};
 
   void process_subtrie(uint8_t depth_limit, const typename Trie::Traversal& trv, re2::Regexp* rgx) {
     if (depth_limit == 0) {
@@ -38,6 +42,7 @@ class RegexpSearcher {
 
     switch (rgx->op()) {
       case re2::RegexpOp::kRegexpAlternate: {
+        visited_alternatives_ = true;
         for (int i = 0; i < rgx->nsub(); i++) {
           process_subtrie(depth_limit - 1, trv, rgx->sub()[i]);
         }

@@ -137,6 +137,9 @@ type Iterator struct {
 
 	scrapeInterval    time.Duration
 	endOfBlockReached bool
+
+	// retryInitialInterval is the first delay between the send attempts of a message list.
+	retryInitialInterval time.Duration
 }
 
 // newIterator creates a new [Iterator].
@@ -167,6 +170,7 @@ func newIterator(
 		target:                   target,
 		scrapeInterval:           readTimeout,
 		outputSharder:            outputSharder,
+		retryInitialInterval:     backoff.DefaultInitialInterval,
 	}, nil
 }
 
@@ -338,6 +342,12 @@ func (i *Iterator) SendMessage(ctx context.Context, msg *cppbridge.RWMessageList
 	sendersCount := i.outputSharder.max
 
 	sendIteration := 0
+	retryBackoff := backoff.NewExponentialBackOff(
+		backoff.WithClockProvider(i.clock),
+		backoff.WithInitialInterval(i.retryInitialInterval),
+		backoff.WithMaxElapsedTime(0),
+		backoff.WithMaxInterval(i.scrapeInterval),
+	)
 	err := backoff.Retry(func() error {
 		defer func() { sendIteration++ }()
 		if msg.IsObsoleted(i.minTimestamp()) {
@@ -351,6 +361,7 @@ func (i *Iterator) SendMessage(ctx context.Context, msg *cppbridge.RWMessageList
 		}
 
 		sendSemaphore := semaphore.NewWeighted(int64(sendersCount))
+		var sendWG sync.WaitGroup
 		startTime := i.clock.Now()
 		for index := range msg.Messages {
 			if msg.Messages[index].Delivered {
@@ -366,7 +377,9 @@ func (i *Iterator) SendMessage(ctx context.Context, msg *cppbridge.RWMessageList
 			idempotencyKey := i.target.messageIdempotencyKey(msg.TargetSegmentID, index)
 			sendCtx := withDeliveryMarks(ctx, idempotencyKey, sendIteration)
 
+			sendWG.Add(1)
 			go func(message *cppbridge.RWMessage, idempotencyKey string, attempt int) {
+				defer sendWG.Done()
 				defer sendSemaphore.Release(1)
 				sendStartTime := i.clock.Now()
 				writeErr := i.protobufWriter.Write(sendCtx, message.Buffer)
@@ -377,42 +390,12 @@ func (i *Iterator) SendMessage(ctx context.Context, msg *cppbridge.RWMessageList
 					i.logSendError(writeErr, message, sendDuration, idempotencyKey, attempt)
 				}
 
-				message.Delivered = !errors.As(writeErr, &remote.RecoverableError{})
+				i.completeSendAttempt(ctx, message, writeErr)
 			}(&msg.Messages[index], idempotencyKey, sendIteration)
 		}
-		_ = sendSemaphore.Acquire(ctx, int64(sendersCount))
+		// a cancelled ctx makes Acquire return at once, so the wait for the senders must not depend on it
+		sendWG.Wait()
 		i.metrics.sentBatchDuration.Observe(i.clock.Since(startTime).Seconds())
-
-		var failedSamplesTotal uint64
-		var sentBytesTotal uint64
-		var highestSentTimestamp int64
-		var retriedSamplesTotal uint64
-		for _, shrd := range msg.Messages {
-			if shrd.Delivered {
-				if shrd.PostProcessed {
-					continue
-				}
-				// delivered on this iteration
-				shrd.PostProcessed = true
-				retriedSamplesTotal += uint64(shrd.SampleCount)
-				sentBytesTotal += uint64(len(shrd.Buffer))
-				if highestSentTimestamp < shrd.MaxTimestamp {
-					highestSentTimestamp = shrd.MaxTimestamp
-				}
-				continue
-			}
-			// delivery failed bool
-			retriedSamplesTotal += uint64(shrd.SampleCount)
-			failedSamplesTotal += uint64(shrd.SampleCount)
-		}
-
-		i.metrics.failedSamplesTotal.Add(float64(failedSamplesTotal))
-		i.metrics.sentBytesTotal.Add(float64(sentBytesTotal))
-		i.metrics.highestSentTimestamp.Set(float64(highestSentTimestamp) / 1000)
-
-		if sendIteration > 0 {
-			i.metrics.retriedSamplesTotal.Add(float64(retriedSamplesTotal))
-		}
 
 		if msg.HasDataToDeliver() {
 			return errors.New("not all data delivered")
@@ -420,14 +403,7 @@ func (i *Iterator) SendMessage(ctx context.Context, msg *cppbridge.RWMessageList
 
 		return nil
 	},
-		backoff.WithContext(
-			backoff.NewExponentialBackOff(
-				backoff.WithClockProvider(i.clock),
-				backoff.WithMaxElapsedTime(0),
-				backoff.WithMaxInterval(i.scrapeInterval),
-			),
-			ctx,
-		),
+		backoff.WithContext(retryBackoff, ctx),
 	)
 	if err != nil {
 		return i.wrapError(err)
@@ -439,6 +415,29 @@ func (i *Iterator) SendMessage(ctx context.Context, msg *cppbridge.RWMessageList
 	}
 
 	return nil
+}
+
+// completeSendAttempt records the outcome of a single delivery attempt of the message.
+// The failed and retried counters follow upstream Prometheus: failed counts samples that are dropped
+// and never sent again, retried counts samples that failed with a recoverable error.
+func (i *Iterator) completeSendAttempt(ctx context.Context, message *cppbridge.RWMessage, writeErr error) {
+	if writeErr != nil && errors.As(writeErr, &remote.RecoverableError{}) {
+		// a cancelled send is not counted, unlike upstream: the message list stays unacknowledged
+		// and is read again from the WAL after a restart
+		if ctx.Err() == nil {
+			i.metrics.retriedSamplesTotal.Add(float64(message.SampleCount))
+		}
+		return
+	}
+
+	if writeErr != nil {
+		// the receiver rejected the message for good, it is dropped
+		i.metrics.failedSamplesTotal.Add(float64(message.SampleCount))
+	}
+
+	message.Delivered = true
+	i.metrics.sentBytesTotal.Add(float64(len(message.Buffer)))
+	i.metrics.highestSentTimestamp.Set(float64(message.MaxTimestamp) / 1000)
 }
 
 // logSendError reports a failed delivery of a single message with everything needed to locate it:

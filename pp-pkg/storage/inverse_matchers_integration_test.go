@@ -95,8 +95,16 @@ func (s *inverseMixedSuite) SetupSuite() {
 	s.T().Cleanup(func() { s.Require().NoError(s.blockQuerier.Close()) })
 	blockQ, err := tsdb.NewBlockQuerier(b, 0, 300)
 	s.Require().NoError(err)
-	headQ := querier.NewQuerier(head, querier.NewNoOpShardedDeduplicator, 0, 300, 30, 0, 0, cppbridge.NoDownsampling, nil)
-	s.mixedQuerier = querier.NewMultiQuerier([]storage.Querier{blockQ, headQ}, nil)
+	headQ := querier.NewQuerier(
+		head,
+		querier.NewNoOpShardedDeduplicator,
+		0,
+		300,
+		30,
+		0,
+		nil,
+	)
+	s.mixedQuerier = querier.NewMultiQuerier([]storage.Querier{blockQ, headQ})
 	s.T().Cleanup(func() { s.Require().NoError(s.mixedQuerier.Close()) })
 }
 

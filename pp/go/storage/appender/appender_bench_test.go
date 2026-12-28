@@ -84,7 +84,7 @@ func benchmarkAppenderAppend(b *testing.B, metrics []byte, newStats func() appen
 			shard.NewLSS(),
 			shard.NewDataStorage(false, false),
 			nil, // unloadedDataStorage
-			nil, // queriedSeriesStorage
+			nil, // pinnedSeriesStorage
 			wal.NewNoopWal(),
 			i,
 		)

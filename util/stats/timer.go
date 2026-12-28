@@ -40,6 +40,12 @@ func (t *Timer) Stop() {
 	t.duration += time.Since(t.start)
 }
 
+// Add adds d to the accumulated time of the timer.
+// PP_CHANGES.md: split range queries by block bounds.
+func (t *Timer) Add(d time.Duration) {
+	t.duration += d
+}
+
 // ElapsedTime returns the time that passed since starting the timer.
 func (t *Timer) ElapsedTime() time.Duration {
 	return time.Since(t.start)

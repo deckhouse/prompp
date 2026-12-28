@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "bare_bones/preprocess.h"
 #include "bare_bones/vector.h"
 #include "prometheus/label_matcher.h"
@@ -32,6 +34,13 @@ class MatchId {
 };
 
 using Cardinality = uint32_t;
+
+struct MissingOrAllowedValues {
+  uint32_t name_id{};
+  BareBones::Vector<uint32_t> value_ids{};
+
+  auto operator<=>(const MissingOrAllowedValues&) const noexcept = default;
+};
 
 template <class MatchType>
 struct Matcher {
@@ -100,6 +109,7 @@ struct Selector {
   using MatchList = BareBones::Vector<MatchType>;
 
   MatcherList matchers;
+  std::vector<MissingOrAllowedValues> label_value_filters{};
 
   bool operator<=>(const Selector&) const noexcept = default;
 

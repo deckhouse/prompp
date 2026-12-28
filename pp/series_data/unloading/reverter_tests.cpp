@@ -121,7 +121,7 @@ TEST_F(ReverterTestFixture, NoRevertOutdatedSeries) {
   EXPECT_FALSE(storage_.unloaded_series_bitmap.is_set(0));
 }
 
-TEST_F(ReverterTestFixture, NoRevertQueriedSeries) {
+TEST_F(ReverterTestFixture, NoRevertPinnedSeries) {
   // Arrange
   encoder_.encode(0, 1, 1.0);
   encoder_.encode(0, 2, 2.0);
@@ -132,7 +132,7 @@ TEST_F(ReverterTestFixture, NoRevertQueriedSeries) {
   load({0}, stream_.span<const uint8_t>());
 
   // Act
-  storage_.queried_series_bitmap.set(0);
+  storage_.pinned_series_bitmap.set(0);
   reverter_.revert();
 
   // Assert

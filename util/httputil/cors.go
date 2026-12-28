@@ -20,7 +20,8 @@ import (
 )
 
 var corsHeaders = map[string]string{
-	"Access-Control-Allow-Headers":  "Accept, Authorization, Content-Type, Origin",
+	// PP_CHANGES.md: split range queries by block bounds (the X-PromPP-Query-Split header).
+	"Access-Control-Allow-Headers":  "Accept, Authorization, Content-Type, Origin, X-PromPP-Query-Split",
 	"Access-Control-Allow-Methods":  "GET, POST, OPTIONS",
 	"Access-Control-Expose-Headers": "Date",
 	"Vary":                          "Origin",

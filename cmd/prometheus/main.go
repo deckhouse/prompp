@@ -69,6 +69,7 @@ import (
 
 	"github.com/prometheus/prometheus/pp-pkg/localstorageobserver"
 	pp_pkg_logger "github.com/prometheus/prometheus/pp-pkg/logger"         // PP_CHANGES.md: rebuild on cpp
+	"github.com/prometheus/prometheus/pp-pkg/querysplit"                   // PP_CHANGES.md: split range queries by block bounds
 	"github.com/prometheus/prometheus/pp-pkg/remote"                       // PP_CHANGES.md: rebuild on cpp
 	"github.com/prometheus/prometheus/pp-pkg/rules"                        // PP_CHANGES.md: rebuild on cpp
 	"github.com/prometheus/prometheus/pp-pkg/scrape"                       // PP_CHANGES.md: rebuild on cpp
@@ -183,16 +184,18 @@ type flagConfig struct {
 	HeadRetentionTimeout    model.Duration
 	UseBlockManagerStorage  bool
 
-	Downsampling               model.Duration
-	labelReplaceCacheSize      int
-	labelReplaceRegexCacheSize int
+	Downsampling                 model.Duration
+	labelReplaceCacheSize        int
+	labelReplaceRegexCacheSize   int
+	enableRuleInstantSelectCache bool
+	queryRangeSplitEnabled       bool
 
 	featureList   []string
 	memlimitRatio float64
 	// These options are extracted from featureList
 	// for ease of use.
 	enableExpandExternalLabels bool
-	enableNewSDManager         bool
+	disableNewSDManager        bool
 	enablePerStepStats         bool
 	enableAutoGOMAXPROCS       bool
 	enableAutoGOMEMLIMIT       bool
@@ -234,8 +237,7 @@ func (c *flagConfig) setFeatureListOptions(logger log.Logger) error {
 				c.scrape.AppendMetadata = true
 				level.Info(logger).Log("msg", "Experimental metadata records in WAL enabled, required for remote write 2.0")
 			case "new-service-discovery-manager":
-				c.enableNewSDManager = true
-				level.Info(logger).Log("msg", "Experimental service discovery manager")
+				level.Warn(logger).Log("msg", "This option for --enable-feature is now permanently enabled and therefore a no-op.", "option", o)
 			case "agent":
 				agentMode = true
 				level.Info(logger).Log("msg", "Experimental agent mode enabled.")
@@ -292,6 +294,12 @@ func (c *flagConfig) setFeatureListOptions(logger log.Logger) error {
 	return nil
 }
 
+// DisableNewSDManager switches service discovery back to the legacy manager,
+// which restarts all discoverers on each configuration reload.
+func (c *flagConfig) DisableNewSDManager() {
+	c.disableNewSDManager = true
+}
+
 // DisableBlockManagerStorage disables the storage of blocks in the block manager.
 func (c *flagConfig) DisableBlockManagerStorage() {
 	c.UseBlockManagerStorage = false
@@ -302,7 +310,17 @@ func (c *flagConfig) EnableNewUI() {
 	c.web.UseOldUI = false
 }
 
-// SetDownsampling sets the downsampling duration for the flagConfig.
+// EnableQueryRangeSplit allows the X-PromPP-Query-Split request header to split range queries.
+func (c *flagConfig) EnableQueryRangeSplit() {
+	c.queryRangeSplitEnabled = true
+}
+
+// EnableRuleInstantSelectCache reuses active-head instant selections within a rule evaluation phase.
+func (c *flagConfig) EnableRuleInstantSelectCache() {
+	c.enableRuleInstantSelectCache = true
+}
+
+// SetDownsampling sets the resolution used to write and query downsampled data.
 func (c *flagConfig) SetDownsampling(downsampling model.Duration) {
 	c.Downsampling = downsampling
 }
@@ -579,7 +597,7 @@ func main() {
 
 	a.Flag("scrape.name-escaping-scheme", `Method for escaping legacy invalid names when sending to Prometheus that does not support UTF-8. Can be one of "values", "underscores", or "dots".`).Default(scrape.DefaultNameEscapingScheme.String()).StringVar(&cfg.nameEscapingScheme)
 
-	a.Flag("enable-feature", "Comma separated feature names to enable. Valid options: agent, auto-gomaxprocs, auto-gomemlimit, concurrent-rule-eval, created-timestamp-zero-ingestion, delayed-compaction, exemplar-storage, expand-external-labels, extra-scrape-metrics, memory-snapshot-on-shutdown, native-histograms, new-service-discovery-manager, no-default-scrape-port, otlp-write-receiver, promql-experimental-functions, promql-delayed-name-removal, promql-per-step-stats, remote-write-receiver (DEPRECATED), utf8-names. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details.").
+	a.Flag("enable-feature", "Comma separated feature names to enable. Valid options: agent, auto-gomaxprocs, auto-gomemlimit, concurrent-rule-eval, created-timestamp-zero-ingestion, delayed-compaction, exemplar-storage, expand-external-labels, extra-scrape-metrics, memory-snapshot-on-shutdown, native-histograms, no-default-scrape-port, otlp-write-receiver, promql-experimental-functions, promql-delayed-name-removal, promql-per-step-stats, remote-write-receiver (DEPRECATED), utf8-names. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details.").
 		Default("").StringsVar(&cfg.featureList)
 
 	promlogflag.AddFlags(a, &cfg.promlogConfig)
@@ -907,6 +925,7 @@ func main() {
 		persistedStorage storage.Storage = localStorage
 		startTimeFn                      = localStorage.StartTime
 		minTimeBlocks    v1.MinTimeBlocks
+		blockBoundsFn    querysplit.BoundsFunc
 	)
 	if !agentMode {
 		// Storage is constructed eagerly here for both schemes. The historical
@@ -1005,6 +1024,7 @@ func main() {
 			}}
 			persistedStorage = bs
 			startTimeFn = bs.StartTime
+			blockBoundsFn = bs.BlockBounds
 		} else {
 			level.Info(logger).Log("msg", "Using pre-PR-377 historical TSDB storage scheme")
 			opts := cfg.tsdb.ToTSDBOptions()
@@ -1016,6 +1036,7 @@ func main() {
 			tsdbHistorical = &tsdbHistoricalStorage{db: db}
 			persistedStorage = tsdbHistorical
 			startTimeFn = tsdbHistorical.StartTime
+			blockBoundsFn = tsdbHistorical.BlockBounds
 			level.Info(logger).Log("msg", "TSDB storage started")
 			level.Debug(logger).Log(
 				"msg", "TSDB options",
@@ -1069,7 +1090,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	if cfg.enableNewSDManager {
+	// The discovery manager that keeps the unchanged discoverers running across
+	// configuration reloads is the default. The legacy manager is kept as a
+	// temporary fallback: PROMPP_FEATURES=disable_new_sd_manager.
+	if !cfg.disableNewSDManager {
 		{
 			discMgr := discovery.NewManager(ctxScrape, log.With(logger, "component", "discovery manager scrape"), prometheus.DefaultRegisterer, sdMetrics, discovery.Name("scrape"))
 			if discMgr == nil {
@@ -1197,11 +1221,10 @@ func main() {
 
 		ruleQueryOffset := time.Duration(cfgFile.GlobalConfig.RuleQueryOffset)
 		ruleManager, errTracker = rules.NewManager(&rules.ManagerOptions{
-			Queryable:       adapter,               // PP_CHANGES.md: rebuild on cpp
-			Engine:          queryEngine,           // PP_CHANGES.md: rebuild on cpp
-			FanoutQueryable: fanoutStorage,         // PP_CHANGES.md: rebuild on cpp
-			EngineQueryCtor: rules.EngineQueryFunc, // PP_CHANGES.md: rebuild on cpp
-			Batcher:         adapter,               // PP_CHANGES.md: rebuild on cpp
+			Queryable:       adapter,       // PP_CHANGES.md: rebuild on cpp
+			Engine:          queryEngine,   // PP_CHANGES.md: rebuild on cpp
+			FanoutQueryable: fanoutStorage, // PP_CHANGES.md: rebuild on cpp
+			Batcher:         adapter,       // PP_CHANGES.md: rebuild on cpp
 
 			NotifyFunc:             rules.SendAlerts(notifierManager, cfg.web.ExternalURL.String()),
 			Context:                ctxRule,
@@ -1213,6 +1236,7 @@ func main() {
 			ResendDelay:            time.Duration(cfg.resendDelay),
 			MaxConcurrentEvals:     cfg.maxConcurrentEvals,
 			ConcurrentEvalsEnabled: cfg.enableConcurrentRuleEval,
+			RuleInstantSelectCache: cfg.enableRuleInstantSelectCache,
 			DefaultRuleQueryOffset: func() time.Duration {
 				return ruleQueryOffset
 			},
@@ -1233,6 +1257,23 @@ func main() {
 	cfg.web.Storage = fanoutStorage
 	cfg.web.ExemplarStorage = localStorage
 	cfg.web.QueryEngine = queryEngine
+	// PP_CHANGES.md: split range queries by block bounds. Without the feature flag the bounds
+	// stay nil, and the server ignores the split header.
+	if cfg.queryRangeSplitEnabled {
+		cfg.web.QueryRangeSplitBounds = blockBoundsFn
+		cfg.web.QueryRangeSplit = querysplit.Options{
+			SeriesCount:        adapter.HeadSeriesCount,
+			Timeout:            time.Duration(cfg.queryTimeout),
+			MaxSamples:         cfg.queryMaxSamples,
+			DelayedNameRemoval: cfg.promqlEnableDelayedNameRemoval,
+		}
+		if downsamplingMS > 0 {
+			// Shortening the selection could switch the head from downsampled to raw.
+			cfg.web.QueryRangeSplit.AllowSplitRange = func(mint, maxt int64) bool {
+				return maxt-mint <= retentionMS
+			}
+		}
+	}
 	cfg.web.ScrapeManager = scrapeManager
 	cfg.web.RuleManager = ruleManager
 	cfg.web.Notifier = notifierManager
@@ -1929,6 +1970,21 @@ func (b *blockStorage) StartTime() (int64, error) {
 	return math.MaxInt64, nil
 }
 
+// BlockBounds returns the sorted bounds of loaded raw blocks for range-query planning.
+func (b *blockStorage) BlockBounds() []int64 {
+	blocks := b.m.Blocks()
+	bounds := make([]int64, 0, len(blocks)+1)
+	maxTime := int64(math.MinInt64)
+	for _, blk := range blocks {
+		if blk.IsDownsamplingBlock() {
+			continue
+		}
+		bounds = append(bounds, blk.Meta().MinTime)
+		maxTime = max(maxTime, blk.Meta().MaxTime)
+	}
+	return querysplit.BlockBounds(bounds, maxTime)
+}
+
 // tsdbHistoricalStorage adapts a tsdb.DB to serve persisted blocks as a
 // fanout secondary, while dropping appends so writes stay on the PP head path.
 type tsdbHistoricalStorage struct {
@@ -1956,6 +2012,18 @@ func (s *tsdbHistoricalStorage) StartTime() (int64, error) {
 		return blocks[0].Meta().MinTime, nil
 	}
 	return math.MaxInt64, nil
+}
+
+// BlockBounds returns the sorted bounds of the loaded blocks.
+func (s *tsdbHistoricalStorage) BlockBounds() []int64 {
+	blocks := s.db.Blocks()
+	bounds := make([]int64, 0, len(blocks)+1)
+	maxTime := int64(math.MinInt64)
+	for _, blk := range blocks {
+		bounds = append(bounds, blk.Meta().MinTime)
+		maxTime = max(maxTime, blk.Meta().MaxTime)
+	}
+	return querysplit.BlockBounds(bounds, maxTime)
 }
 
 // PP_CHANGES.md: rebuild on cpp
@@ -2305,9 +2373,9 @@ func (opts agentOptions) ToAgentOptions(outOfOrderTimeWindow int64) agent.Option
 	}
 }
 
-// discoveryManager interfaces the discovery manager. This is used to keep using
-// the manager that restarts SD's on reload for a few releases until we feel
-// the new manager can be enabled for all users.
+// discoveryManager interfaces the discovery manager. This is used to keep the
+// legacy manager, which restarts SD's on reload, available as a temporary
+// fallback (PROMPP_FEATURES=disable_new_sd_manager).
 type discoveryManager interface {
 	ApplyConfig(cfg map[string]discovery.Configs) error
 	Run() error

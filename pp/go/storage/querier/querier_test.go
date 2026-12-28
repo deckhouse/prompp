@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -15,7 +16,9 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/model"
 	"github.com/prometheus/prometheus/pp/go/storage"
 	"github.com/prometheus/prometheus/pp/go/storage/catalog"
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
@@ -48,8 +51,6 @@ type QuerierSuite struct {
 
 	hints          *prom_storage.SelectHints
 	scrapeInterval int64
-	retentionMS    int64
-	downsamplingMS int64
 }
 
 func TestQuerierSuite(t *testing.T) {
@@ -66,7 +67,6 @@ func (s *QuerierSuite) SetupTest() {
 		Range: 100,
 	}
 	s.scrapeInterval = 1
-	s.retentionMS = 10000
 }
 
 func (s *QuerierSuite) createDataDirectory() string {
@@ -124,7 +124,10 @@ func (s *QuerierSuite) TestOptimizationPredicateIsPerQuerier() {
 		q := querier.NewQuerier(
 			s.head,
 			querier.NewNoOpShardedDeduplicator,
-			0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS,
+			0,
+			2,
+			s.scrapeInterval,
+			0,
 			metrics,
 		)
 		s.T().Cleanup(func() { s.Require().NoError(q.Close()) })
@@ -205,7 +208,9 @@ func (s *QuerierSuite) TestOptimizationPredicateSkippedForIneligibleQueries() {
 	for _, c := range cases {
 		s.Run(c.name, func() {
 			s.Require().NoError(querier.SetSelectFuncOptimize(c.optimization))
-			q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, 1, 0, 0, cppbridge.NoDownsampling, nil)
+			q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, 1, 0, nil)
+			defer func() { s.Require().NoError(q.Close()) }()
+
 			calls := 0
 			q.IsPossibleToOptimize = func(
 				[]*cppbridge.LSSQueryResult,
@@ -221,7 +226,6 @@ func (s *QuerierSuite) TestOptimizationPredicateSkippedForIneligibleQueries() {
 			s.NotEmpty(storagetest.TimeSeriesFromSeriesSet(seriesSet, true))
 			s.Require().NoError(seriesSet.Err())
 			s.Zero(calls)
-			s.Require().NoError(q.Close())
 		})
 	}
 }
@@ -249,7 +253,7 @@ func (s *QuerierSuite) TestRangeQuery() {
 		*shard.LSS,
 		*shard.PerGoroutineShard,
 		*storage.Head,
-	](s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil)
+	](s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, _ := labels.NewMatcher(labels.MatchEqual, "__name__", "metric")
 
@@ -258,6 +262,48 @@ func (s *QuerierSuite) TestRangeQuery() {
 
 	// Assert
 	s.Equal(timeSeries, storagetest.TimeSeriesFromSeriesSet(seriesSet, true))
+}
+
+func (s *QuerierSuite) TestSeriesCount() {
+	// Arrange
+	s.appendTimeSeries([]storagetest.TimeSeries{
+		{
+			Labels:  labels.FromStrings("__name__", "metric", "job", "test"),
+			Samples: []cppbridge.Sample{{Timestamp: 0, Value: 1}},
+		},
+		{
+			Labels:  labels.FromStrings("__name__", "metric", "job", "test2"),
+			Samples: []cppbridge.Sample{{Timestamp: 0, Value: 10}},
+		},
+		{
+			Labels:  labels.FromStrings("__name__", "other", "job", "test"),
+			Samples: []cppbridge.Sample{{Timestamp: 0, Value: 100}},
+		},
+	})
+
+	q := querier.NewQuerier[*task.Generic[*shard.PerGoroutineShard],
+		*shard.DataStorage,
+		*shard.LSS,
+		*shard.PerGoroutineShard,
+		*storage.Head,
+	](s.head, querier.NewNoOpShardedDeduplicator, 0, 0, s.scrapeInterval, 0, nil)
+	defer func() { _ = q.Close() }()
+	metric := labels.MustNewMatcher(labels.MatchEqual, "__name__", "metric")
+	job := labels.MustNewMatcher(labels.MatchEqual, "job", "test")
+	missing := labels.MustNewMatcher(labels.MatchEqual, "__name__", "missing")
+
+	// Act
+	metricCount, metricErr := q.SeriesCount(s.context, metric)
+	jobCount, jobErr := q.SeriesCount(s.context, metric, job)
+	missingCount, missingErr := q.SeriesCount(s.context, missing)
+
+	// Assert
+	s.Require().NoError(metricErr)
+	s.Require().NoError(jobErr)
+	s.Require().NoError(missingErr)
+	s.Equal(2, metricCount)
+	s.Equal(1, jobCount)
+	s.Equal(0, missingCount)
 }
 
 func (s *QuerierSuite) TestRangeQueryWithoutMatching() {
@@ -277,7 +323,7 @@ func (s *QuerierSuite) TestRangeQueryWithoutMatching() {
 		*shard.LSS,
 		*shard.PerGoroutineShard,
 		*storage.Head,
-	](s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil)
+	](s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, _ := labels.NewMatcher(labels.MatchEqual, "__name__", "unknown_metric")
 
@@ -330,7 +376,7 @@ func (s *QuerierSuite) TestRangeQueryWithDataStorageLoading() {
 		*shard.LSS,
 		*shard.PerGoroutineShard,
 		*storage.Head,
-	](s.head, querier.NewNoOpShardedDeduplicator, 0, 3, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil)
+	](s.head, querier.NewNoOpShardedDeduplicator, 0, 3, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, _ := labels.NewMatcher(labels.MatchEqual, "__name__", "metric")
 
@@ -368,7 +414,7 @@ func (s *QuerierSuite) TestInstantQuery() {
 		*shard.LSS,
 		*shard.PerGoroutineShard,
 		*storage.Head,
-	](s.head, querier.NewNoOpShardedDeduplicator, 0, 0, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil)
+	](s.head, querier.NewNoOpShardedDeduplicator, 0, 0, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, _ := labels.NewMatcher(labels.MatchEqual, "__name__", "metric")
 
@@ -377,6 +423,130 @@ func (s *QuerierSuite) TestInstantQuery() {
 
 	// Assert
 	s.Equal(timeSeries, storagetest.TimeSeriesFromSeriesSet(seriesSet, true))
+}
+
+func (s *QuerierSuite) TestSparseLabelsAfterSelect() {
+	// Arrange
+	const (
+		metric         = "sparse_storage_labels"
+		seriesLabel    = "entry"
+		firstTimestamp = 12
+		lastTimestamp  = 13
+	)
+	s.Require().NoError(querier.SetSelectFuncOptimize("all"))
+	s.T().Cleanup(querier.SetDefaultOptimizeType)
+	h := s.head
+	s.T().Cleanup(func() { s.Require().NoError(h.Close()) })
+
+	// Each shard's native ID order is c, d, a, b; a and c have no samples.
+	want := make(map[string]cppbridge.Sample)
+	for _, sh := range s.head.Shards() {
+		s.Require().NoError(sh.LSSWithLock(func(target, _ *cppbridge.LabelSetStorage) error {
+			for i, entry := range []string{"c", "d", "a", "b"} {
+				name := fmt.Sprintf("%s-%d", entry, sh.ShardID())
+				id := target.FindOrEmplace(model.NewLabelSetBuilder().
+					Set(labels.MetricName, metric).
+					Set(seriesLabel, name).
+					Build()).LabelSetID
+
+				if i%2 == 0 {
+					continue
+				}
+
+				maxValue := float64(int(sh.ShardID())*10 + i)
+				sh.DataStorage().Encode(id, firstTimestamp, maxValue)
+				sh.DataStorage().Encode(id, lastTimestamp, -maxValue)
+				want[name] = cppbridge.Sample{Timestamp: firstTimestamp, Value: maxValue}
+			}
+
+			return nil
+		}))
+	}
+
+	q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 10, 15, s.scrapeInterval, 0, nil)
+	defer q.Close()
+
+	q.IsPossibleToOptimize = func([]*cppbridge.LSSQueryResult, *prom_storage.SelectHints, int64, int64) bool {
+		return true
+	}
+	matcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, metric)
+
+	for _, path := range []struct {
+		name       string
+		function   string
+		seriesType prom_storage.Series
+	}{
+		{name: "instant", seriesType: (*querier.InstantSeries)(nil)},
+		{name: "range", seriesType: (*querier.Series)(nil)},
+		{name: "aggregate", function: "max_over_time", seriesType: (*querier.AggrSeries)(nil)},
+		{name: "stale", function: "sum", seriesType: (*querier.StaleNaNSeries)(nil)},
+	} {
+		for _, order := range []struct {
+			name   string
+			sorted bool
+			labels []string
+		}{
+			{name: "id order", labels: []string{"d-0", "b-0", "d-1", "b-1"}},
+			{name: "label order", sorted: true, labels: []string{"b-0", "b-1", "d-0", "d-1"}},
+		} {
+			s.Run(path.name+"/"+order.name, func() {
+				// Act
+				hints := &prom_storage.SelectHints{Start: 10, End: 15, Step: 5, Range: 5, Func: path.function}
+				if path.name == "instant" {
+					hints = &prom_storage.SelectHints{Start: 10, End: firstTimestamp}
+				}
+
+				set := q.Select(s.context, order.sorted, hints, matcher)
+				runtime.GC()
+
+				var retained labels.Labels
+				var retainedValue string
+				results := make([]storagetest.TimeSeries, 0, len(want))
+
+				for set.Next() {
+					series := set.At()
+					lset := series.Labels()
+					if !lset.Has(seriesLabel) {
+						continue // The cross-series aggregate itself has no original series label.
+					}
+
+					s.Require().IsType(path.seriesType, series)
+
+					if len(results) == 0 {
+						retained = lset
+						retainedValue = lset.Get(seriesLabel)
+					}
+
+					results = append(results, storagetest.TimeSeriesFromSeries(series, nil, true)...)
+				}
+
+				s.Require().NoError(set.Err())
+				runtime.GC()
+
+				// Assert
+				s.Require().Len(results, len(order.labels))
+				s.Equal(order.labels[0], retained.Get(seriesLabel))
+				s.Equal(order.labels[0], retainedValue)
+
+				for i, name := range order.labels {
+					s.Equal(metric, results[i].Labels.Get(labels.MetricName))
+					s.Equal(name, results[i].Labels.Get(seriesLabel))
+					first := want[name]
+
+					switch path.name {
+					case "range":
+						s.Equal([]cppbridge.Sample{first, {Timestamp: lastTimestamp, Value: -first.Value}}, results[i].Samples)
+					case "instant", "aggregate":
+						s.Equal([]cppbridge.Sample{first}, results[i].Samples)
+					case "stale":
+						s.Require().Len(results[i].Samples, 1)
+						s.Equal(first.Timestamp, results[i].Samples[0].Timestamp)
+						s.True(value.IsStaleNaN(results[i].Samples[0].Value))
+					}
+				}
+			})
+		}
+	}
 }
 
 func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
@@ -399,7 +569,20 @@ func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 			},
 		},
 	}
-	s.appendTimeSeries(timeSeries)
+	// Scope both emitted series and both skipped slots to one shard.
+	// Give both query orders a skipped slot before each emitted series.
+	sh := s.head.Shards()[0]
+	s.Require().NoError(sh.LSSWithLock(func(target, _ *cppbridge.LabelSetStorage) error {
+		for _, job := range []string{"test-absent", "test2", "skip-before", "test"} {
+			target.FindOrEmplace(model.NewLabelSetBuilder().
+				Set(labels.MetricName, "metric").
+				Set("job", job).
+				Build())
+		}
+
+		return nil
+	}))
+	storagetest.MustAppendTimeSeriesToLSSAndDataStorage(sh.LSS(), sh.DataStorage(), timeSeries...)
 
 	timeSeriesAfterUnload := []storagetest.TimeSeries{
 		{
@@ -421,17 +604,30 @@ func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 		*shard.LSS,
 		*shard.PerGoroutineShard,
 		*storage.Head,
-	](s.head, querier.NewNoOpShardedDeduplicator, 0, 0, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil)
+	](s.head, querier.NewNoOpShardedDeduplicator, 0, 0, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, _ := labels.NewMatcher(labels.MatchEqual, "__name__", "metric")
 
 	// Act
 	s.Require().NoError(services.UnloadUnusedSeriesDataWithHead(s.head))
-	s.appendTimeSeries(timeSeriesAfterUnload)
-	seriesSet := q.Select(s.context, false, &prom_storage.SelectHints{}, matcher)
+	storagetest.MustAppendTimeSeriesToLSSAndDataStorage(sh.LSS(), sh.DataStorage(), timeSeriesAfterUnload...)
+	limitHints := &prom_storage.SelectHints{Func: "series", Limit: 1}
+	limitedSorted := q.Select(s.context, true, limitHints, matcher)
+	sorted := q.Select(s.context, true, &prom_storage.SelectHints{Func: limitHints.Func}, matcher)
+	byID := q.Select(s.context, false, &prom_storage.SelectHints{Limit: limitHints.Limit}, matcher)
+	limitedByID := q.Select(s.context, false, limitHints, matcher)
+	runtime.GC()
 
 	// Assert
-	s.Equal([]storagetest.TimeSeries{
+	s.Require().NoError(sorted.Err())
+	s.Require().NoError(byID.Err())
+	s.Require().True(sorted.Next())
+	first := sorted.At()
+	s.Require().IsType((*querier.InstantSeries)(nil), first)
+
+	actual := storagetest.TimeSeriesFromSeries(first, nil, true)
+	actual = append(actual, storagetest.TimeSeriesFromSeriesSet(sorted, true)...)
+	expected := []storagetest.TimeSeries{
 		{
 			Labels: timeSeries[0].Labels,
 			Samples: []cppbridge.Sample{
@@ -444,7 +640,13 @@ func (s *QuerierSuite) TestInstantQueryWithDataStorageLoading() {
 				{Timestamp: 0, Value: 10},
 			},
 		},
-	}, storagetest.TimeSeriesFromSeriesSet(seriesSet, true))
+	}
+	s.Equal(expected, actual)
+	s.Equal([]storagetest.TimeSeries{expected[1], expected[0]}, storagetest.TimeSeriesFromSeriesSet(byID, true))
+	s.Equal(expected[:1], storagetest.TimeSeriesFromSeriesSet(limitedSorted, true))
+	s.Equal(expected[1:], storagetest.TimeSeriesFromSeriesSet(limitedByID, true))
+	s.Require().NoError(limitedSorted.Err())
+	s.Require().NoError(limitedByID.Err())
 }
 
 func (s *QuerierSuite) TestLabelNames() {
@@ -465,9 +667,7 @@ func (s *QuerierSuite) TestLabelNames() {
 	}
 	s.appendTimeSeries(timeSeries)
 
-	q := querier.NewQuerier(
-		s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil,
-	)
+	q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, err := labels.NewMatcher(labels.MatchEqual, "__name__", "metric0")
 	s.Require().NoError(err)
@@ -498,9 +698,7 @@ func (s *QuerierSuite) TestSelectSortSeriesFlag() {
 		return slices.IsSortedFunc(series, func(a, b storagetest.TimeSeries) int { return labels.Compare(a.Labels, b.Labels) })
 	}
 	selectSeries := func(sortSeries bool, hints *prom_storage.SelectHints) []storagetest.TimeSeries {
-		q := querier.NewQuerier(
-			s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil,
-		)
+		q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 		defer func() { _ = q.Close() }()
 		return storagetest.TimeSeriesFromSeriesSet(q.Select(s.context, sortSeries, hints, matcher), true)
 	}
@@ -543,9 +741,7 @@ func (s *QuerierSuite) TestLabelNamesWithLimit() {
 	}
 	s.appendTimeSeries(timeSeries)
 
-	q := querier.NewQuerier(
-		s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil,
-	)
+	q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, err := labels.NewMatcher(labels.MatchEqual, "__name__", "metric0")
 	s.Require().NoError(err)
@@ -578,9 +774,7 @@ func (s *QuerierSuite) TestLabelNamesNoMatches() {
 	}
 	s.appendTimeSeries(timeSeries)
 
-	q := querier.NewQuerier(
-		s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil,
-	)
+	q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, err := labels.NewMatcher(labels.MatchEqual, "__name__", "metric3")
 	s.Require().NoError(err)
@@ -613,9 +807,7 @@ func (s *QuerierSuite) TestLabelValues() {
 	}
 	s.appendTimeSeries(timeSeries)
 
-	q := querier.NewQuerier(
-		s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil,
-	)
+	q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, err := labels.NewMatcher(labels.MatchRegexp, "__name__", "metric.*")
 	s.Require().NoError(err)
@@ -648,9 +840,7 @@ func (s *QuerierSuite) TestLabelValuesNoMatches() {
 	}
 	s.appendTimeSeries(timeSeries)
 
-	q := querier.NewQuerier(
-		s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil,
-	)
+	q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, err := labels.NewMatcher(labels.MatchEqual, "__name__", "metric2")
 	s.Require().NoError(err)
@@ -683,9 +873,7 @@ func (s *QuerierSuite) TestLabelValuesNoMatchesOnName() {
 	}
 	s.appendTimeSeries(timeSeries)
 
-	q := querier.NewQuerier(
-		s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, s.retentionMS, s.downsamplingMS, nil,
-	)
+	q := querier.NewQuerier(s.head, querier.NewNoOpShardedDeduplicator, 0, 2, s.scrapeInterval, 0, nil)
 	defer func() { _ = q.Close() }()
 	matcher, err := labels.NewMatcher(labels.MatchRegexp, "__name__", "metric.*")
 	s.Require().NoError(err)
@@ -705,14 +893,13 @@ func (s *QuerierSuite) TestWouldDownsampleFalseWhenRangeLessThanRetention() {
 	q := querier.NewQuerier(
 		s.head,
 		querier.NewNoOpShardedDeduplicator,
-		0,     // mint
-		5000,  // maxt (range = 5000, less than 10000 retention)
-		1,     // scrapeInterval
-		0,     // headMinTSMS
-		10000, // retentionMS
-		60000, // downsamplingMS (not applied)
+		0,    // mint
+		5000, // maxt (range = 5000, less than 10000 retention)
+		1,    // scrapeInterval
+		0,    // headMinTSMS
 		nil,
 	)
+	q.SetDownsampling(10000, 60000)
 	defer func() { _ = q.Close() }()
 
 	// Act
@@ -731,10 +918,9 @@ func (s *QuerierSuite) TestWouldDownsampleTrueWhenRangeGreaterThanRetention() {
 		15000, // maxt (range = 15000, greater than 10000 retention)
 		1,     // scrapeInterval
 		0,     // headMinTSMS
-		10000, // retentionMS
-		60000, // downsamplingMS
 		nil,
 	)
+	q.SetDownsampling(10000, 60000)
 	defer func() { _ = q.Close() }()
 
 	// Act
@@ -749,14 +935,13 @@ func (s *QuerierSuite) TestWouldDownsampleFalseWhenDownsamplingDisabled() {
 	q := querier.NewQuerier(
 		s.head,
 		querier.NewNoOpShardedDeduplicator,
-		0,                        // mint
-		15000,                    // maxt (range = 15000, greater than 10000 retention)
-		1,                        // scrapeInterval
-		0,                        // headMinTSMS
-		10000,                    // retentionMS
-		cppbridge.NoDownsampling, // downsamplingMS disabled
+		0,     // mint
+		15000, // maxt (range = 15000, greater than 10000 retention)
+		1,     // scrapeInterval
+		0,     // headMinTSMS
 		nil,
 	)
+	q.SetDownsampling(10000, cppbridge.NoDownsampling)
 	defer func() { _ = q.Close() }()
 
 	// Act
@@ -792,10 +977,9 @@ func (s *QuerierSuite) TestSelectRangeBypassesDownsamplingForRateFunction() {
 		12000, // maxt (range = 12s > 5s retention)
 		1000,  // scrapeInterval (1s)
 		0,     // headMinTSMS
-		5000,  // retentionMS
-		downsamplingMS,
 		nil,
 	)
+	q.SetDownsampling(5000, downsamplingMS)
 	defer func() { _ = q.Close() }()
 
 	matcher := labels.MustNewMatcher(labels.MatchEqual, "__name__", "http_requests_total")
@@ -843,10 +1027,9 @@ func (s *QuerierSuite) TestSelectRangeDoesNotBypassDownsamplingForNonRateFunctio
 		12000, // maxt
 		1000,  // scrapeInterval
 		0,     // headMinTSMS
-		5000,  // retentionMS
-		downsamplingMS,
 		nil,
 	)
+	q.SetDownsampling(5000, downsamplingMS)
 	defer func() { _ = q.Close() }()
 
 	matcher := labels.MustNewMatcher(labels.MatchEqual, "__name__", "http_requests_total")
@@ -890,14 +1073,13 @@ func (s *QuerierSuite) TestSelectRangeNoBypassWhenDownsamplingDisabled() {
 	q := querier.NewQuerier(
 		s.head,
 		querier.NewNoOpShardedDeduplicator,
-		0,                        // mint
-		12000,                    // maxt
-		1000,                     // scrapeInterval
-		0,                        // headMinTSMS
-		5000,                     // retentionMS
-		cppbridge.NoDownsampling, // disabled
+		0,     // mint
+		12000, // maxt
+		1000,  // scrapeInterval
+		0,     // headMinTSMS
 		nil,
 	)
+	q.SetDownsampling(5000, cppbridge.NoDownsampling)
 	defer func() { _ = q.Close() }()
 
 	matcher := labels.MustNewMatcher(labels.MatchEqual, "__name__", "http_requests_total")
@@ -941,10 +1123,9 @@ func (s *QuerierSuite) TestSelectRangeBypassDownsamplingForIncreaseFunction() {
 		10000, // maxt (range = 10s > 5s retention)
 		1000,  // scrapeInterval
 		0,     // headMinTSMS
-		5000,  // retentionMS
-		downsamplingMS,
 		nil,
 	)
+	q.SetDownsampling(5000, downsamplingMS)
 	defer func() { _ = q.Close() }()
 
 	matcher := labels.MustNewMatcher(labels.MatchEqual, "__name__", "errors_total")

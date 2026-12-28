@@ -47,12 +47,12 @@ func (ds *DataStorage) DecodeSegment(decoder *cppbridge.HeadWalDecoder, data []b
 	return decoder.DecodeToDataStorage(data, ds.dataStorage)
 }
 
-// InstantQuery make instant query to data storage and fills samples in instant series.
+// InstantQuery fills instant sample slots in the order of ids.
 func (ds *DataStorage) InstantQuery(
 	targetTimestamp int64,
 	ids []uint32,
 	samples uintptr,
-) cppbridge.DataStorageQueryResult {
+) cppbridge.InstantQueryResult {
 	ds.locker.RLock()
 	res := ds.dataStorage.InstantQuery(targetTimestamp, ids, samples)
 	ds.locker.RUnlock()
@@ -86,8 +86,7 @@ func (ds *DataStorage) QueryFinal(queriers []uintptr) {
 	ds.locker.RUnlock()
 }
 
-// QueryStaleNaNSeries fills the first sample timestamp (Prometheus ms) and the series id for each
-// series in ids directly into the C-shared series slice (pointed to by series).
+// QueryStaleNaNSeries fills the native series slots in the order of ids.
 func (ds *DataStorage) QueryStaleNaNSeries(ids []uint32, series uintptr) {
 	ds.locker.RLock()
 	ds.dataStorage.QueryStaleNaNSeries(ids, series)
@@ -151,12 +150,12 @@ func (ds *DataStorage) CreateRevertableLoader(
 	return ds.dataStorage.CreateRevertableLoader(lss, lsIDBatchSize)
 }
 
-// GetQueriedSeriesBitset gets the queried series bitset memory.
-func (ds *DataStorage) GetQueriedSeriesBitset() []byte {
-	return ds.dataStorage.GetQueriedSeriesBitset()
+// GetPinnedSeriesBitset gets the pinned series bitset memory.
+func (ds *DataStorage) GetPinnedSeriesBitset() []byte {
+	return ds.dataStorage.GetPinnedSeriesBitset()
 }
 
-// SetQueriedSeriesBitset sets the queried series bitset.
-func (ds *DataStorage) SetQueriedSeriesBitset(bitset []byte) bool {
-	return ds.dataStorage.SetQueriedSeriesBitset(bitset)
+// SetPinnedSeriesBitset sets the pinned series bitset.
+func (ds *DataStorage) SetPinnedSeriesBitset(bitset []byte) bool {
+	return ds.dataStorage.SetPinnedSeriesBitset(bitset)
 }

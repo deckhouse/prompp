@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.8.22 / 2026-12-28
+
+### Features
+1. **`prompptool head-log` prints the head catalog.** The new subcommand lists the heads of `head.log` with their creation time, status and corruption mark; `-t` adds totals by status, `-d` includes deleted heads and `-r` prints the raw records. The file is opened read-only, so the command is safe next to a running server (#636).
+2. **Block files can be marked cold to lower the container working set.** With `PROMPP_FEATURES=enable_madvise_cold[=interval]` (default `1m`, minimum `10s`), Prom++ periodically calls `madvise(MADV_COLD)` on the mapped index and chunk files of blocks. The pages stay in the page cache and readahead keeps working, but they no longer count in `container_memory_working_set_bytes`. It needs Linux 5.4 or newer; on an older kernel one warning is logged and nothing starts. Without the feature option nothing changes (#641).
+
+### Fixes
+1. **Relabeling no longer loses or duplicates series of a request.** The second relabeling pass could start from the wrong series. A remote write request with several samples in one time series could then silently lose the first new series of a shard, with a success response to the sender. A scrape with dropped series or with target labels on a head with several shards could write duplicate samples to the WAL and inflate `scrape_samples_post_metric_relabeling` and the sample limit count (#647).
+2. **Series with duplicate label names are no longer stored.** A Remote Write request skips each series that repeats a label name, including a second `__name__` and a repeat with an empty value, and writes the other series of the request, as upstream Prometheus does; the skipped series are counted in `prompp_remote_write_duplicate_label_name_series_skipped_total`. A Prometheus or OpenMetrics scrape that repeats a label name with non-empty values, including a second `__name__`, fails with an error (#611).
+3. **Remote write counts failed and retried samples as upstream Prometheus does.** `prometheus_remote_storage_samples_failed_total` now counts only samples that are dropped after a non-recoverable answer (4xx except 429, 3xx) and no longer grows on recoverable errors; those are counted in `prometheus_remote_storage_samples_retried_total`. Delivered messages are no longer counted again in `bytes_total` and `samples_retried_total` on each retry. An alert on `samples_failed_total` stops firing during a receiver outage with 5xx answers and starts firing on rejected data. A send that is cancelled at shutdown or reconfiguration counts in neither counter (#637).
+4. **Head queries release native memory when the querier closes.** The buffers of a query and of a streamed remote read are freed at `Close` instead of at a later garbage collection, and an iterator that is used after `Close` stops instead of reading freed memory (#614).
+5. **A damaged record in a version 1 `head.log` no longer crashes the start.** The catalog logs the error and drops the damaged tail, as it already does for a truncated log (#636).
+6. **Dependency security updates.** Updated the web UI package `sanitize-html` to 2.18.2 (GHSA-8g6g-w2rq-xcmc) and its dependency `domutils` to 4.1.2 (GHSA-pvqx-4ghw-x6gp, GHSA-67qx-9g9r-35qr); the production npm audit reports no known vulnerabilities. The direct requirement on `github.com/grpc-ecosystem/grpc-gateway` v1 is replaced by v2 2.29.0 in `go.mod` (GHSA-6gx8-r37x-4vw8, #645); the package is used only by code generation tools and is absent from the shipped binaries. `golang.org/x/net` is updated to v0.64.0 in the `remote_storage` example and the block converter tool (GO-2026-7052, GO-2026-7051, #644). The two AWS S3 Crypto SDK advisories (GO-2022-0646 and GO-2022-0635) remain covered by the existing VEX exclusions because the affected package is absent from the shipped binaries.
+
+### Performance
+1. **Head queries build series labels in batches.** Labels of range and chunk queries, and of instant queries with `PROMPP_FEATURES=enable_instant_query_feature`, are serialized in batches of up to 64 series and 16 KiB instead of one call and one buffer for each series, and the references of a shard's series are fetched in one call. In the benchmark of the pull request, sorted iteration over sparse range results used 42% less CPU. With `enable_instant_query_feature`, a full `/api/v1/series` request made about 90% fewer Go allocations in the benchmark, `/api/v1/series` with `limit` builds labels for at most `limit` series of each shard, and a failed instant read of the head is returned as a query error. A failure of label serialization is now returned as a query error on each path (#629, #633).
+2. **Compaction of persisted blocks uses less CPU.** Vertical merges skip heap updates for consecutive non-overlapping chunks and reuse their iterators, and the index writer builds postings in batches twice as large: about 8% less CPU for a full compaction of three 6-hour blocks, for about 12 MiB more peak Go heap. The on-disk format is unchanged (#620, #623).
+
+## v0.8.21 / 2026-12-19
+
+### Features
+1. **Range queries can be split by block bounds on request.** With `PROMPP_FEATURES=enable_query_range_split`, an API range query that carries the `X-PromPP-Query-Split` header is split into sub-ranges near the block bounds, the sub-queries run concurrently and their results are merged into the same response as the unsplit query. Without the feature option the header is ignored and nothing changes (#586).
+
+### Fixes
+1. **Unloading series data no longer corrupts memory after an out-of-order merge.** The out-of-order merge could rewrite the chunks of a series between the moment the unload snapshot was taken and the moment it was applied, so the unloader trimmed the wrong chunk: an out-of-bounds read or a memory move of about 4 GB. A series rewritten by the merge is now pinned, like a queried series, and is not unloaded. The `queried_series` bitmap and its metrics are renamed to `pinned_series`; the on-disk file name and format are unchanged (#634).
+2. **`promtool test rules` no longer fails depending on the time of day.** The test storage uses a fixed clock, so a wall-clock head rotation cannot discard the samples of a test (#616).
+3. **Go updated to 1.26.12.** Both the CI image and the werf build include the fixes for five standard-library advisories in `net/http`, `net/http/httputil` and `mime/multipart` (GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037). The Go base images move from Alpine 3.23 to Alpine 3.24, because Go 1.26.12 is not published for Alpine 3.23.
+4. **Dependency security updates.** Updated `golang.org/x/net` to v0.64.0 (GO-2026-7052, GO-2026-7051) with `golang.org/x/crypto` v0.60.0, and the web UI package `http-proxy-middleware` to 3.0.11 (GHSA-vp89-2qrg-8fwc, GHSA-hvp5-3mrg-q5hg). The production npm audit reports no known vulnerabilities. The two AWS S3 Crypto SDK advisories (GO-2022-0646 and GO-2022-0635) remain covered by the existing VEX exclusions because the affected package is absent from the shipped binaries.
+
+### Performance
+1. **Rules evaluate the parsed expression instead of parsing its text on every tick.** Recording and alerting rules clone the parsed AST and take a query tracker slot only while the query runs. An optional cache, `PROMPP_FEATURES=enable_rule_instant_select_cache`, reuses instant selections of the active head within one evaluation phase of a group; a repeated read can then miss samples that arrived after the first read in that phase. In the 0.8 line the cache also needs `enable_instant_query_feature` (#625).
+2. **Head queries look up the index in parallel across shards.** Postings intersection and sorting now run in the shard tasks instead of one shard at a time on the request goroutine: median `Select` latency on 200,000 matches across four shards fell by 34% for instant, 18% for range and 34% for chunk queries. The stage metrics report `stage="lss_query"` in place of `stage="lss_query_selector"` (#613).
+3. **Head queries use less temporary memory for series IDs.** The querier starts from the smallest positive matcher and filters its series IDs in one buffer (#626).
+4. **Compaction of persisted blocks uses less CPU and allocates less.** Symbol lookups use a dense offset table (about 27% less compaction CPU on three 6-hour blocks), non-overlapping blocks skip the chunk heap, the current series is cached during chunk series merges, vertical merges reuse their iterators, and postings batches use direct addressing and reuse the sorted label names. The on-disk format is unchanged (#617, #618, #619, #621, #622, #624).
+
+### Other
+1. **Fuzz targets have more seed inputs.** Nine targets for the catalog codecs, XOR chunks, the Prometheus and OpenMetrics parsers, PromQL selectors and the HTTP API run more short, truncated and malformed inputs in a regular `go test` (#627).
+
+## v0.8.20 / 2026-11-26
+
+### Fixes
+1. **PromQL selectors with `offset` or `@` use the correct time range.** Queries against the head use each selector's own range, preventing empty results when a query combines selectors evaluated at different times (#594).
+2. **Truncated Prometheus and OpenMetrics scrape responses are parsed safely.** The parser stops at the end of the response buffer. A final Prometheus sample or OpenMetrics end marker is still accepted without a trailing newline (#596).
+3. **Scrape parsing clears stale data after invalid UTF-8 and keeps metadata available while it is read.** A reused parser discards the previous response on an encoding error, and garbage collection no longer frees the parser while its metadata is in use (#595).
+4. **Negative `__sample_limit__` overrides preserve the configured scrape limit.** A negative label value is ignored so the limit configured for the scrape job still applies (#593).
+5. **Numeric sample encoding handles extreme values safely.** The encoder checks the range before narrowing a value or calculating an integer delta, avoiding out-of-range conversions and integer overflow (#591).
+6. **Go dependency security updates.** Updated OpenTelemetry Go core, SDK and trace to v1.47.0 (#609, #610) and Gorilla WebSocket to v1.5.4-0.20240701034025-d67f41855da4 (GO-2026-6278). The two AWS S3 Crypto SDK advisories (GO-2022-0646 and GO-2022-0635) remain covered by the existing VEX exclusions because the affected package is absent from the shipped binaries.
+7. **Web UI dependency security update.** Updated i18next to 26.3.4 to address GHSA-6jcc-5g8w-32mx. The production npm audit reports no known vulnerabilities.
+
+### Performance
+1. **Head queries skip sorting when the caller does not require ordered series.** PromQL can read matching series directly from each shard without sorting or merging them by label. Callers that request sorted results still receive them (#600).
+
 ## v0.8.19 / 2026-11-12
 
 ### Fixes

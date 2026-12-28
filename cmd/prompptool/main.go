@@ -48,9 +48,13 @@ func main() {
 	var persistHeadCmd cmdPersistHead
 	registerCmdPersistHead(&persistHeadCmd, persistHeadClause)
 
-	blocksClause := app.Command("blocks", "Converting prometheus wal to tsdb-blocks.")
+	blocksClause := app.Command("blocks", "List the TSDB blocks in the working directory.")
 	var blocksCmd cmdBlocks
 	registerCmdBlocks(&blocksCmd, blocksClause)
+
+	headLogClause := app.Command("head-log", "Print the heads of the Prom++ head catalog (head.log). Opened read-only.")
+	var headLogCmd cmdHeadLog
+	registerCmdHeadLog(&headLogCmd, headLogClause)
 
 	cmd := kingpin.MustParse(app.Parse(os.Args[1:]))
 	logger := initLogger(*verbose)
@@ -78,6 +82,11 @@ func main() {
 	case blocksClause.FullCommand():
 		if err := blocksCmd.Do(ctx, workingDir, logger, nil); err != nil {
 			level.Error(logger).Log("msg", "fail to list blocks", "error", err)
+			os.Exit(1)
+		}
+	case headLogClause.FullCommand():
+		if err := headLogCmd.Do(os.Stdout, workingDir); err != nil {
+			level.Error(logger).Log("msg", "fail to read head catalog", "error", err)
 			os.Exit(1)
 		}
 	}
@@ -111,14 +120,23 @@ func initLogHandler(logger log.Logger) {
 // noopFlagConfig is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 type noopFlagConfig struct{}
 
+// DisableNewSDManager is a no-op implementation of the FlagConfig interface.
+func (noopFlagConfig) DisableNewSDManager() {}
+
 // DisableBlockManagerStorage is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 func (noopFlagConfig) DisableBlockManagerStorage() {}
 
-// SetDownsampling sets the downsampling duration for the flagConfig.
-func (noopFlagConfig) SetDownsampling(model.Duration) {}
-
 // EnableNewUI is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 func (noopFlagConfig) EnableNewUI() {}
+
+// EnableQueryRangeSplit is a no-op FlagConfig method because prompptool does not serve queries.
+func (noopFlagConfig) EnableQueryRangeSplit() {}
+
+// EnableRuleInstantSelectCache is a no-op FlagConfig method because prompptool does not evaluate rules.
+func (noopFlagConfig) EnableRuleInstantSelectCache() {}
+
+// SetDownsampling is a no-op FlagConfig method because prompptool does not configure downsampling.
+func (noopFlagConfig) SetDownsampling(model.Duration) {}
 
 // SetLabelReplaceCacheSize is a no-op FlagConfig method.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}

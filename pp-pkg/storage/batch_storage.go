@@ -104,15 +104,16 @@ func (bs *BatchStorage) Querier(mint, maxt int64) (storage.Querier, error) {
 		aTimeInterval.MaxT = max(interval.MaxT, aTimeInterval.MaxT)
 	}
 
-	return querier.NewQuerier(
+	q := querier.NewQuerier(
 		bs.transactionHead,
 		querier.NewNoOpShardedDeduplicator,
 		mint,
 		maxt,
 		bs.adapter.scrapeInterval.Load(),
 		aTimeInterval.MinT,
-		bs.adapter.opts.RetentionMS,
-		bs.adapter.opts.DownsamplingMS,
 		nil,
-	), nil
+	)
+	q.SetDownsampling(bs.adapter.opts.RetentionMS, bs.adapter.opts.DownsamplingMS)
+
+	return q, nil
 }

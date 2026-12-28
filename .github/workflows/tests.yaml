@@ -320,8 +320,9 @@ jobs:
               mkdir -p .cache
 
               # Tests for our packages (Makefile default pkgs = ./pp/go/... ./pp-pkg/...).
+              # -timeout 30m: per-package timeout (default 10m) — pp/go/storage/querier exceeds 10m on arm64 under asan+coverage.
               FLAGS=\$(./pp/scripts/ci_get_go_test_flags.sh)
-              make test GO_ONLY=1 args=\"\$FLAGS -cover -count=1 -coverprofile=coverage.txt -covermode=atomic\" 2>&1 | tee report.txt
+              make test GO_ONLY=1 args=\"\$FLAGS -cover -count=1 -coverprofile=coverage.txt -covermode=atomic -timeout 30m\" 2>&1 | tee report.txt
 
               # reports
               cat report.txt | go-junit-report > report.xml
