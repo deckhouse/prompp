@@ -118,6 +118,14 @@ func FuzzScraperHashdexAgainstTextparse(f *testing.F) {
 		}
 
 		cppResult := parseCopy(t, newScraperHashdex(openMetrics), in)
+		if goResult.hasDuplicateLabelName {
+			// The Go parser accepts a repeated label name, and the TSDB rejects the series later.
+			// The hashdex must reject it at once, like the TSDB does: empty values are not duplicates.
+			if !errors.Is(cppResult.err, cppbridge.ErrScraperDuplicateLabelName) {
+				t.Fatalf("the C++ parser did not reject a repeated label name: %v", cppResult.err)
+			}
+			return
+		}
 
 		if cppResult.err != nil {
 			t.Fatalf("the C++ parser rejected a body the Go parser accepted: %v", cppResult.err)
@@ -305,6 +313,8 @@ type textparseResult struct {
 	series   int
 	metadata []string
 	err      error
+	// hasDuplicateLabelName is true if a series has a repeated label name with non-empty values.
+	hasDuplicateLabelName bool
 }
 
 // parseWithTextparse drains the upstream Go parser over its own copy of the
@@ -339,6 +349,11 @@ func parseWithTextparse(t *testing.T, in []byte, openMetrics bool) textparseResu
 			// gets counted would not be fully parsed.
 			_, _, _ = p.Series()
 			result.series++
+			var lset labels.Labels
+			p.Metric(&lset)
+			if _, ok := lset.WithoutEmpty().HasDuplicateLabelNames(); ok {
+				result.hasDuplicateLabelName = true
+			}
 		case textparse.EntryHelp:
 			name, text := p.Help()
 			result.metadata = append(result.metadata, canonicalMetadataEntry("help", name, text))

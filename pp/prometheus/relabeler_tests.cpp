@@ -260,25 +260,6 @@ TEST_F(PerGoroutineRelabelerFixture, KeepOnNotFoundInCache) {
   EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
 }
 
-TEST_F(PerGoroutineRelabelerFixture, InnerSeriesAlreadyAdded) {
-  // Arrange
-  const RelabelConfig config{.source_labels = {{"job"}}, .regex = "abc", .action = rKeep};
-  const StatelessRelabeler stateless_relabeler(std::initializer_list{&config});
-  hx_.emplace_back({{"__name__", "value"}, {"job", "abc"}}, {{1000, 0.1}});
-  PerGoroutineRelabeler relabeler{kNumberOfShards, 1};
-
-  // Act
-  relabeler.input_relabeling(lss_, lss_, cache_, hx_, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_);
-  relabeler.input_relabeling(lss_, lss_, cache_, hx_, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_);
-
-  // Assert
-  EXPECT_EQ(relabeled_results_[0].size(), 0);
-  EXPECT_EQ(relabeled_results_[1].size(), 0);
-  EXPECT_EQ(shards_inner_series_[0].size(), 0);
-  EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 0}}, shards_inner_series_[1].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
-}
-
 TEST_F(PerGoroutineRelabelerFixture, KeepOnFoundInCache) {
   // Arrange
   const RelabelConfig config{.source_labels = {{"job"}}, .regex = "abc", .action = rKeep};
@@ -397,9 +378,6 @@ TEST_F(PerGoroutineRelabelerFixture, InputRelabelingWithStalenans_Default) {
   relabeler.input_relabeling_with_stalenans(lss_, lss_, cache_, hx_, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_, 1000);
   PerGoroutineRelabeler::append_relabeler_series(lss_, shards_inner_series_[1], relabeled_results_[1], update_data);
   PerGoroutineRelabeler::track_stale_nans(shards_inner_series_, state, 1000);
-
-  // Act
-  relabeler.input_relabeling(lss_, lss_, cache_, hx_, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_);
   reset();
   relabeler.input_relabeling_with_stalenans(lss_, lss_, cache_, HashdexTest{}, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_, 2000);
   PerGoroutineRelabeler::track_stale_nans(shards_inner_series_, state, 2000);
@@ -621,6 +599,171 @@ TEST_F(PerGoroutineRelabelerFixture, SampleLimitExceeded) {
   EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
 }
 
+TEST_F(PerGoroutineRelabelerFixture, SeriesRelabeledToAnotherShardBeforeNewSeries) {
+  // Arrange
+  const RelabelConfig config{.separator = ";", .regex = ".*", .target_label = "replaced", .replacement = "blabla", .action = rReplace};
+  const StatelessRelabeler stateless_relabeler(std::initializer_list{&config});
+  PerGoroutineRelabeler relabeler{kNumberOfShards, 1};
+  RelabelerStateUpdate update_data;
+  hx_.emplace_back({{"__name__", "booom"}, {"jab", "baj"}, {"job", "baj"}}, {{1000, 0.1}});
+  relabeler.input_relabeling(lss_, lss_, cache_, hx_, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_);
+  PerGoroutineRelabeler::append_relabeler_series(lss_, shards_inner_series_[0], relabeled_results_[0], update_data);
+  cache_.update(update_data, 0);
+  reset();
+  stats_ = Stats{};
+  hx_.emplace_back({{"__name__", "value"}, {"job", "abc"}}, {{2000, 0.2}});
+
+  // Act
+  const auto resolved_from_cache = relabeler.input_relabeling_from_cache(lss_, lss_, cache_, hx_, o_, stats_, shards_inner_series_);
+  relabeler.input_relabeling(lss_, lss_, cache_, hx_, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_);
+
+  // Assert
+  EXPECT_FALSE(resolved_from_cache);
+  EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 1}}, shards_inner_series_[0].data()));
+  EXPECT_EQ(shards_inner_series_[1].size(), 0);
+  EXPECT_EQ(relabeled_results_[0].size() + relabeled_results_[1].size(), 1);
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
+}
+
+// The pass that reads the cache stops at the first series that is not in the cache, the relabeling pass must continue
+// from that series.
+class RelabelingPartialMissFixture : public testing::Test {
+ protected:
+  using PerGoroutineRelabeler = PromPP::Prometheus::Relabel::PerGoroutineRelabeler<std::vector>;
+
+  static constexpr uint16_t kNumberOfShards = 1;
+  static constexpr uint32_t kDroppedLsId = 0;
+  static constexpr uint32_t kKeptLsId = 1;
+  static constexpr uint32_t kNewLsId = 2;
+
+  const RelabelConfig config_{.source_labels = {{"job"}}, .regex = "abc", .action = rKeep};
+  const StatelessRelabeler stateless_relabeler_{std::initializer_list{&config_}};
+  PromPP::Prometheus::Relabel::RelabelerOptions options_;
+  PromPP::Prometheus::Relabel::Cache cache_;
+  EncodingBimap<BareBones::Vector> lss_;
+  Stats stats_;
+  PerGoroutineRelabeler relabeler_{kNumberOfShards, 0};
+  std::vector<InnerSeries> shards_inner_series_{kNumberOfShards};
+  std::vector<RelabeledSeries> shards_relabeled_series_{kNumberOfShards};
+
+  void SetUp() final {
+    const HashdexTest cached_series{
+        {{{"__name__", "dropped"}, {"job", "other"}}, {{1000, 0.1}}},
+        {{{"__name__", "kept"}, {"job", "abc"}}, {{1000, 0.2}}},
+    };
+    relabel(cached_series);
+    shards_inner_series_[0].reset();
+    stats_ = Stats{};
+  }
+
+  bool relabel(const HashdexTest& hashdex) {
+    if (relabeler_.input_relabeling_from_cache(lss_, lss_, cache_, hashdex, options_, stats_, shards_inner_series_)) {
+      return true;
+    }
+
+    relabeler_.input_relabeling(lss_, lss_, cache_, hashdex, options_, stateless_relabeler_, stats_, shards_inner_series_, shards_relabeled_series_);
+    return false;
+  }
+};
+
+TEST_F(RelabelingPartialMissFixture, CachedDropBeforeNewSeries) {
+  // Arrange
+  const HashdexTest hashdex{
+      {{{"__name__", "dropped"}, {"job", "other"}}, {{2000, 0.1}}},
+      {{{"__name__", "kept"}, {"job", "abc"}}, {{2000, 0.2}}},
+      {{{"__name__", "new"}, {"job", "abc"}}, {{2000, 0.3}}},
+  };
+
+  // Act
+  const auto resolved_from_cache = relabel(hashdex);
+
+  // Assert
+  EXPECT_FALSE(resolved_from_cache);
+  EXPECT_TRUE(std::ranges::equal(
+      std::vector<InnerSerie>{
+          {.sample = Sample(2000, 0.2), .ls_id = kKeptLsId},
+          {.sample = Sample(2000, 0.3), .ls_id = kNewLsId},
+      },
+      shards_inner_series_[0].data()));
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
+}
+
+TEST_F(RelabelingPartialMissFixture, CachedSeriesWithSeveralSamplesBeforeNewSeries) {
+  // Arrange
+  const HashdexTest hashdex{
+      {{{"__name__", "kept"}, {"job", "abc"}}, {{2000, 0.2}, {3000, 0.3}}},
+      {{{"__name__", "new"}, {"job", "abc"}}, {{2000, 0.4}}},
+  };
+
+  // Act
+  const auto resolved_from_cache = relabel(hashdex);
+
+  // Assert
+  EXPECT_FALSE(resolved_from_cache);
+  EXPECT_TRUE(std::ranges::equal(
+      std::vector<InnerSerie>{
+          {.sample = Sample(2000, 0.2), .ls_id = kKeptLsId},
+          {.sample = Sample(3000, 0.3), .ls_id = kKeptLsId},
+          {.sample = Sample(2000, 0.4), .ls_id = kNewLsId},
+      },
+      shards_inner_series_[0].data()));
+  EXPECT_EQ((Stats{.samples_added = 3, .series_added = 1}), stats_);
+}
+
+TEST_F(RelabelingPartialMissFixture, RelabelingWithoutCachePassStartsFromFirstSeries) {
+  // Arrange
+  const HashdexTest partially_cached{
+      {{{"__name__", "kept"}, {"job", "abc"}}, {{2000, 0.2}}},
+      {{{"__name__", "new"}, {"job", "abc"}}, {{2000, 0.3}}},
+  };
+  relabel(partially_cached);
+  shards_inner_series_[0].reset();
+  const HashdexTest hashdex{
+      {{{"__name__", "kept"}, {"job", "abc"}}, {{3000, 0.4}}},
+      {{{"__name__", "new"}, {"job", "abc"}}, {{3000, 0.5}}},
+  };
+
+  // Act
+  relabeler_.input_relabeling(lss_, lss_, cache_, hashdex, options_, stateless_relabeler_, stats_, shards_inner_series_, shards_relabeled_series_);
+
+  // Assert
+  EXPECT_TRUE(std::ranges::equal(
+      std::vector<InnerSerie>{
+          {.sample = Sample(3000, 0.4), .ls_id = kKeptLsId},
+          {.sample = Sample(3000, 0.5), .ls_id = kNewLsId},
+      },
+      shards_inner_series_[0].data()));
+  EXPECT_EQ((Stats{.samples_added = 4, .series_added = 1}), stats_);
+}
+
+TEST_F(RelabelingPartialMissFixture, CachePassWithoutRelabelingPassDoesNotAffectNextRequest) {
+  // Arrange
+  const HashdexTest abandoned{
+      {{{"__name__", "kept"}, {"job", "abc"}}, {{2000, 0.2}}},
+      {{{"__name__", "abandoned"}, {"job", "abc"}}, {{2000, 0.3}}},
+  };
+  relabeler_.input_relabeling_from_cache(lss_, lss_, cache_, abandoned, options_, stats_, shards_inner_series_);
+  shards_inner_series_[0].reset();
+  stats_ = Stats{};
+  const HashdexTest hashdex{
+      {{{"__name__", "new"}, {"job", "abc"}}, {{3000, 0.4}}},
+      {{{"__name__", "kept"}, {"job", "abc"}}, {{3000, 0.5}}},
+  };
+
+  // Act
+  const auto resolved_from_cache = relabel(hashdex);
+
+  // Assert
+  EXPECT_FALSE(resolved_from_cache);
+  EXPECT_TRUE(std::ranges::equal(
+      std::vector<InnerSerie>{
+          {.sample = Sample(3000, 0.4), .ls_id = kNewLsId},
+          {.sample = Sample(3000, 0.5), .ls_id = kKeptLsId},
+      },
+      shards_inner_series_[0].data()));
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
+}
+
 class InputTransitionRelabelingOnlyReadFixture : public testing::Test {};
 
 TEST_F(InputTransitionRelabelingOnlyReadFixture, ShouldMarkSeriesAsActive) {
@@ -649,6 +792,108 @@ TEST_F(InputTransitionRelabelingOnlyReadFixture, ShouldMarkSeriesAsActive) {
   EXPECT_TRUE(result);
   EXPECT_EQ((Stats{.samples_added = 1}), stats);
   EXPECT_TRUE(lss_copy.added_series().is_set(0U));
+}
+
+// The read-only pass stops at the first unknown series, the write pass must continue from that series.
+class TransitionRelabelingPartialMissFixture : public testing::Test {
+ protected:
+  using PerGoroutineRelabeler = PromPP::Prometheus::Relabel::PerGoroutineRelabeler<std::vector>;
+
+  static constexpr uint16_t kNumberOfShards = 1;
+  static constexpr uint32_t kKnownLsId = 0;
+  static constexpr uint32_t kSecondKnownLsId = 1;
+
+  QueryableEncodingBimap<BareBones::Vector> lss_;
+  Stats stats_;
+  PerGoroutineRelabeler relabeler_{kNumberOfShards, 0};
+  std::vector<InnerSeries> shards_inner_series_{kNumberOfShards};
+
+  void SetUp() final {
+    lss_.find_or_emplace(LabelViewSet{{"__name__", "known"}});
+    lss_.find_or_emplace(LabelViewSet{{"__name__", "second_known"}});
+  }
+
+  bool relabel(const HashdexTest& hashdex) {
+    if (relabeler_.input_transition_relabeling_only_read(lss_, hashdex, stats_, shards_inner_series_)) {
+      return true;
+    }
+
+    relabeler_.input_transition_relabeling(lss_, hashdex, stats_, shards_inner_series_);
+    return false;
+  }
+};
+
+TEST_F(TransitionRelabelingPartialMissFixture, KnownSeriesWithSeveralSamplesBeforeNewSeries) {
+  // Arrange
+  const HashdexTest hashdex{
+      {{{"__name__", "known"}}, {{1000, 0.1}, {2000, 0.2}, {3000, 0.3}}},
+      {{{"__name__", "new_1"}}, {{1000, 1.0}}},
+      {{{"__name__", "new_2"}}, {{1000, 2.0}}},
+      {{{"__name__", "new_3"}}, {{1000, 3.0}}},
+  };
+
+  // Act
+  const auto resolved_by_read_only_pass = relabel(hashdex);
+
+  // Assert
+  EXPECT_FALSE(resolved_by_read_only_pass);
+  EXPECT_EQ(5U, lss_.items_count());
+  EXPECT_TRUE(std::ranges::equal(
+      std::vector<InnerSerie>{
+          {.sample = Sample(1000, 0.1), .ls_id = kKnownLsId},
+          {.sample = Sample(2000, 0.2), .ls_id = kKnownLsId},
+          {.sample = Sample(3000, 0.3), .ls_id = kKnownLsId},
+          {.sample = Sample(1000, 1.0), .ls_id = 2},
+          {.sample = Sample(1000, 2.0), .ls_id = 3},
+          {.sample = Sample(1000, 3.0), .ls_id = 4},
+      },
+      shards_inner_series_[0].data()));
+  EXPECT_EQ((Stats{.samples_added = 6, .series_added = 3}), stats_);
+}
+
+TEST_F(TransitionRelabelingPartialMissFixture, KnownSeriesWithoutSamplesBeforeNewSeries) {
+  // Arrange
+  const HashdexTest hashdex{
+      {{{"__name__", "known"}}, {}},
+      {{{"__name__", "second_known"}}, {{1000, 0.1}}},
+      {{{"__name__", "new_1"}}, {{1000, 1.0}}},
+  };
+
+  // Act
+  const auto resolved_by_read_only_pass = relabel(hashdex);
+
+  // Assert
+  EXPECT_FALSE(resolved_by_read_only_pass);
+  EXPECT_EQ(3U, lss_.items_count());
+  EXPECT_TRUE(std::ranges::equal(
+      std::vector<InnerSerie>{
+          {.sample = Sample(1000, 0.1), .ls_id = kSecondKnownLsId},
+          {.sample = Sample(1000, 1.0), .ls_id = 2},
+      },
+      shards_inner_series_[0].data()));
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
+}
+
+TEST_F(TransitionRelabelingPartialMissFixture, AllSeriesKnown) {
+  // Arrange
+  const HashdexTest hashdex{
+      {{{"__name__", "known"}}, {{1000, 0.1}, {2000, 0.2}}},
+      {{{"__name__", "second_known"}}, {{1000, 0.3}}},
+  };
+
+  // Act
+  const auto resolved_by_read_only_pass = relabel(hashdex);
+
+  // Assert
+  EXPECT_TRUE(resolved_by_read_only_pass);
+  EXPECT_TRUE(std::ranges::equal(
+      std::vector<InnerSerie>{
+          {.sample = Sample(1000, 0.1), .ls_id = kKnownLsId},
+          {.sample = Sample(2000, 0.2), .ls_id = kKnownLsId},
+          {.sample = Sample(1000, 0.3), .ls_id = kSecondKnownLsId},
+      },
+      shards_inner_series_[0].data()));
+  EXPECT_EQ((Stats{.samples_added = 3}), stats_);
 }
 
 class OutputExternalLabelsFixture : public testing::Test {};

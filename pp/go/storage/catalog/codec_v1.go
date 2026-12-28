@@ -9,6 +9,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// maxStringSizeV1 bounds the size of a string of the record version 1, so a damaged size does not
+// allocate a huge buffer. The strings are a head id and a head directory, both are a UUID string.
+const maxStringSizeV1 = 1 << 10
+
 //
 // EncoderV1
 //
@@ -88,18 +92,29 @@ func (DecoderV1) DecodeFrom(reader io.Reader, sr *SerializedRecord) (err error) 
 		}
 	}()
 
+	if size > maxStringSizeV1 {
+		return fmt.Errorf("id size %d exceeds %d", size, maxStringSizeV1)
+	}
+
 	buf := make([]byte, size)
-	if _, err = reader.Read(buf); err != nil {
+	if _, err = io.ReadFull(reader, buf); err != nil {
 		return fmt.Errorf("read id: %w", err)
 	}
-	sr.id = uuid.MustParse(string(buf))
+
+	if sr.id, err = uuid.ParseBytes(buf); err != nil {
+		return fmt.Errorf("parse id: %w", err)
+	}
 
 	if err = binary.Read(reader, binary.LittleEndian, &size); err != nil {
 		return fmt.Errorf("read dir size: %w", err)
 	}
 
+	if size > maxStringSizeV1 {
+		return fmt.Errorf("dir size %d exceeds %d", size, maxStringSizeV1)
+	}
+
 	buf = make([]byte, size)
-	if _, err = reader.Read(buf); err != nil {
+	if _, err = io.ReadFull(reader, buf); err != nil {
 		return fmt.Errorf("read dir: %w", err)
 	}
 

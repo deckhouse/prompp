@@ -51,7 +51,7 @@ func TestQueryLssFinishesShardBeforeOtherSelectors(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, raw.Close()) })
 	h := &stagedQueryHead{Head: raw}
 	resources := newQueryResources(raw.PoolProvider(), raw, queryStats{}, func() {})
-	defer resources.close()
+	defer resources.releaseTemporary()
 
 	var firstResult *cppbridge.LSSQueryResult
 	h.betweenShards = func() { firstResult = resources.lssQueryResults[0] }
