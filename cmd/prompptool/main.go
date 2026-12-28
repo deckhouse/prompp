@@ -110,6 +110,9 @@ func initLogHandler(logger log.Logger) {
 // noopFlagConfig is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 type noopFlagConfig struct{}
 
+// DisableNewSDManager is a no-op implementation of the FlagConfig interface.
+func (noopFlagConfig) DisableNewSDManager() {}
+
 // DisableBlockManagerStorage is a no-op implementation of the FlagConfig interface, used when no feature flags are set.
 func (noopFlagConfig) DisableBlockManagerStorage() {}
 
