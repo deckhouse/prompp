@@ -43,7 +43,9 @@ type Adapter struct {
 	storageQuerierMetrics *querier.Metrics
 	appendDuration        prometheus.Histogram
 	samplesAppended       prometheus.Counter
-	appendRecorders       appender.Recorders
+	// duplicateLabelNameSeriesSkipped counts Remote Write series skipped because of a repeated label name.
+	duplicateLabelNameSeriesSkipped prometheus.Counter
+	appendRecorders                 appender.Recorders
 }
 
 // NewAdapter init new [Adapter].
@@ -80,6 +82,10 @@ func NewAdapter(
 			Name:        "prometheus_tsdb_head_samples_appended_total",
 			Help:        "Total number of appended samples.",
 			ConstLabels: prometheus.Labels{"type": "float"},
+		}),
+		duplicateLabelNameSeriesSkipped: factory.NewCounter(prometheus.CounterOpts{
+			Name: "prompp_remote_write_duplicate_label_name_series_skipped_total",
+			Help: "Total number of Remote Write series skipped because they have a repeated label name.",
 		}),
 		appendRecorders: appender.NewRecorders(registerer),
 	}
@@ -147,9 +153,12 @@ func (ar *Adapter) AppendSnappyProtobuf(
 	if err != nil {
 		return err
 	}
-
 	if ar.haTracker.IsDrop(hx.Cluster(), hx.Replica()) {
 		return nil
+	}
+
+	if phx, ok := hx.(*cppbridge.WALProtobufHashdex); ok {
+		ar.duplicateLabelNameSeriesSkipped.Add(float64(phx.SkippedSeriesWithDuplicateLabelName()))
 	}
 
 	var floatsAppended float64
@@ -236,7 +245,7 @@ func (ar *Adapter) BatchStorage() storage.BatchStorage {
 }
 
 // ChunkQuerier provides querying access over time series data of a fixed time range.
-// Returns new Chunk Querier that merges results of given primary and secondary chunk queriers.
+// The returned querier merges head results and invalidates all selections on close.
 func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) {
 	queriers := make([]storage.ChunkQuerier, 0, 1) //revive:disable-line:add-constant // the best way
 	ahead := ar.proxy.Get()
@@ -244,7 +253,7 @@ func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) 
 		queriers = append(
 			queriers,
 			querier.NewChunkQuerier(
-				ahead, querier.NewNoOpShardedDeduplicator, mint, maxt, nil, ar.activeQuerierMetrics,
+				ahead, querier.NewNoOpShardedDeduplicator, mint, maxt, ar.activeQuerierMetrics,
 			),
 		)
 	}
@@ -257,16 +266,12 @@ func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) 
 		queriers = append(
 			queriers,
 			querier.NewChunkQuerier(
-				head, querier.NewNoOpShardedDeduplicator, mint, maxt, nil, ar.storageQuerierMetrics,
+				head, querier.NewNoOpShardedDeduplicator, mint, maxt, ar.storageQuerierMetrics,
 			),
 		)
 	}
 
-	return storage.NewMergeChunkQuerier(
-		nil,
-		queriers,
-		storage.NewConcatenatingChunkSeriesMerger(),
-	), nil
+	return querier.NewMergedChunkQuerier(queriers), nil
 }
 
 // ApplyConfig updates hashdex limits from the global config.
@@ -378,7 +383,7 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 		)
 	}
 
-	return querier.NewMultiQuerier(queriers, nil), nil
+	return querier.NewMultiQuerier(queriers), nil
 }
 
 // StartTime returns the oldest timestamp stored in the storage.

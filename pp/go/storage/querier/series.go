@@ -1,8 +1,6 @@
 package querier
 
 import (
-	"math"
-
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
@@ -11,7 +9,7 @@ import (
 	"github.com/prometheus/prometheus/util/annotations"
 )
 
-// ChunkIterator iterates over the samples of a time series, that can only get the next value with limit.
+// ChunkIterator decodes one float sample at a time from a serialized series.
 type ChunkIterator struct {
 	serializedData *cppbridge.DataStorageSerializedData
 	chunkIterator  cppbridge.DataStorageSerializedDataSamplesIterator
@@ -36,6 +34,7 @@ func NewChunkIterator(serializedData *cppbridge.DataStorageSerializedData, chunk
 	return it
 }
 
+// Reset sets the iterator to the first in-range sample of a different series.
 func (it *ChunkIterator) Reset(serializedData *cppbridge.DataStorageSerializedData, chunkRef uint32, mint, maxt int64) {
 	it.serializedData = serializedData
 	it.mint = mint
@@ -49,19 +48,17 @@ func (it *ChunkIterator) Reset(serializedData *cppbridge.DataStorageSerializedDa
 }
 
 // At returns the current timestamp/value pair if the value is a float.
-//
-
 func (it *ChunkIterator) At() (int64, float64) {
 	return it.chunkIterator.Timestamp(), it.chunkIterator.Value()
 }
 
 // AtFloatHistogram returns the current timestamp/value pair if the value is a histogram with floating-point counts.
-func (it *ChunkIterator) AtFloatHistogram(h *histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
+func (*ChunkIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
 	return 0, nil
 }
 
 // AtHistogram returns the current timestamp/value pair if the value is a histogram with integer counts.
-func (it *ChunkIterator) AtHistogram(h *histogram.Histogram) (int64, *histogram.Histogram) {
+func (*ChunkIterator) AtHistogram(*histogram.Histogram) (int64, *histogram.Histogram) {
 	return 0, nil
 }
 
@@ -71,12 +68,16 @@ func (it *ChunkIterator) AtT() int64 {
 }
 
 // Err returns the current error.
-func (it *ChunkIterator) Err() error {
+func (*ChunkIterator) Err() error {
 	return nil
 }
 
 // Next advances the iterator by one and returns the type of the value.
 func (it *ChunkIterator) Next() chunkenc.ValueType {
+	if it.serializedData.IsClosed() {
+		return chunkenc.ValNone
+	}
+
 	if !it.isInitialized {
 		if !it.chunkIterator.HasData() {
 			return chunkenc.ValNone
@@ -85,8 +86,9 @@ func (it *ChunkIterator) Next() chunkenc.ValueType {
 		it.isInitialized = true
 	} else {
 		it.chunkIterator.Next()
-
 		if !it.chunkIterator.HasData() {
+			it.isInitialized = false
+
 			return chunkenc.ValNone
 		}
 	}
@@ -100,18 +102,23 @@ func (it *ChunkIterator) Next() chunkenc.ValueType {
 
 // Seek advances the iterator forward to the first sample with a timestamp equal or greater than t.
 func (it *ChunkIterator) Seek(t int64) chunkenc.ValueType {
-	// adjust lower limit.
-	if t < it.mint {
-		t = it.mint
+	if it.serializedData.IsClosed() {
+		return chunkenc.ValNone
 	}
 
+	if !it.chunkIterator.HasData() {
+		return chunkenc.ValNone
+	}
+
+	t = max(t, it.mint)
 	ts := it.AtT()
 	if !it.isInitialized || ts < t {
 		it.chunkIterator.Seek(t)
-		it.isInitialized = true
-		if !it.chunkIterator.HasData() {
+		it.isInitialized = it.chunkIterator.HasData()
+		if !it.isInitialized {
 			return chunkenc.ValNone
 		}
+
 		ts = it.AtT()
 	}
 
@@ -144,6 +151,10 @@ func (s *Series) Labels() labels.Labels {
 }
 
 func (s *Series) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
+	if s.serializedData.IsClosed() {
+		return chunkenc.NewNopIterator()
+	}
+
 	chunkIterator, ok := it.(*ChunkIterator)
 	if !ok {
 		return NewChunkIterator(
@@ -158,45 +169,63 @@ func (s *Series) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
 	return chunkIterator
 }
 
+// SeriesSet enumerates a shard's serialized time series in query order.
 type SeriesSet struct {
-	mint, maxt       int64
-	labelSetSnapshot *cppbridge.LabelSetSnapshot
-	serializedData   *cppbridge.DataStorageSerializedData
+	mint, maxt     int64
+	labelCursor    labelBatchCursor
+	serializedData *cppbridge.DataStorageSerializedData
+	refs           cppbridge.SeriesRefsView
 
 	series []Series
 }
 
+// NewSeriesSet creates a set that loads references and labels on its first [SeriesSet.Next].
 func NewSeriesSet(
 	mint, maxt int64,
-	lssQueryResult *cppbridge.LSSQueryResult,
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
 	serializedData *cppbridge.DataStorageSerializedData,
 ) *SeriesSet {
 	return &SeriesSet{
-		mint:             mint,
-		maxt:             maxt,
-		labelSetSnapshot: labelSetSnapshot,
-		serializedData:   serializedData,
-		series:           make([]Series, 0, lssQueryResult.Len()),
+		mint:           mint,
+		maxt:           maxt,
+		labelCursor:    labelBatchCursor{snapshot: labelSetSnapshot},
+		serializedData: serializedData,
 	}
 }
 
 func (s *SeriesSet) Next() bool {
-	if s.serializedData == nil {
+	if s.serializedData.IsClosed() || s.labelCursor.err != nil {
+		s.labelCursor.snapshot = nil
+
 		return false
 	}
 
-	seriesID, chunkRef := s.serializedData.Next()
-	if seriesID == math.MaxUint32 {
+	if s.series == nil {
+		s.refs = s.serializedData.SeriesRefs()
+		s.series = make([]Series, 0, s.refs.Len())
+	}
+
+	index := len(s.series)
+	if index == s.refs.Len() {
+		s.labelCursor.snapshot = nil
+
 		return false
 	}
 
+	if !s.labelCursor.contains(index) {
+		s.labelCursor.loadRefs(s.refs, index)
+		if s.labelCursor.err != nil {
+			return false
+		}
+	}
+
+	ref := s.refs.At(index)
 	s.series = append(s.series, NewSeries(
 		s.mint,
 		s.maxt,
-		labels.NewLabelsWithLSS(s.labelSetSnapshot, seriesID),
+		s.labelCursor.at(index),
 		s.serializedData,
-		chunkRef,
+		ref.ChunkRef,
 	))
 
 	return true
@@ -206,8 +235,8 @@ func (s *SeriesSet) At() storage.Series {
 	return &s.series[len(s.series)-1]
 }
 
-func (*SeriesSet) Err() error {
-	return nil
+func (s *SeriesSet) Err() error {
+	return s.labelCursor.err
 }
 
 func (*SeriesSet) Warnings() annotations.Annotations {

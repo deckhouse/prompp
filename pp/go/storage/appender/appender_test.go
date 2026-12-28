@@ -2,6 +2,7 @@ package appender_test
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/snappy"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/suite"
@@ -25,6 +27,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
 	"github.com/prometheus/prometheus/pp/go/storage/head/task"
 	"github.com/prometheus/prometheus/pp/go/storage/storagetest"
+	"github.com/prometheus/prometheus/prompb"
 	prom_storage "github.com/prometheus/prometheus/storage"
 )
 
@@ -163,9 +166,9 @@ func (s *AppenderSuite) createState(config []*cppbridge.RelabelConfig) *cppbridg
 	return state
 }
 
+// headStorageData retains native label owners and the copied samples for assertions.
 type headStorageData struct {
 	lssResult []*cppbridge.LabelSetStorageGetLabelSetsResult
-	dsResult  []cppbridge.DataStorageQueryResult
 	shards    []storageData
 }
 
@@ -177,7 +180,6 @@ type storageData struct {
 func (s *AppenderSuite) getHeadData(labelSetIDs []uint32) headStorageData {
 	data := headStorageData{
 		lssResult: make([]*cppbridge.LabelSetStorageGetLabelSetsResult, 0, s.head.NumberOfShards()),
-		dsResult:  make([]cppbridge.DataStorageQueryResult, 0, s.head.NumberOfShards()),
 		shards:    make([]storageData, 0, s.head.NumberOfShards()),
 	}
 
@@ -190,12 +192,12 @@ func (s *AppenderSuite) getHeadData(labelSetIDs []uint32) headStorageData {
 			EndTimestampMs:   math.MaxInt64,
 			LabelSetIDs:      labelSetIDs,
 		}, cppbridge.NoDownsampling, &prom_storage.SelectHints{})
-		data.dsResult = append(data.dsResult, dsResult)
 
 		data.shards = append(data.shards, storageData{
 			labels:  lssResult.LabelsSets(),
 			samples: storagetest.GetSamplesFromSerializedData(dsResult.SerializedData),
 		})
+		dsResult.SerializedData.Close()
 	}
 
 	return data
@@ -266,6 +268,70 @@ func (s *AppenderSuite) TestAppendMultipleSamplesInOneSeries() {
 			samples: storagetest.SamplesMap{},
 		},
 	}, data.shards)
+}
+
+// newProtobufIncomingData returns the remote write request with the given time series as incoming data.
+func (s *AppenderSuite) newProtobufIncomingData(timeSeries []prompb.TimeSeries) *appender.IncomingData {
+	data, err := (&prompb.WriteRequest{Timeseries: timeSeries}).Marshal()
+	s.Require().NoError(err)
+
+	hx, err := cppbridge.NewWALSnappyProtobufHashdex(snappy.Encode(nil, data), cppbridge.DefaultWALHashdexLimits())
+	s.Require().NoError(err)
+
+	return &appender.IncomingData{Hashdex: hx}
+}
+
+// protobufSeries returns the series with the given name and one sample for each of the timestamps.
+func protobufSeries(name string, timestamps ...int64) prompb.TimeSeries {
+	samples := make([]prompb.Sample, 0, len(timestamps))
+	for _, ts := range timestamps {
+		samples = append(samples, prompb.Sample{Timestamp: ts, Value: 1.1})
+	}
+
+	return prompb.TimeSeries{
+		Labels:  []prompb.Label{{Name: "__name__", Value: name}},
+		Samples: samples,
+	}
+}
+
+func (s *AppenderSuite) TestTransitionKnownSeriesWithSeveralSamplesBeforeNewSeries() {
+	// Arrange
+	const numberOfNewSeries = 20
+
+	state := cppbridge.NewTransitionStateV2()
+	_, err := s.appender.Append(
+		context.Background(),
+		s.newProtobufIncomingData([]prompb.TimeSeries{protobufSeries(shard0Series, 1), protobufSeries(shard1Series, 1)}),
+		state,
+		false,
+	)
+	s.Require().NoError(err)
+
+	timeSeries := []prompb.TimeSeries{protobufSeries(shard0Series, 2, 3, 4), protobufSeries(shard1Series, 2, 3, 4)}
+	for i := range numberOfNewSeries {
+		timeSeries = append(timeSeries, protobufSeries(fmt.Sprintf("new_metric_%d", i), 2))
+	}
+
+	// Act
+	stats, err := s.appender.Append(context.Background(), s.newProtobufIncomingData(timeSeries), state, false)
+
+	// Assert
+	s.Require().NoError(err)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 6 + numberOfNewSeries, SeriesAdded: numberOfNewSeries, SeriesDrop: 0}, stats)
+
+	labelSetIDs := make([]uint32, 2+numberOfNewSeries)
+	for i := range labelSetIDs {
+		labelSetIDs[i] = uint32(i) // #nosec G115 // no overflow
+	}
+	numberOfSeries, numberOfSamples := 0, 0
+	for _, shardData := range s.getHeadData(labelSetIDs).shards {
+		numberOfSeries += len(shardData.samples)
+		for _, samples := range shardData.samples {
+			numberOfSamples += len(samples)
+		}
+	}
+	s.Equal(2+numberOfNewSeries, numberOfSeries)
+	s.Equal(8+numberOfNewSeries, numberOfSamples)
 }
 
 func (s *AppenderSuite) TestSeriesPerShardTransfer() {

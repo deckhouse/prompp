@@ -3,6 +3,7 @@ package querier_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"runtime"
 	"strconv"
 	"testing"
@@ -117,22 +118,30 @@ func BenchmarkQuerierStageStats(b *testing.B) {
 }
 
 // benchmarkHeavySelect validates the fixture before timing each Select variant.
-func benchmarkHeavySelect(b *testing.B, query func() selectResult, parallel bool) {
-	set := query()
+// Each query owns native buffers until its querier closes, so every iteration closes its querier.
+func benchmarkHeavySelect(b *testing.B, query func() (selectResult, io.Closer), parallel bool) {
+	set, closer := query()
 	var matched int
 	for set.Next() {
 		matched++
 	}
 	require.NoError(b, set.Err())
 	require.Equal(b, heavySelectMatches, matched)
+	require.NoError(b, closer.Close())
 
 	b.ReportAllocs()
 	b.ResetTimer()
 
 	if parallel {
+		// Parallel workers cannot pause the benchmark timer independently.
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				runtime.KeepAlive(query())
+				set, closer := query()
+				runtime.KeepAlive(set)
+
+				if err := closer.Close(); err != nil {
+					b.Error(err)
+				}
 			}
 		})
 
@@ -140,7 +149,15 @@ func benchmarkHeavySelect(b *testing.B, query func() selectResult, parallel bool
 	}
 
 	for b.Loop() {
-		runtime.KeepAlive(query())
+		set, closer := query()
+		runtime.KeepAlive(set)
+		b.StopTimer()
+
+		if err := closer.Close(); err != nil {
+			b.Error(err)
+		}
+
+		b.StartTimer()
 	}
 }
 
@@ -148,19 +165,55 @@ func benchmarkQuerierStageStats(
 	b *testing.B, h *ppstorage.Head, metrics *querier.Metrics, operation string, parallel bool,
 ) {
 	q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), 1, 0, metrics)
-	cq := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), nil, metrics)
+	cq := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), metrics)
+	defer func() {
+		qErr, cqErr := q.Close(), cq.Close()
+		require.NoError(b, qErr)
+		require.NoError(b, cqErr)
+	}()
+
 	matcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, stageStatsMetric)
 	matchers := []*labels.Matcher{matcher}
 	hints := &storage.SelectHints{Start: 0, End: 10, Step: 1}
 	ctx := context.Background()
-	query := func() {
+	if operation == "instant" {
+		hints = &storage.SelectHints{}
+	}
+
+	query := func(timeSelect bool) {
 		switch operation {
-		case "instant":
-			runtime.KeepAlive(q.Select(ctx, false, &storage.SelectHints{}, matchers...))
-		case "range":
-			runtime.KeepAlive(q.Select(ctx, false, hints, matchers...))
+		case "instant", "range":
+			selected := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), 1, 0, metrics)
+
+			if timeSelect {
+				b.StartTimer()
+			}
+
+			runtime.KeepAlive(selected.Select(ctx, false, hints, matchers...))
+
+			if timeSelect {
+				b.StopTimer()
+			}
+
+			if err := selected.Close(); err != nil {
+				b.Error(err)
+			}
 		case "chunks":
-			runtime.KeepAlive(cq.Select(ctx, false, hints, matchers...))
+			selected := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), metrics)
+
+			if timeSelect {
+				b.StartTimer()
+			}
+
+			runtime.KeepAlive(selected.Select(ctx, false, hints, matchers...))
+
+			if timeSelect {
+				b.StopTimer()
+			}
+
+			if err := selected.Close(); err != nil {
+				b.Error(err)
+			}
 		case "label_names":
 			_, _, _ = q.LabelNames(ctx, &storage.LabelHints{}, matchers...)
 		case "label_values":
@@ -171,22 +224,29 @@ func benchmarkQuerierStageStats(
 			_, _, _ = cq.LabelValues(ctx, "series", &storage.LabelHints{}, matchers...)
 		}
 	}
-	query()
+	query(false)
 	b.ReportAllocs()
 	b.ResetTimer()
 
 	if parallel {
+		// Parallel workers cannot pause the benchmark timer independently.
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				query()
+				query(false)
 			}
 		})
 
 		return
 	}
 
+	timeSelect := operation == "instant" || operation == "range" || operation == "chunks"
+
 	for b.Loop() {
-		query()
+		if timeSelect {
+			b.StopTimer()
+		}
+
+		query(timeSelect)
 	}
 }
 
@@ -197,9 +257,10 @@ type selectResult interface {
 }
 
 // heavySelectQueries returns the query variants over the same series distribution.
-func heavySelectQueries(h *ppstorage.Head, metrics *querier.Metrics, sortSeries bool) map[string]func() selectResult {
-	q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), 1, 0, metrics)
-	cq := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), nil, metrics)
+// Each call opens a querier, which the caller closes to release the selection.
+func heavySelectQueries(
+	h *ppstorage.Head, metrics *querier.Metrics, sortSeries bool,
+) map[string]func() (selectResult, io.Closer) {
 	matchers := []*labels.Matcher{
 		labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, stageStatsMetric),
 		labels.MustNewMatcher(labels.MatchEqual, "zone", "west"),
@@ -208,12 +269,21 @@ func heavySelectQueries(h *ppstorage.Head, metrics *querier.Metrics, sortSeries 
 	hints := &storage.SelectHints{Start: 0, End: 10, Step: 1}
 	instantHints := &storage.SelectHints{}
 	ctx := context.Background()
-	selectRange := func() selectResult { return q.Select(ctx, sortSeries, hints, matchers...) }
+	selectSamples := func(hints *storage.SelectHints) (selectResult, io.Closer) {
+		q := querier.NewQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), 1, 0, metrics)
 
-	return map[string]func() selectResult{
-		"instant":        func() selectResult { return q.Select(ctx, sortSeries, instantHints, matchers...) },
-		"range":          selectRange,
-		"chunks":         func() selectResult { return cq.Select(ctx, sortSeries, hints, matchers...) },
+		return q.Select(ctx, sortSeries, hints, matchers...), q
+	}
+	selectRange := func() (selectResult, io.Closer) { return selectSamples(hints) }
+
+	return map[string]func() (selectResult, io.Closer){
+		"instant": func() (selectResult, io.Closer) { return selectSamples(instantHints) },
+		"range":   selectRange,
+		"chunks": func() (selectResult, io.Closer) {
+			cq := querier.NewChunkQuerier(h, querier.NewNoOpShardedDeduplicator, int64(0), int64(10), metrics)
+
+			return cq.Select(ctx, sortSeries, hints, matchers...), cq
+		},
 		"parallel_range": selectRange,
 	}
 }
