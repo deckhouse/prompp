@@ -11,6 +11,9 @@ Their behaviour can change in future releases which will be communicated via the
 You can enable them using the `--enable-feature` flag with a comma separated list of features.
 They may be enabled by default in future versions.
 
+Prom++ has its own set of options in the `PROMPP_FEATURES` environment variable.
+See [Prom++ feature options](prompp_feature_flags.md).
+
 ## Expand environment variables in external labels
 
 `--enable-feature=expand-external-labels`
@@ -55,19 +58,28 @@ When enabled, for each instance scrape, Prometheus stores a sample in the follow
   to find out how close they are to reaching the limit with `scrape_samples_post_metric_relabeling / scrape_sample_limit`. Note that `scrape_sample_limit` can be zero if there is no limit configured, which means that the query above can return `+Inf` for targets with no limit (as we divide by zero). If you want to query only for targets that do have a sample limit use this query: `scrape_samples_post_metric_relabeling / (scrape_sample_limit > 0)`.
 - `scrape_body_size_bytes`. The uncompressed size of the most recent scrape response, if successful. Scrapes failing because `body_size_limit` is exceeded report `-1`, other scrape failures report `0`.
 
-## New service discovery manager
+## Service discovery manager
 
-`--enable-feature=new-service-discovery-manager`
-
-When enabled, Prometheus uses a new service discovery manager that does not
-restart unchanged discoveries upon reloading. This makes reloads faster and reduces
+The service discovery manager that does not restart unchanged discoveries upon
+reloading is the default. A reload of the configuration keeps the discoverers
+whose configuration did not change; it stops the discoverers that are no longer
+configured and starts the new ones. This makes reloads faster and reduces
 pressure on service discoveries' sources.
 
-Users are encouraged to test the new service discovery manager and report any
-issues upstream.
+When a reload changes the service discovery configuration of a job, the
+targets of that job come from a new discoverer. Until the new discoverer sends
+its first update, the job can have no targets for a few seconds, and its scrape
+loops stop and start again. Jobs whose service discovery configuration did not
+change are not affected.
 
-In future releases, this new service discovery manager will become the default and
-this feature flag will be ignored.
+`--enable-feature=new-service-discovery-manager` is accepted for compatibility
+and has no effect.
+
+`PROMPP_FEATURES=disable_new_sd_manager`
+
+This option brings back the legacy service discovery manager, which stops and
+starts all discoverers on each reload. The legacy manager and this option will
+be removed in a future release.
 
 ## Prometheus agent
 
@@ -230,13 +242,7 @@ The number of concurrent rule evaluations can be configured with `--rules.max-co
 
 `PROMPP_FEATURES=enable_rule_instant_select_cache`
 
-This opt-in cache reuses successful instant selections from the active head while evaluating the main expressions of rules in the same group phase.
-It does not cache API requests, queries in alert templates, or reads from the group's write batch, historical storage, or remote read.
-
-For static rule expressions, only matcher sets that can repeat within the same phase are admitted to the cache.
-
-An eligible repeated selection can return the first successful result for that selector and time window, even if a scrape or another group has since added data to that window.
-The cache is reset between the parallel and sequential phases and is never shared across ticks or groups.
+See [Prom++ feature options](prompp_feature_flags.md#enable_rule_instant_select_cache).
 
 ## Metadata WAL Records
 
@@ -282,24 +288,4 @@ Users will also have to set `metric_name_validation_scheme` in scrape configs to
 
 `PROMPP_FEATURES=enable_query_range_split`
 
-This opt-in option lets a client split one range query of the HTTP API by the bounds of the persisted blocks.
-The server runs the sub-queries concurrently and merges the results. The result is equal to the result of the unsplit query.
-
-The option alone does not split any query. The server splits only a request that has the `X-PromPP-Query-Split` header:
-
-```
-X-PromPP-Query-Split: query_range_split_parallelism=4,query_range_split_min_series=5000
-```
-
-| Header option | Default | Meaning |
-|---|---|---|
-| `query_range_split_parallelism` | 4 | Maximum number of sub-queries that run at the same time. The server lowers a larger value to 16. The value 1 turns the split off. |
-| `query_range_split_merge_factor` | 1 | A sub-range shorter than this number of look-back windows is merged with its neighbour. |
-| `query_range_split_min_blocks` | 4 | The query is not split if its data range touches fewer blocks. The head counts as one block. |
-| `query_range_split_min_series` | 100 | The query is not split if its selectors match fewer series of the active head. |
-
-An empty header value selects the defaults. A header value that is not correct gives the `400 bad_data` response.
-Without the option the server ignores the header.
-
-Each sub-query takes a slot of `--query.max-concurrency` and has its own `--query.max-samples` limit while it runs.
-Rules, alerts and instant queries are never split.
+See [Prom++ feature options](prompp_feature_flags.md#enable_query_range_split).

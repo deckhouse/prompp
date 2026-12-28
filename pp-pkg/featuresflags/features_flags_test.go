@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
@@ -202,6 +203,9 @@ func (s *FeaturesDefaultSuite) TestEmptyDefaultDiffersFromNonEmptyFeatures() {
 // noopFlagConfig implements FlagConfig.
 type noopFlagConfig struct{}
 
+// DisableNewSDManager implements FlagConfig.
+func (noopFlagConfig) DisableNewSDManager() {}
+
 // DisableBlockManagerStorage implements FlagConfig.
 func (noopFlagConfig) DisableBlockManagerStorage() {}
 
@@ -233,12 +237,18 @@ func (noopFlagConfig) SetLabelReplaceRegexCacheSize(int) {}
 type recordingFlagConfig struct {
 	noopFlagConfig
 
+	disableNewSDManager          bool
 	enableQueryRangeSplit        bool
 	enableRuleInstantSelectCache bool
 	labelReplaceCacheSize        int
 	labelReplaceRegexCacheSize   int
 	headInitialShards            uint16
 	headShardPin                 uint16
+}
+
+// DisableNewSDManager implements [FlagConfig].
+func (c *recordingFlagConfig) DisableNewSDManager() {
+	c.disableNewSDManager = true
 }
 
 // EnableQueryRangeSplit implements [FlagConfig].
@@ -312,6 +322,18 @@ func TestRuleInstantSelectCacheFeature(t *testing.T) {
 
 	// Assert
 	require.True(t, cfg.enableRuleInstantSelectCache)
+}
+
+func TestDisableNewSDManagerFeature(t *testing.T) {
+	// Arrange
+	cfg := &recordingFlagConfig{}
+	t.Setenv(featuresEnv, "disable_new_sd_manager")
+
+	// Act
+	ReadPromPPFeatures(log.NewNopLogger(), cfg, prometheus.NewRegistry())
+
+	// Assert
+	require.True(t, cfg.disableNewSDManager)
 }
 
 func TestQueryRangeSplitFeature(t *testing.T) {
@@ -422,4 +444,45 @@ func TestQueryStageMetricsFeature(t *testing.T) {
 			require.Equal(t, tc.enabled, querier.QueryStageMetricsEnabled)
 		})
 	}
+}
+
+type MadviseColdIntervalSuite struct {
+	suite.Suite
+}
+
+func TestMadviseColdIntervalSuite(t *testing.T) {
+	suite.Run(t, new(MadviseColdIntervalSuite))
+}
+
+func (s *MadviseColdIntervalSuite) TestEmptyValueIsDefault() {
+	interval, err := parseMadviseColdInterval("")
+
+	s.Require().NoError(err)
+	s.Equal(defaultMadviseColdInterval, interval)
+}
+
+func (s *MadviseColdIntervalSuite) TestValueIsParsedAsDuration() {
+	interval, err := parseMadviseColdInterval(" 2m ")
+
+	s.Require().NoError(err)
+	s.Equal(2*time.Minute, interval)
+}
+
+func (s *MadviseColdIntervalSuite) TestSmallValueIsRaisedToMinimum() {
+	interval, err := parseMadviseColdInterval("1s")
+
+	s.Require().NoError(err)
+	s.Equal(minMadviseColdInterval, interval)
+}
+
+func (s *MadviseColdIntervalSuite) TestInvalidValueIsError() {
+	_, err := parseMadviseColdInterval("often")
+
+	s.Error(err)
+}
+
+func (s *MadviseColdIntervalSuite) TestEmptyValueEqualsDefaultInDiff() {
+	diff := diffFeatures(parseFeatures("enable_madvise_cold"), parseFeatures("enable_madvise_cold=1m"))
+
+	s.True(diff.isEmpty())
 }

@@ -495,20 +495,6 @@ extern "C" {
 #endif
 
 /**
- * @brief get length label set by series id
- *
- * @param args {
- *     lss    uintptr // pointer to constructed lss;
- *     ls_id  uint32  // series id
- * }
- *
- * @param res {
- *     length int     // length of label set
- * }
- */
-void prompp_label_set_length(void* args, void* res);
-
-/**
  * @brief get label set by series id
  *
  * @param args {
@@ -521,32 +507,6 @@ void prompp_label_set_length(void* args, void* res);
  * }
  */
 void prompp_label_set_serialize_from_snapshot(void* args, void* res);
-
-/**
- * @brief get serialized label set buffer length by series id
- *
- * @param args {
- *     snapshot   uintptr                      // pointer to constructed snapshot
- *     labelSetID uint32                       // series id
- * }
- *
- * @param res {
- *     length     uint32                       // serialized buffer length
- * }
- */
-void prompp_label_set_serialize_from_snapshot_length(void* args, void* res);
-
-/**
- * @brief serialize label set into buffer by series id
- *
- * @param args {
- *     snapshot   uintptr                      // pointer to constructed snapshot
- *     buffer     [] byte                      // allocated buffer
- *     labelSetID uint32                       // series id
- * }
- *
- */
-void prompp_label_set_serialize_from_snapshot_to_buffer(void* args);
 
 /**
  * @brief free label set returned by prompp_label_set_serialize_from_snapshot
@@ -823,6 +783,60 @@ void prompp_primitives_lss_query_selector(void* args, void* res);
  * }
  */
 void prompp_primitives_snapshot_query(void* args, void* res);
+
+/**
+ * @brief serialize matched label sets into caller-owned buffers in id order
+ *
+ * @param args {
+ *     snapshot uintptr  // snapshot used to calculate the serialized size
+ *     ids      []uint32 // matched series ids in query order
+ *     data     []byte   // exact serialized size for ids
+ *     offsets  []uint64 // len(ids) + 1 byte offsets; last offset is len(data)
+ * }
+ * @param res bool // true if both buffers match the required sizes
+ */
+void prompp_primitives_snapshot_serialize_label_sets(void* args, void* res);
+
+/**
+ * @brief Size a prefix of the caller-limited IDs without exceeding the packed byte budget.
+ *
+ * @param args {
+ *     snapshot uintptr
+ *     ids      []uint32 // series ids, nonempty
+ *     maxBytes uint64
+ * }
+ * @param cursor [12]uint64 // initialized only when count is zero; borrows the snapshot
+ * @param res {
+ *     count uintptr // count of complete rows
+ *     bytes uint64  // exact prefix size, or partial first row size if count is zero
+ * }
+ */
+void prompp_primitives_snapshot_label_sets_prefix_size(void* args, void* cursor, void* res);
+
+/**
+ * @brief Add the size of the next bounded group of labels in the oversized row.
+ *
+ * @param cursor [12]uint64 // in/out cursor initialized by prefix sizing
+ * @param res {
+ *     bytes   uint64 // encoded bytes for the visited labels
+ *     hasMore bool   // true if sizing is not yet complete
+ * }
+ */
+void prompp_primitives_snapshot_label_set_size_step(void* cursor, void* res);
+
+/**
+ * @brief Fill one fragment of a single oversized row's exact buffer.
+ *
+ * @param args {
+ *     snapshot uintptr // nonzero for the first fragment; keep the snapshot alive through the last fragment
+ *     data     []byte  // exact destination for this fragment, not retained
+ *     id       uint32  // used only for the first fragment
+ *     isLast   bool
+ * }
+ * @param cursor [12]uint64 // in/out cursor, reinitialized on the first fragment
+ * @param res bool // true if all bytes were written and row end agrees with isLast
+ */
+void prompp_primitives_snapshot_write_label_set_step(void* args, void* cursor, void* res);
 
 /**
  * @brief group series by label name ids
@@ -1765,7 +1779,7 @@ void prompp_get_promql_optimized_functions(void* res);
  *
  * @param res {
  *     querier uintptr        // pointer to constructed Querier if data loading is needed.
- *                            // If constructed (!= 0) it must be destroyed by calling prompp_series_data_data_storage_query_final.
+ *                            // Finalize after a successful load, or discard after a failed load.
  *     status  uint8          // status of a query (0 - Success, 1 - Data loading is needed)
  *     serializedData uintptr // pointer to serialized data
  * }
@@ -1773,18 +1787,50 @@ void prompp_get_promql_optimized_functions(void* res);
 void prompp_series_data_data_storage_query_v2(void* args, void* res);
 
 /**
- * @brief Get next series_id in serialized data.
+ * @brief Get the ordered references to the first serialized chunk of each series.
  *
  * @param args {
  *     serializedData uintptr // pointer to serialized data.
  * }
  *
  * @param res {
- *     series_id uint32 // series id (UINT32_MAX if no more series).
- *     chunk_ref uint32 // inner chunk id.
+ *     refs *struct {
+ *         series_id uint32
+ *         chunk_ref uint32 // index of the first serialized chunk
+ *     } // read-only native array, valid until serializedData is destroyed; nil if empty
+ *     size uintptr // number of entries
  * }
  */
-void prompp_series_data_serialized_data_next(void* args, void* res);
+void prompp_series_data_serialized_data_series_refs(void* args, void* res);
+
+/**
+ * @brief Write packed labels in series reference order into caller-owned buffers.
+ *
+ * @param args {
+ *     snapshot uintptr     // snapshot used to size the packed labels
+ *     refs     []SeriesRef // references returned by the serialized data query
+ *     data     []byte      // len(data) is the previously calculated byte size
+ *     offsets  []uint64    // len(refs) + 1 offsets; last offset is len(data)
+ * }
+ * @param res bool // true if both buffers match the required sizes
+ */
+void prompp_series_data_serialize_series_ref_labels(void* args, void* res);
+
+/**
+ * @brief Size a prefix of the caller-limited references without exceeding the packed byte budget.
+ *
+ * @param args {
+ *     snapshot uintptr
+ *     refs     []SeriesRef // nonempty references owned by the serialized data query
+ *     maxBytes uint64
+ * }
+ * @param cursor [12]uint64 // initialized only when count is zero; borrows the snapshot
+ * @param res {
+ *     count uintptr // count of complete rows
+ *     bytes uint64  // exact prefix size, or partial first row size if count is zero
+ * }
+ */
+void prompp_series_data_series_ref_labels_prefix_size(void* args, void* cursor, void* res);
 
 /**
  * @brief Destroy serialized data object.
@@ -1797,7 +1843,7 @@ void prompp_series_data_serialized_data_next(void* args, void* res);
 void prompp_series_data_serialized_data_dtor(void* args);
 
 /**
- * @brief return instant series at given timestamp for label sets.
+ * @brief Query instant samples in input ID order.
  *
  * @param args {
  *        dataStorage uintptr      // pointer to constructed data storage
@@ -1813,7 +1859,7 @@ void prompp_series_data_serialized_data_dtor(void* args);
 void prompp_series_data_data_storage_instant_query(void* args, void* res);
 
 /**
- * @brief Fill stalenan series (first sample timestamp + series id) per series id.
+ * @brief Fill stale NaN series in input ID order.
  *
  * @param args {
  *        dataStorage uintptr  // pointer to constructed data storage
@@ -1832,6 +1878,15 @@ void prompp_series_data_data_storage_query_stalenan_series(void* args);
  *        }
  */
 void prompp_series_data_data_storage_query_final(void* args);
+
+/**
+ * @brief Destroys deferred queries without finalizing or writing to their output.
+ *
+ * @param args {
+ *     queriers []uintptr // pointers to deferred queries, zeroed on return
+ * }
+ */
+void prompp_series_data_data_storage_query_discard(void* args);
 
 /**
  * @brief series data DataStorage destructor.
@@ -1862,10 +1917,10 @@ void prompp_series_data_data_storage_dtor(void* args);
 void prompp_series_data_chunk_recoder_ctor(void* args, void* res);
 
 /**
- * @brief Construct a new ChunkRecoder object to recode all serialized chunks (new model)
+ * @brief Construct a recoder for serialized chunks and return their ordered series references.
  *
  * @param args {
- *     serializedData *uintptr // pointer to serialized data
+ *     serializedData uintptr // pointer to serialized data
  *     time_interval struct { // closed interval [min, max]
  *        min int64
  *        max int64
@@ -1873,6 +1928,8 @@ void prompp_series_data_chunk_recoder_ctor(void* args, void* res);
  * }
  * @param res {
  *     chunk_recoder uintptr // pointer to chunk recoder
+ *     refs          *SeriesRef // read-only native array owned by serializedData
+ *     size          uintptr    // number of refs
  * }
  */
 void prompp_series_data_serialized_chunk_recoder_ctor(void* args, void* res);

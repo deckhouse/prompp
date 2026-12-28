@@ -3,7 +3,6 @@ package storagetest
 import (
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -164,34 +163,30 @@ func MustAppendTimeSeriesToLSSAndDataStorage(lss *shard.LSS, ds *shard.DataStora
 // SamplesMap samples map with series ID as key.
 type SamplesMap map[uint32][]cppbridge.Sample
 
+// GetSamplesFromSerializedData copies the samples; the caller retains ownership of serializedData.
 func GetSamplesFromSerializedData(serializedData *cppbridge.DataStorageSerializedData) SamplesMap {
 	result := make(SamplesMap)
 
-	for {
-		seriesID, chunkRef := serializedData.Next()
-		if seriesID == math.MaxUint32 {
-			break
-		}
-
-		iterator := cppbridge.NewDataStorageSerializedDataSamplesIterator(serializedData, chunkRef)
-		for {
-			if !iterator.HasData() { //nolint:staticcheck // this is test
-				break
-			}
-
-			result[seriesID] = append(result[seriesID], cppbridge.Sample{Timestamp: iterator.Timestamp(), Value: iterator.Value()})
-			iterator.Next()
+	refs := serializedData.SeriesRefs()
+	for i := range refs.Len() {
+		ref := refs.At(i)
+		iterator := cppbridge.NewDataStorageSerializedDataSamplesIterator(serializedData, ref.ChunkRef)
+		for ; iterator.HasData(); iterator.Next() {
+			result[ref.SeriesID] = append(result[ref.SeriesID], cppbridge.Sample{
+				Timestamp: iterator.Timestamp(),
+				Value:     iterator.Value(),
+			})
 		}
 	}
+	runtime.KeepAlive(serializedData)
 
 	return result
 }
 
 // TimeSeriesFromSeriesSet converts a [promstorage.SeriesSet] to a slice of [TimeSeries] preserving
 // the iteration order. Sample reading is parallelised with a GOMAXPROCS-sized
-// [semaphore.Weighted]: the SeriesSet itself is drained sequentially (cheap; one cgo Next per
-// series), then each Series is iterated in its own goroutine via a fresh chunk iterator. Under
-// ASAN/ARM the per-sample cgo reads dominate and parallelisation gives a noticeable speedup.
+// [semaphore.Weighted]: the SeriesSet itself is drained sequentially, then each
+// Series is iterated in its own goroutine via a fresh chunk iterator.
 //
 // The same semaphore replaces a WaitGroup: after all goroutines are launched the caller waits by
 // acquiring all `workers` slots, which only succeeds once every Release has fired.
@@ -267,6 +262,7 @@ func IterateSeriesSet(seriesSet promstorage.SeriesSet, iterator chunkenc.Iterato
 	return iterator
 }
 
+// InstantQuery queries and materializes an instant series result without retaining the native label query.
 func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueNotFoundTimestampValue int64, matchers ...model.LabelMatcher) (*querier.InstantSeriesSet, error) {
 	selector, snapshot, err := lss.QuerySelector(0, matchers)
 	if err != nil {
@@ -277,19 +273,23 @@ func InstantQuery(lss *shard.LSS, ds *shard.DataStorage, targetTimestamp, valueN
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.InstantSeriesSet{}, nil
 	}
 
 	instantSeries := querier.NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
 
-	dsQueryResult := ds.InstantQuery(targetTimestamp, lssQueryResult.IDs(), uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))))
+	dsQueryResult := ds.InstantQuery(
+		targetTimestamp, lssQueryResult.IDs(),
+		uintptr(unsafe.Pointer(unsafe.SliceData(instantSeries))), // #nosec G103 -- native sample slots.
+	)
 	if dsQueryResult.Status != cppbridge.DataStorageQueryStatusSuccess {
 		return nil, fmt.Errorf("invalid data storage query result status")
 	}
 
-	runtime.KeepAlive(lssQueryResult)
-	return querier.NewInstantSeriesSet(snapshot, valueNotFoundTimestampValue, instantSeries), nil
+	return querier.NewInstantSeriesSet(instantSeries, snapshot, valueNotFoundTimestampValue), nil
 }
 
 const (
@@ -341,6 +341,8 @@ func StaleNaNQuery(
 	}
 
 	lssQueryResult := snapshot.Query(selector, true)
+	defer lssQueryResult.Close()
+
 	if lssQueryResult.Status() == cppbridge.LSSQueryStatusNoMatch {
 		return &querier.StaleNaNSeriesSet{}, nil
 	}

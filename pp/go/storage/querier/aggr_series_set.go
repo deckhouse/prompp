@@ -1,8 +1,6 @@
 package querier
 
 import (
-	"math"
-
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
@@ -18,29 +16,26 @@ import (
 // AggrSeriesSet contains a set of aggregated series.
 // [storage.SeriesSet] interface implementation.
 type AggrSeriesSet struct {
-	labelSetSnapshot *cppbridge.LabelSetSnapshot
-	serializedData   *cppbridge.DataStorageSerializedData
-	mint             int64
-	maxt             int64
+	labelCursor    labelBatchCursor
+	serializedData *cppbridge.DataStorageSerializedData
+	mint           int64
+	maxt           int64
 
-	lastIndexFromLSSQueryResult int
-	series                      []AggrSeries
+	refs   cppbridge.SeriesRefsView
+	series []AggrSeries
 }
 
-// NewAggrSeriesSet init new [AggrSeriesSet].
+// NewAggrSeriesSet creates a set that loads references and labels on its first [AggrSeriesSet.Next].
 func NewAggrSeriesSet(
 	labelSetSnapshot *cppbridge.LabelSetSnapshot,
 	serializedData *cppbridge.DataStorageSerializedData,
-	lssQueryResult *cppbridge.LSSQueryResult,
 	mint, maxt int64,
 ) *AggrSeriesSet {
 	return &AggrSeriesSet{
-		labelSetSnapshot:            labelSetSnapshot,
-		serializedData:              serializedData,
-		mint:                        mint,
-		maxt:                        maxt,
-		series:                      make([]AggrSeries, 0, lssQueryResult.Len()),
-		lastIndexFromLSSQueryResult: 0,
+		labelCursor:    labelBatchCursor{snapshot: labelSetSnapshot},
+		serializedData: serializedData,
+		mint:           mint,
+		maxt:           maxt,
 	}
 }
 
@@ -50,30 +45,47 @@ func (ss *AggrSeriesSet) At() storage.Series {
 	return &ss.series[len(ss.series)-1]
 }
 
-// Err returns the error of the [AggrSeriesSet] - always nil.
+// Err returns the error that stopped iteration, if any.
 // [storage.SeriesSet] interface implementation.
-func (*AggrSeriesSet) Err() error {
-	return nil
+func (ss *AggrSeriesSet) Err() error {
+	return ss.labelCursor.err
 }
 
 // Next advances the iterator by one and returns false if there are no more values.
 // [storage.SeriesSet] interface implementation.
 func (ss *AggrSeriesSet) Next() bool {
-	if ss.serializedData == nil {
+	if ss.serializedData.IsClosed() || ss.labelCursor.err != nil {
+		ss.labelCursor.snapshot = nil
+
 		return false
 	}
 
-	seriesID, chunkRef := ss.serializedData.Next()
-	if seriesID == math.MaxUint32 {
+	if ss.series == nil {
+		ss.refs = ss.serializedData.SeriesRefs()
+		ss.series = make([]AggrSeries, 0, ss.refs.Len())
+	}
+
+	index := len(ss.series)
+	if index == ss.refs.Len() {
+		ss.labelCursor.snapshot = nil
+
 		return false
 	}
 
+	if !ss.labelCursor.contains(index) {
+		ss.labelCursor.loadRefs(ss.refs, index)
+		if ss.labelCursor.err != nil {
+			return false
+		}
+	}
+
+	ref := ss.refs.At(index)
 	ss.series = append(ss.series, NewAggrSeries(
-		labels.NewLabelsWithLSS(ss.labelSetSnapshot, seriesID),
+		ss.labelCursor.at(index),
 		ss.serializedData,
 		ss.mint,
 		ss.maxt,
-		chunkRef,
+		ref.ChunkRef,
 	))
 
 	return true
@@ -118,6 +130,10 @@ func NewAggrSeries(
 // Iterator returns an iterator that iterates over the aggregated of the samples of [AggrSeries].
 // [storage.Series] interface implementation.
 func (s *AggrSeries) Iterator(it chunkenc.Iterator) chunkenc.Iterator {
+	if s.serializedData.IsClosed() {
+		return chunkenc.NewNopIterator()
+	}
+
 	aggrChunkIterator, ok := it.(*AggrChunkIterator)
 	if !ok {
 		return NewAggrChunkIterator(
@@ -142,7 +158,7 @@ func (s *AggrSeries) Labels() labels.Labels {
 // AggrChunkIterator
 //
 
-// AggrChunkIterator iterates over the aggregations of a time series, that can only get the next value.
+// AggrChunkIterator decodes one float sample at a time from a windowed series.
 type AggrChunkIterator struct {
 	serializedData *cppbridge.DataStorageSerializedData
 	chunkIterator  cppbridge.DataStorageSerializedDataAggregationIterator
@@ -167,8 +183,6 @@ func NewAggrChunkIterator(
 
 // At returns the current timestamp/value pair if the value is a float.
 // [chunkenc.Iterator] interface implementation.
-//
-
 func (it *AggrChunkIterator) At() (int64, float64) {
 	return it.chunkIterator.Timestamp(), it.chunkIterator.Value()
 }
@@ -200,6 +214,10 @@ func (*AggrChunkIterator) Err() error {
 // Next advances the iterator by one and returns the type of the value.
 // [chunkenc.Iterator] interface implementation.
 func (it *AggrChunkIterator) Next() chunkenc.ValueType {
+	if it.serializedData.IsClosed() {
+		return chunkenc.ValNone
+	}
+
 	if !it.chunkIterator.HasData() || it.AtT() > it.maxt {
 		return chunkenc.ValNone
 	}
@@ -220,6 +238,10 @@ func (it *AggrChunkIterator) Next() chunkenc.ValueType {
 // Seek advances the iterator forward to the first sample with a timestamp equal or greater than t.
 // [chunkenc.Iterator] interface implementation.
 func (it *AggrChunkIterator) Seek(t int64) chunkenc.ValueType {
+	if it.serializedData.IsClosed() {
+		return chunkenc.ValNone
+	}
+
 	it.isInitialized = true
 	t = max(t, it.mint)
 
