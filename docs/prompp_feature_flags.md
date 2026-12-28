@@ -61,7 +61,7 @@ The next line inverted three defaults and removed one option (#439). An option n
 |---|---|---|
 | [`head_read_concurrency`](#head_read_concurrency) | integer, optional | both |
 | [`head_default_number_of_shards`](#head_default_number_of_shards) | integer | both |
-| [`head_initial_number_of_shards`](#head_initial_number_of_shards) | integer | next |
+| [`head_initial_number_of_shards`](#head_initial_number_of_shards) | integer | next (since #630) |
 | [`disable_commits_on_remote_write`](#disable_commits_on_remote_write) | none | both |
 | [`enable_wal_writer_v2`](#enable_wal_writer_v2) | none | both |
 | [`disable_shrink_shard_copier`](#disable_shrink_shard_copier) | none | next |
@@ -79,18 +79,18 @@ The next line inverted three defaults and removed one option (#439). An option n
 ### `head_default_number_of_shards`
 
 - **Value:** an integer from `1` to `65535`. An empty or incorrect value changes nothing.
-- **Default:** `2` in the 0.8 line. In the next line, the flag is unset by default and does not pin the shard count.
-- **Effect (0.8 line):** sets the shard count unless YAML sets a nonzero `number_of_shards`. If `remote_write_receivers` is configured and `number_of_shards` is omitted, Prom++ uses `2` and ignores the flag.
-- **Effect (next line):** pins the shard count unless YAML sets a nonzero `number_of_shards`, which takes precedence. The flag applies even when `remote_write_receivers` is configured without `number_of_shards`. At startup, a recovered head with a different count is rotated to the pinned count.
+- **Default:** `2` before [#630](https://github.com/deckhouse/prompp/pull/630). Starting with #630, the flag is unset by default and does not pin the shard count.
+- **Effect (before #630, including 0.8):** sets the shard count unless YAML sets a nonzero `number_of_shards`. If `remote_write_receivers` is configured and `number_of_shards` is omitted, Prom++ uses `2` and ignores the flag.
+- **Effect (since #630):** pins the shard count unless YAML sets a nonzero `number_of_shards`, which takes precedence. The flag applies even when `remote_write_receivers` is configured without `number_of_shards`. At startup, a recovered head with a different count is rotated to the pinned count.
 - **Versions:** since `v0.5.0` (#129).
-- **Use and risk (next line):** removing `number_of_shards` from YAML falls back to this flag if set. Without either pin, Prom++ keeps the active shard count on reload and the recovered count on restart. To return to two shards, set `number_of_shards: 2` explicitly.
+- **Use and risk (since #630):** removing `number_of_shards` from YAML falls back to this flag if set. Without either pin, Prom++ keeps the active shard count on reload and the recovered count on restart. To return to two shards, set `number_of_shards: 2` explicitly.
 
 ### `head_initial_number_of_shards`
 
 - **Value:** an integer from `1` to `65535`. An empty or incorrect value changes nothing.
 - **Default:** `2` when Prom++ cannot recover a head and neither YAML nor the feature flag pins the count.
 - **Effect:** sets the initial shard count only if Prom++ must create a new head at startup and neither `number_of_shards` in YAML nor [`head_default_number_of_shards`](#head_default_number_of_shards) pins the count. It does not change the count of a recovered head or pin future rotations.
-- **Versions:** next line only.
+- **Versions:** introduced in the next line by [#630](https://github.com/deckhouse/prompp/pull/630). Not available in the 0.8 line or in `pp` builds before that merge.
 
 ### `disable_commits_on_remote_write`
 
