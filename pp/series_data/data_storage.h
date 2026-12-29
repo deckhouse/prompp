@@ -257,7 +257,9 @@ struct DataStorage {
   }
 
   // The transaction-head hashdex counts open samples during presharding and uses this total for finalized chunks.
-  [[nodiscard]] PROMPP(inline) uint32_t finalized_samples_count() const noexcept requires(!kUseArenas) {
+  [[nodiscard]] PROMPP(inline) uint32_t finalized_samples_count() const noexcept
+    requires(!kUseArenas)
+  {
     return finalized_samples_;
   }
 

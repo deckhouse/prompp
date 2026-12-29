@@ -90,7 +90,9 @@ func (s *AdapterAutoShardingSuite) TestControlChangesAndPendingPreventProposals(
 		{"reload_during_probe", pp_storage.ShardingState{DesiredShards: 2}, func(f *AdapterAppendSuite) {
 			f.Require().NoError(f.adapter.ApplyConfig(&config.DefaultConfig))
 		}},
-		{"publication_during_probe", pp_storage.ShardingState{DesiredShards: 2, PinnedShards: 2},
+		{
+			"publication_during_probe",
+			pp_storage.ShardingState{DesiredShards: 2, PinnedShards: 2},
 			func(f *AdapterAppendSuite) {
 				old := f.proxy.Get()
 				_, publish := prepareTestRotation(f.T(), f.builder, f.proxy, old.Generation()+1, old.NumberOfShards())
