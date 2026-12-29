@@ -1501,6 +1501,15 @@ func TestBlockMetricsDuringReload(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
+	// Exclude background reloads while the test controls retention and block paths.
+	db.cmtx.Lock()
+	originalBlocksToDelete := db.blocksToDelete
+
+	defer func() {
+		db.blocksToDelete = originalBlocksToDelete
+		db.cmtx.Unlock()
+	}()
+
 	blocks := db.Blocks()
 	require.Len(t, blocks, 2)
 	secondSymbols := blocks[1].GetSymbolTableSize()
@@ -1519,14 +1528,12 @@ func TestBlockMetricsDuringReload(t *testing.T) {
 
 	paused := make(chan struct{})
 	gate, resume := context.WithCancel(t.Context())
-	db.mtx.Lock()
 	db.blocksToDelete = func([]*Block) map[ulid.ULID]struct{} {
 		close(paused)
 		<-gate.Done()
 
 		return map[ulid.ULID]struct{}{blocks[0].Meta().ULID: {}}
 	}
-	db.mtx.Unlock()
 
 	// Act
 	reloaded := make(chan error, 1)
@@ -1584,11 +1591,9 @@ func TestBlockMetricsDuringReload(t *testing.T) {
 		count: 1, symbolBytes: secondSymbols, lowest: secondMin, durations: []int{0},
 	}))
 
-	db.mtx.Lock()
 	db.blocksToDelete = func([]*Block) map[ulid.ULID]struct{} {
 		return map[ulid.ULID]struct{}{blocks[1].Meta().ULID: {}}
 	}
-	db.mtx.Unlock()
 
 	require.NoError(t, db.reloadBlocks())
 	require.NoError(t, compareBlockMetricValues(reg, blockMetricValues{lowest: db.Head().MinTime()}))
