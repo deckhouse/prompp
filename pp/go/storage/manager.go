@@ -78,8 +78,6 @@ type Options struct {
 	DataDir             string
 	MaxSegmentSize      uint32
 	NumberOfShards      uint16
-	// ObservedShardPin labels explicit YAML counts in the observer, without affecting rotation.
-	ObservedShardPin uint16
 }
 
 //
@@ -137,13 +135,6 @@ type Manager struct {
 	rotatorMediator *mediator.Mediator
 	mergerMediator  *mediator.Mediator
 	isRunning       uint32
-	shardPin        atomic.Uint32
-}
-
-// ShardingState describes the desired shard count and explicit YAML pin for read-only observation.
-type ShardingState struct {
-	DesiredShards uint16
-	PinnedShards  uint16
 }
 
 // NewManager init new [Manager].
@@ -211,7 +202,6 @@ func NewManager(
 		),
 	}
 
-	m.shardPin.Store(uint32(o.ObservedShardPin))
 	m.initServices(o, hcatalog, builder, loader, reloadBlocksNotifier, readyNotifier, clock, r)
 	logger.Infof("[Head Manager] created")
 
@@ -223,7 +213,6 @@ func (m *Manager) ApplyConfig(cfg *config.Config) error {
 	logger.Infof("reconfiguration start")
 	defer logger.Infof("reconfiguration completed")
 
-	m.shardPin.Store(uint32(cfg.ReceiverConfig.ExplicitNumberOfShards()))
 	if m.cfg.SetNumberOfShards(cfg.PPNumberOfShards()) || m.proxy.Get().NumberOfShards() != m.cfg.NumberOfShards() {
 		m.rotatorMediator.Trigger()
 	}
@@ -251,14 +240,6 @@ func (m *Manager) Run() error {
 	defer m.closer.Done()
 
 	return m.g.Run()
-}
-
-// ShardingState samples configuration without requesting or modifying rotations.
-func (m *Manager) ShardingState() ShardingState {
-	return ShardingState{
-		DesiredShards: m.cfg.NumberOfShards(),
-		PinnedShards:  uint16(m.shardPin.Load()), // #nosec G115 // the stored pin is a uint16.
-	}
 }
 
 // Shutdown safe shutdown [Manager]: stop services and close [Head]'s.

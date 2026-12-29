@@ -196,7 +196,6 @@ struct Stats {
   uint32_t samples_added{0};
   uint32_t series_added{0};
   uint32_t series_drop{0};
-  uint32_t series_accepted{0};
 
   bool operator==(const Stats& other) const noexcept = default;
 };
@@ -258,7 +257,7 @@ TEST_F(PerGoroutineRelabelerFixture, KeepOnNotFoundInCache) {
   EXPECT_EQ(relabeled_results_[1].size(), 0);
   EXPECT_EQ(shards_inner_series_[0].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 0}}, shards_inner_series_[1].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
 }
 
 TEST_F(PerGoroutineRelabelerFixture, KeepOnFoundInCache) {
@@ -278,7 +277,7 @@ TEST_F(PerGoroutineRelabelerFixture, KeepOnFoundInCache) {
   EXPECT_EQ(relabeled_results_[1].size(), 0);
   EXPECT_EQ(shards_inner_series_[0].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 0}}, shards_inner_series_[1].data()));
-  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1, .series_accepted = 2}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
 }
 
 TEST_F(PerGoroutineRelabelerFixture, KeepNotEqual) {
@@ -317,7 +316,7 @@ TEST_F(PerGoroutineRelabelerFixture, KeepEqualThenNotEqual) {
   EXPECT_EQ(relabeled_results_[1].size(), 0);
   EXPECT_EQ(shards_inner_series_[0].size(), 0);
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_drop = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_drop = 1}), stats_);
 }
 
 TEST_F(PerGoroutineRelabelerFixture, ReplaceToNewLS2) {
@@ -338,7 +337,7 @@ TEST_F(PerGoroutineRelabelerFixture, ReplaceToNewLS2) {
   EXPECT_EQ(relabeled_results_[1].size(), 1);
   EXPECT_EQ(shards_inner_series_[0].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 1}}, shards_inner_series_[1].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   ASSERT_EQ(1U, update_data.size());
   EXPECT_EQ((LabelViewSet{{"__name__", "booom"}, {"jab", "baj"}, {"job", "baj"}, {"replaced", "o"}}), lss_[update_data[0].relabeled_ls_id]);
 }
@@ -361,7 +360,7 @@ TEST_F(PerGoroutineRelabelerFixture, ReplaceToNewLS3) {
   EXPECT_EQ(relabeled_results_[1].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 1}}, shards_inner_series_[0].data()));
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 1);
   EXPECT_EQ((LabelViewSet{{"__name__", "booom"}, {"jab", "baj"}, {"job", "baj"}, {"replaced", "blabla"}}), lss_[update_data[0].relabeled_ls_id]);
 }
@@ -387,7 +386,7 @@ TEST_F(PerGoroutineRelabelerFixture, InputRelabelingWithStalenans_Default) {
   EXPECT_EQ(shards_inner_series_[0].size(), 1);
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(2000, kStaleNan), .ls_id = 0}}, shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 0);
 }
 
@@ -414,7 +413,7 @@ TEST_F(PerGoroutineRelabelerFixture, InputRelabelingWithStalenans_DefaultHonorTi
   EXPECT_EQ(shards_inner_series_[0].size(), 1);
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(2000, kStaleNan), .ls_id = 0}}, shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 0);
 }
 
@@ -440,7 +439,7 @@ TEST_F(PerGoroutineRelabelerFixture, InputRelabelingWithStalenans_WithMetricTime
   EXPECT_EQ(shards_inner_series_[0].size(), 1);
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(2000, kStaleNan), .ls_id = 0}}, shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 0);
 }
 
@@ -468,7 +467,7 @@ TEST_F(PerGoroutineRelabelerFixture, InputRelabelingWithStalenans_HonorTimestamp
   EXPECT_EQ(shards_inner_series_[0].size(), 0);
   EXPECT_EQ(shards_inner_series_[1].size(), 1);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1500, 0.1), .ls_id = 0}}, shards_inner_series_[1].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 0);
 }
 
@@ -496,7 +495,7 @@ TEST_F(PerGoroutineRelabelerFixture, InputRelabelingWithStalenans_HonorTimestamp
   EXPECT_EQ(shards_inner_series_[0].size(), 1);
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(2000, kStaleNan), .ls_id = 0}}, shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 0);
 }
 
@@ -519,7 +518,7 @@ TEST_F(PerGoroutineRelabelerFixture, TargetLabels_HappyPath) {
   EXPECT_EQ(relabeled_results_[1].size(), 1);
   EXPECT_EQ(shards_inner_series_[0].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 1}}, shards_inner_series_[1].data()));
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 1);
   EXPECT_EQ((LabelViewSet{{"__name__", "booom"}, {"a_name", "target_a_value"}, {"jab", "baj"}, {"job", "abc"}, {"z_name", "target_z_value"}}),
             lss_[update_data[0].relabeled_ls_id]);
@@ -544,7 +543,7 @@ TEST_F(PerGoroutineRelabelerFixture, TargetLabels_ExportedLabel) {
   EXPECT_EQ(relabeled_results_[1].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 1}}, shards_inner_series_[0].data()));
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 1);
   EXPECT_EQ((LabelViewSet{{"__name__", "booom"}, {"exported_jab", "baj"}, {"jab", "target_a_value"}, {"job", "abc"}, {"z_name", "target_z_value"}}),
             lss_[update_data[0].relabeled_ls_id]);
@@ -570,7 +569,7 @@ TEST_F(PerGoroutineRelabelerFixture, TargetLabels_ExportedLabel_Honor) {
   EXPECT_EQ(relabeled_results_[1].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 1}}, shards_inner_series_[0].data()));
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_accepted = 1}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1}), stats_);
   EXPECT_EQ(update_data.size(), 1);
   EXPECT_EQ((LabelViewSet{{"__name__", "booom"}, {"jab", "baj"}, {"job", "abc"}, {"z_name", "target_z_value"}}), lss_[update_data[0].relabeled_ls_id]);
 }
@@ -597,125 +596,7 @@ TEST_F(PerGoroutineRelabelerFixture, SampleLimitExceeded) {
   EXPECT_EQ(shards_inner_series_[0].size(), 0);
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, kStaleNan), .ls_id = 0}, {.sample = Sample(2000, 0.1), .ls_id = 0}},
                                  shards_inner_series_[1].data()));
-  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1, .series_accepted = 2}), stats_);
-}
-
-TEST_F(PerGoroutineRelabelerFixture, AcceptedEntriesIncludeDuplicatesAndEmptyEntries) {
-  // Arrange
-  const RelabelConfig config{.source_labels = {{"job"}}, .regex = "abc", .action = rKeep};
-  const StatelessRelabeler stateless_relabeler(std::initializer_list{&config});
-  hx_ = HashdexTest{
-      {{{"__name__", "value"}, {"job", "abc"}}, {{1000, 0.1}, {2000, 0.2}}},
-      {{{"__name__", "value"}, {"job", "abc"}}, {}},
-      {{{"__name__", "value"}, {"job", "abc"}}, {{3000, 0.3}}},
-  };
-  PerGoroutineRelabeler relabeler{1, 0};
-
-  // Act
-  relabeler.input_relabeling(lss_, lss_, cache_, hx_, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_);
-
-  // Assert
-  EXPECT_EQ((Stats{.samples_added = 3, .series_added = 1, .series_accepted = 3}), stats_);
-}
-
-TEST_F(PerGoroutineRelabelerFixture, AcceptedCacheHitsIncludeEmptyEntries) {
-  // Arrange
-  const LabelViewSet labels{{"__name__", "value"}, {"job", "abc"}};
-  cache_.add_keep(lss_.find_or_emplace(labels));
-  hx_ = HashdexTest{
-      {LabelViewSet(labels), {{1000, 0.1}, {2000, 0.2}}},
-      {LabelViewSet(labels), {}},
-  };
-  PerGoroutineRelabeler relabeler{1, 0};
-
-  // Act
-  const auto result = relabeler.input_relabeling_from_cache(lss_, lss_, cache_, hx_, o_, stats_, shards_inner_series_);
-
-  // Assert
-  EXPECT_TRUE(result);
-  EXPECT_EQ((Stats{.samples_added = 2, .series_accepted = 2}), stats_);
-}
-
-TEST_F(PerGoroutineRelabelerFixture, AcceptedRelabelCacheHitsCountEntriesNotSamples) {
-  // Arrange
-  const LabelViewSet labels{{"__name__", "value"}, {"job", "abc"}};
-  const auto input_id = lss_.find_or_emplace(labels);
-  const auto target_id = lss_.find_or_emplace(LabelViewSet{{"__name__", "value"}, {"job", "relabeled"}});
-  cache_.add_relabel(input_id, target_id, 0);
-  hx_ = HashdexTest{{LabelViewSet(labels), {{1000, 0.1}, {2000, 0.2}}}};
-  PerGoroutineRelabeler relabeler{1, 0};
-
-  // Act
-  const auto result = relabeler.input_relabeling_with_stalenans_from_cache(lss_, lss_, cache_, hx_, o_, stats_, shards_inner_series_, 3000);
-
-  // Assert
-  EXPECT_TRUE(result);
-  EXPECT_EQ((Stats{.samples_added = 2, .series_accepted = 1}), stats_);
-}
-
-TEST_F(PerGoroutineRelabelerFixture, CachedDropsAreNotAcceptedOnEitherPath) {
-  // Arrange
-  const RelabelConfig config{.source_labels = {{"job"}}, .regex = "abc", .action = rKeep};
-  const StatelessRelabeler stateless_relabeler(std::initializer_list{&config});
-  hx_ = HashdexTest{
-      {{{"__name__", "value"}, {"job", "abcd"}}, {{1000, 0.1}, {2000, 0.2}}},
-      {{{"__name__", "value"}, {"job", "abc"}}, {{3000, 0.3}}},
-  };
-  PerGoroutineRelabeler relabeler{1, 0};
-  relabeler.input_relabeling(lss_, lss_, cache_, hx_, o_, stateless_relabeler, stats_, shards_inner_series_, relabeled_results_);
-  const auto initial_stats = stats_;
-  shards_inner_series_[0].reset();
-  Stats cached_stats;
-  Stats fallback_stats;
-
-  // Act
-  const auto result = relabeler.input_relabeling_from_cache(lss_, lss_, cache_, hx_, o_, cached_stats, shards_inner_series_);
-  shards_inner_series_[0].reset();
-  relabeler.input_relabeling(lss_, lss_, cache_, hx_, o_, stateless_relabeler, fallback_stats, shards_inner_series_, relabeled_results_);
-
-  // Assert
-  EXPECT_EQ((Stats{.samples_added = 1, .series_added = 1, .series_drop = 1, .series_accepted = 1}), initial_stats);
-  EXPECT_TRUE(result);
-  EXPECT_EQ(1U, cached_stats.series_accepted);
-  EXPECT_EQ(1U, fallback_stats.series_accepted);
-}
-
-TEST_F(PerGoroutineRelabelerFixture, TransitionAcceptedEntriesIncludeExistingAndEmptyEntries) {
-  // Arrange
-  const LabelViewSet labels{{"__name__", "value"}, {"job", "abc"}};
-  lss_.find_or_emplace(labels);
-  hx_ = HashdexTest{
-      {LabelViewSet(labels), {{1000, 0.1}, {2000, 0.2}}},
-      {LabelViewSet(labels), {}},
-  };
-  PerGoroutineRelabeler relabeler{1, 0};
-
-  // Act
-  relabeler.input_transition_relabeling(lss_, hx_, stats_, shards_inner_series_);
-
-  // Assert
-  EXPECT_EQ((Stats{.samples_added = 2, .series_accepted = 2}), stats_);
-}
-
-TEST_F(PerGoroutineRelabelerFixture, TransitionAcceptedEntriesContinueAfterReadMiss) {
-  // Arrange
-  const LabelViewSet labels{{"__name__", "value"}, {"job", "abc"}};
-  lss_.find_or_emplace(labels);
-  hx_ = HashdexTest{
-      {LabelViewSet(labels), {{1000, 0.1}}},
-      {{{"__name__", "other"}, {"job", "abc"}}, {{2000, 0.2}, {3000, 0.3}}},
-  };
-  PerGoroutineRelabeler relabeler{1, 0};
-  Stats fallback_stats;
-
-  // Act
-  const auto result = relabeler.input_transition_relabeling_only_read(lss_, hx_, stats_, shards_inner_series_);
-  relabeler.input_transition_relabeling(lss_, hx_, fallback_stats, shards_inner_series_);
-
-  // Assert
-  EXPECT_FALSE(result);
-  EXPECT_EQ((Stats{.samples_added = 1, .series_accepted = 1}), stats_);
-  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1, .series_accepted = 1}), fallback_stats);
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
 }
 
 TEST_F(PerGoroutineRelabelerFixture, SeriesRelabeledToAnotherShardBeforeNewSeries) {
@@ -741,7 +622,7 @@ TEST_F(PerGoroutineRelabelerFixture, SeriesRelabeledToAnotherShardBeforeNewSerie
   EXPECT_TRUE(std::ranges::equal(std::vector<InnerSerie>{{.sample = Sample(1000, 0.1), .ls_id = 1}}, shards_inner_series_[0].data()));
   EXPECT_EQ(shards_inner_series_[1].size(), 0);
   EXPECT_EQ(relabeled_results_[0].size() + relabeled_results_[1].size(), 1);
-  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1, .series_accepted = 2}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
 }
 
 // The pass that reads the cache stops at the first series that is not in the cache, the relabeling pass must continue
@@ -804,7 +685,7 @@ TEST_F(RelabelingPartialMissFixture, CachedDropBeforeNewSeries) {
           {.sample = Sample(2000, 0.3), .ls_id = kNewLsId},
       },
       shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1, .series_accepted = 2}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
 }
 
 TEST_F(RelabelingPartialMissFixture, CachedSeriesWithSeveralSamplesBeforeNewSeries) {
@@ -826,7 +707,7 @@ TEST_F(RelabelingPartialMissFixture, CachedSeriesWithSeveralSamplesBeforeNewSeri
           {.sample = Sample(2000, 0.4), .ls_id = kNewLsId},
       },
       shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 3, .series_added = 1, .series_accepted = 2}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 3, .series_added = 1}), stats_);
 }
 
 TEST_F(RelabelingPartialMissFixture, RelabelingWithoutCachePassStartsFromFirstSeries) {
@@ -852,7 +733,7 @@ TEST_F(RelabelingPartialMissFixture, RelabelingWithoutCachePassStartsFromFirstSe
           {.sample = Sample(3000, 0.5), .ls_id = kNewLsId},
       },
       shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 4, .series_added = 1, .series_accepted = 4}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 4, .series_added = 1}), stats_);
 }
 
 TEST_F(RelabelingPartialMissFixture, CachePassWithoutRelabelingPassDoesNotAffectNextRequest) {
@@ -880,7 +761,7 @@ TEST_F(RelabelingPartialMissFixture, CachePassWithoutRelabelingPassDoesNotAffect
           {.sample = Sample(3000, 0.5), .ls_id = kKeptLsId},
       },
       shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1, .series_accepted = 2}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
 }
 
 class InputTransitionRelabelingOnlyReadFixture : public testing::Test {};
@@ -909,7 +790,7 @@ TEST_F(InputTransitionRelabelingOnlyReadFixture, ShouldMarkSeriesAsActive) {
 
   // Assert
   EXPECT_TRUE(result);
-  EXPECT_EQ((Stats{.samples_added = 1, .series_accepted = 1}), stats);
+  EXPECT_EQ((Stats{.samples_added = 1}), stats);
   EXPECT_TRUE(lss_copy.added_series().is_set(0U));
 }
 
@@ -967,7 +848,7 @@ TEST_F(TransitionRelabelingPartialMissFixture, KnownSeriesWithSeveralSamplesBefo
           {.sample = Sample(1000, 3.0), .ls_id = 4},
       },
       shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 6, .series_added = 3, .series_accepted = 4}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 6, .series_added = 3}), stats_);
 }
 
 TEST_F(TransitionRelabelingPartialMissFixture, KnownSeriesWithoutSamplesBeforeNewSeries) {
@@ -990,7 +871,7 @@ TEST_F(TransitionRelabelingPartialMissFixture, KnownSeriesWithoutSamplesBeforeNe
           {.sample = Sample(1000, 1.0), .ls_id = 2},
       },
       shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1, .series_accepted = 3}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 2, .series_added = 1}), stats_);
 }
 
 TEST_F(TransitionRelabelingPartialMissFixture, AllSeriesKnown) {
@@ -1012,7 +893,7 @@ TEST_F(TransitionRelabelingPartialMissFixture, AllSeriesKnown) {
           {.sample = Sample(1000, 0.3), .ls_id = kSecondKnownLsId},
       },
       shards_inner_series_[0].data()));
-  EXPECT_EQ((Stats{.samples_added = 3, .series_accepted = 2}), stats_);
+  EXPECT_EQ((Stats{.samples_added = 3}), stats_);
 }
 
 class OutputExternalLabelsFixture : public testing::Test {};

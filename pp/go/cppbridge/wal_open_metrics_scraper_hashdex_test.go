@@ -22,24 +22,6 @@ func (s *OpenMetricsScraperHashdexSuite) SetupTest() {
 	s.hasdex = cppbridge.NewOpenMetricsScraperHashdex()
 }
 
-func (s *OpenMetricsScraperHashdexSuite) TestInputSizeOnReuse() {
-	// Arrange
-	_, err := s.hasdex.Parse([]byte("first 1\nfirst 2\n# EOF\n"), 1)
-	s.Require().NoError(err)
-	s.Equal(cppbridge.HashdexSize{Series: 2, Samples: 2}, s.hasdex.InputSize())
-
-	// Act
-	_, err = s.hasdex.Parse([]byte("retained 1\nmetric{job=\"api\",job=\"other\"} 1\n# EOF\n"), 1)
-
-	// Assert
-	s.Require().ErrorIs(err, cppbridge.ErrScraperDuplicateLabelName)
-	s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 1}, s.hasdex.InputSize())
-
-	_, err = s.hasdex.Parse([]byte("# EOF\n"), 1)
-	s.Require().NoError(err)
-	s.Equal(cppbridge.HashdexSize{}, s.hasdex.InputSize())
-}
-
 func (s *OpenMetricsScraperHashdexSuite) TestParseOk() {
 	// Arrange
 	input := `# HELP go_gc_duration_seconds A summary of the GC invocation durations.

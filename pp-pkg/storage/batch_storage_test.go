@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,7 +12,6 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	pp_model "github.com/prometheus/prometheus/pp/go/model"
 	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
@@ -316,40 +314,6 @@ func (s *BatchStorageSuite) TestStats_CommitAccountedAsAppend() {
 	after := s.appendStageExecutions()
 	s.InDelta(before["semaphore_wait"]+1, after["semaphore_wait"], 0)
 	s.InDelta(before["append_data_wal"]+1, after["append_data_wal"], 0)
-}
-
-func (s *BatchStorageSuite) TestStats_CommitCountsRetainedSamples() {
-	// Arrange
-	s.adapter.enableObservations(s.registry)
-	bs := s.adapter.BatchStorage().(*BatchStorage)
-	labelSet := pp_model.NewLabelSetBuilder().Set(labels.MetricName, "batch_retained").Build()
-	stale := math.Float64frombits(value.StaleNaN)
-	const inOrder = 500 // Covers more than one finalized chunk.
-	series := make([]pp_model.TimeSeries, 0, inOrder+5)
-	for i := uint64(1); i <= inOrder; i++ {
-		series = append(series, pp_model.TimeSeries{LabelSet: labelSet, Timestamp: i * 2, Value: 1})
-	}
-
-	// Include a new older timestamp, an older duplicate, a latest duplicate, and repeated stale markers.
-	series = append(series,
-		pp_model.TimeSeries{LabelSet: labelSet, Timestamp: 1, Value: 2},
-		pp_model.TimeSeries{LabelSet: labelSet, Timestamp: 20, Value: 3},
-		pp_model.TimeSeries{LabelSet: labelSet, Timestamp: inOrder * 2, Value: 4},
-		pp_model.TimeSeries{LabelSet: labelSet, Timestamp: inOrder*2 + 1, Value: stale},
-		pp_model.TimeSeries{LabelSet: labelSet, Timestamp: inOrder*2 + 2, Value: stale},
-	)
-	_, err := bs.AppendTimeSeries(s.ctx, &testTimeSeriesBatch{timeSeries: series}, s.state, false)
-	s.Require().NoError(err)
-
-	// Act
-	err = bs.Commit(s.ctx)
-
-	// Assert
-	s.Require().NoError(err)
-	snapshot := s.adapter.appendObservations.Snapshot()
-	load := snapshot.Load()
-	s.Equal(uint64(1), load.Offered.Calls)
-	s.Equal(uint64(inOrder+2), load.Offered.Samples)
 }
 
 // statsBatch returns a batch of one sample.

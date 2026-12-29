@@ -371,8 +371,6 @@ func (s *EncoderDecoderSuite) TestEncodeDecodeToHashdexWithMetricInjection() {
 
 		s.EqualValues(seriesCount+3, hContent.Series())
 		s.EqualValues((seriesCount*3)+3, hContent.Samples())
-		retained := uint32(seriesCount*3 + 3)
-		s.Equal(cppbridge.HashdexSize{Series: retained, Samples: retained}, hContent.ShardedData().InputSize())
 
 		s.T().Log("encoding hashdex")
 		_, gos2, err := enc2.Encode(s.baseCtx, hContent.ShardedData())

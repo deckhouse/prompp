@@ -118,22 +118,6 @@ remote_write_receivers:
 	s.Require().Equal(raw, string(out))
 }
 
-func (s *RemoteWriteReceiverConfigsSuite) TestShardPinDistinguishesDefaultFromExplicitCount() {
-	const receivers = "remote_write_receivers:\n- name: receiver\n"
-
-	// Act
-	var defaulted, pinned config.RemoteWriteReceiverConfig
-	s.Require().NoError(yaml.Unmarshal([]byte(receivers), &defaulted))
-	s.Require().NoError(yaml.Unmarshal([]byte("number_of_shards: 2\n"+receivers), &pinned))
-
-	// Assert: the observer distinguishes the pin without changing the configured shard counts.
-	defaultedCopy, pinnedCopy := defaulted.Copy(), pinned.Copy()
-	s.Equal(uint16(2), defaultedCopy.NumberOfShards)
-	s.Equal(uint16(2), pinnedCopy.NumberOfShards)
-	s.Zero(defaultedCopy.ExplicitNumberOfShards())
-	s.Equal(uint16(2), pinnedCopy.ExplicitNumberOfShards())
-}
-
 func (s *RemoteWriteReceiverConfigsSuite) TestRemoteWriteReceiverConfigUnmarshalMultipleName() {
 	raw := `number_of_shards: 2
 remote_write_receivers:

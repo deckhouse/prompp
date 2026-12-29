@@ -17,7 +17,7 @@ func BenchmarkLapMark(b *testing.B) {
 			b.ReportAllocs()
 			b.RunParallel(func(pb *testing.PB) {
 				for pb.Next() {
-					lap := r.StartAt(Now(), nil)
+					lap := r.Start()
 					for stage := range Stage(len(benchStages)) {
 						lap.Mark(stage)
 					}
@@ -107,12 +107,7 @@ func BenchmarkLapMarkWithWork(b *testing.B) {
 			b.RunParallel(func(pb *testing.PB) {
 				var sink uint64
 				for pb.Next() {
-					var lap Lap
-
-					if r != nil {
-						lap = r.StartAt(Now(), nil)
-					}
-
+					lap := r.Start()
 					for stage := range Stage(len(benchStages)) {
 						sink += work(2000)
 						lap.Mark(stage)

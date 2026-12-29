@@ -3,7 +3,6 @@ package stagestats_test
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -19,15 +18,6 @@ const (
 )
 
 var stageNames = []string{"first", "second", "third"}
-
-// lapTestClock supplies explicitly advanced monotonic nanoseconds.
-type lapTestClock struct {
-	now int64
-}
-
-func (c *lapTestClock) Now() int64 {
-	return c.now
-}
 
 type RecorderSuite struct {
 	suite.Suite
@@ -99,16 +89,14 @@ func (s *RecorderSuite) TestNewRecorderReturnsRegistered() {
 
 func (s *RecorderSuite) TestLapMarksConsecutiveStages() {
 	// Arrange
-	clock := &lapTestClock{}
-	lap := s.recorder.StartAt(clock.Now(), clock)
+	start := stagestats.Now()
+	lap := s.recorder.Start()
 
 	// Act
-	clock.now += 10
 	lap.Mark(stageFirst)
-	clock.now += 20
 	lap.Mark(stageSecond)
-	clock.now += 30
 	lap.Mark(stageThird)
+	total := stagestats.Now() - start
 
 	// Assert
 	s.Require().NoError(testutil.CollectAndCompare(s.recorder, strings.NewReader(`
@@ -118,42 +106,15 @@ test_stage_executions_total{source="test",stage="first"} 1
 test_stage_executions_total{source="test",stage="second"} 1
 test_stage_executions_total{source="test",stage="third"} 1
 `), "test_stage_executions_total"))
-	s.Equal(float64(60), s.durationSum())
-	s.Equal(0.06, lap.SinceMicroseconds())
-}
-
-func (s *RecorderSuite) TestLapSharesBoundariesAndKeepsInjectedClock() {
-	// Arrange
-	clock := &lapTestClock{}
-	lap := s.recorder.StartAt(clock.Now(), clock)
-
-	// Act
-	clock.now += 1250
-	lap.MarkAt(stageFirst, clock.Now())
-	clock.now += 2500
-	lap.Mark(stageSecond)
-	clock.now += 3250
-	finished := clock.Now()
-	lap.MarkAt(stageThird, finished)
-	clock.now += int64(time.Second)
-
-	// Assert
-	s.Equal(float64(7000), s.durationSum())
-	s.Equal(float64(7), lap.SinceMicrosecondsAt(finished))
-	s.Equal(float64(1000007), lap.SinceMicroseconds())
-	s.Require().NoError(testutil.CollectAndCompare(s.recorder, strings.NewReader(`
-# HELP test_stage_duration_nanoseconds_total Test pipeline. Total duration of the stage in nanoseconds.
-# TYPE test_stage_duration_nanoseconds_total counter
-test_stage_duration_nanoseconds_total{source="test",stage="first"} 1250
-test_stage_duration_nanoseconds_total{source="test",stage="second"} 2500
-test_stage_duration_nanoseconds_total{source="test",stage="third"} 3250
-`), "test_stage_duration_nanoseconds_total"))
+	s.Positive(s.durationSum())
+	s.LessOrEqual(s.durationSum(), float64(total))
+	s.LessOrEqual(lap.SinceMicroseconds(), float64(stagestats.Now()-start)/1e3)
 }
 
 func (s *RecorderSuite) TestNilRecorderAccountsNothing() {
 	// Arrange
 	var recorder *stagestats.Recorder
-	lap := recorder.StartAt(0, nil)
+	lap := recorder.Start()
 	stripe := recorder.Stripe(0)
 	slots := stagestats.NewShardSlots(1)
 	slots.Set(0, 0, 10)
