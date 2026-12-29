@@ -421,6 +421,9 @@ func (m *Manager) reloadBlocks() (err error) {
 		blocksByDurationMins[durationMinutes]++
 	}
 	m.metrics.blocksBytes.Set(float64(blocksSize))
+
+	// Serialize duration updates with block reloads. [prometheus.MetricVec.Reset] can wait for
+	// collection with mtx held, so gauge callbacks must not take mtx and stall the registry.
 	m.metrics.loadedBlocksByDuration.Reset()
 	for durationMinutes, count := range blocksByDurationMins {
 		m.metrics.loadedBlocksByDuration.WithLabelValues(strconv.FormatInt(durationMinutes, 10)).Set(float64(count))
