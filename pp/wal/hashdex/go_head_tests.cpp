@@ -12,7 +12,7 @@ using PromPP::Primitives::LabelViewSet;
 using PromPP::Primitives::Sample;
 using PromPP::Primitives::TimeseriesSemiview;
 using PromPP::WAL::hashdex::GoHead;
-using DataStorage = series_data::DataStorage<>;
+using DataStorage = series_data::DataStorage<false>;
 using series_data::Encoder;
 
 struct HashdexItem {
@@ -29,7 +29,7 @@ class GoHeadFixture : public ::testing::Test {
   GoHead<Lss, DataStorage> hashdex_;
   Lss lss_;
   DataStorage data_storage_;
-  Encoder<> encoder_{data_storage_};
+  Encoder<DataStorage, 3> encoder_{data_storage_};
 };
 
 TEST_F(GoHeadFixture, Test) {
@@ -52,6 +52,7 @@ TEST_F(GoHeadFixture, Test) {
   });
 
   // Assert
+  EXPECT_EQ(3U, hashdex_.samples_count());
   EXPECT_TRUE(std::ranges::equal(
       std::vector{
           HashdexItem{
@@ -72,6 +73,35 @@ TEST_F(GoHeadFixture, Test) {
           },
       },
       actual));
+}
+
+TEST_F(GoHeadFixture, CountsRetainedSamplesAfterOutdatedMergeAndReuse) {
+  // Arrange
+  lss_.find_or_emplace(LabelViewSet{{"job", "cron"}});
+  lss_.find_or_emplace(LabelViewSet{{"job", "empty"}});
+  for (int64_t timestamp = 10; timestamp <= 70; timestamp += 10) {
+    encoder_.encode(0, timestamp, 1.0);
+  }
+  encoder_.encode(0, 70, 2.0);
+  encoder_.encode(0, 25, 2.0);
+  encoder_.encode(0, 25, 3.0);
+  encoder_.encode(0, 40, 4.0);
+  encoder_.encode(0, 80, BareBones::Encoding::Gorilla::STALE_NAN);
+  encoder_.encode(0, 90, BareBones::Encoding::Gorilla::STALE_NAN);
+
+  // Act
+  hashdex_.presharding(&lss_, &data_storage_);
+  const auto first_count = hashdex_.samples_count();
+  hashdex_.presharding(&lss_, &data_storage_);
+  const auto second_count = hashdex_.samples_count();
+  data_storage_.reset();
+  hashdex_.presharding(&lss_, &data_storage_);
+
+  // Assert
+  EXPECT_EQ(9U, first_count);
+  EXPECT_EQ(9U, second_count);
+  EXPECT_EQ(0U, hashdex_.samples_count());
+  EXPECT_EQ(2U, hashdex_.floats().size());
 }
 
 }  // namespace

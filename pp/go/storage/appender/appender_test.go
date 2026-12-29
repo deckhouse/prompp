@@ -251,7 +251,7 @@ func (s *AppenderSuite) TestAppendMultipleSamplesInOneSeries() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0, SeriesAccepted: 2}, stats)
 
 	data := s.getHeadData([]uint32{0})
 	s.Equal([]storageData{
@@ -317,7 +317,11 @@ func (s *AppenderSuite) TestTransitionKnownSeriesWithSeveralSamplesBeforeNewSeri
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 6 + numberOfNewSeries, SeriesAdded: numberOfNewSeries, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{
+		SamplesAdded:   6 + numberOfNewSeries,
+		SeriesAdded:    numberOfNewSeries,
+		SeriesAccepted: 2 + numberOfNewSeries,
+	}, stats)
 
 	labelSetIDs := make([]uint32, 2+numberOfNewSeries)
 	for i := range labelSetIDs {
@@ -364,7 +368,7 @@ func (s *AppenderSuite) TestSeriesPerShardTransfer() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 2, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 2, SeriesDrop: 0, SeriesAccepted: 2}, stats)
 
 	data := s.getHeadData([]uint32{0})
 	s.Equal([]storageData{
@@ -423,7 +427,7 @@ func (s *AppenderSuite) TestShardedRelabeledSeriesFullNotEmpty() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 4, SeriesAdded: 4, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 4, SeriesAdded: 4, SeriesDrop: 0, SeriesAccepted: 4}, stats)
 
 	data := s.getHeadData([]uint32{0, 1, 2, 3})
 	s.Equal([]storageData{
@@ -483,7 +487,7 @@ func (s *AppenderSuite) TestTrackStaleness() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0, SeriesAccepted: 2}, stats)
 
 	data := s.getHeadData([]uint32{0})
 	s.Equal([]storageData{
@@ -531,7 +535,7 @@ func (s *AppenderSuite) TestTrackStalenessWithoutHonorTimestamps() {
 
 	// Assert
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 2, SeriesAdded: 1, SeriesDrop: 0, SeriesAccepted: 2}, stats)
 
 	data := s.getHeadData([]uint32{0})
 	s.Equal([]storageData{

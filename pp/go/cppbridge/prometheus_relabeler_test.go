@@ -10,6 +10,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/golang/snappy"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"gopkg.in/yaml.v3"
 
@@ -219,6 +220,54 @@ func (s *PerGoroutineRelabelerSuite) SetupTest() {
 	s.targetLss = cppbridge.NewQueryableLssStorage()
 }
 
+func TestRelabelerStatsAdd(t *testing.T) {
+	stats := cppbridge.RelabelerStats{SamplesAdded: 3, SeriesAdded: 1, SeriesAccepted: 2}
+
+	stats.Add(cppbridge.RelabelerStats{SamplesAdded: 4, SeriesDrop: 1, SeriesAccepted: 3})
+
+	require.Equal(t, cppbridge.RelabelerStats{SamplesAdded: 7, SeriesAdded: 1, SeriesDrop: 1, SeriesAccepted: 5}, stats)
+}
+
+func (s *PerGoroutineRelabelerSuite) TestAcceptedEntriesWithMultipleSamplesAndCachedDrop() {
+	h, err := s.makeSnappyProtobufHashdex(&prompb.WriteRequest{
+		Timeseries: []prompb.TimeSeries{
+			{
+				Labels:  []prompb.Label{{Name: "__name__", Value: "value"}, {Name: "job", Value: "abc"}},
+				Samples: []prompb.Sample{{Timestamp: 1000, Value: 1}, {Timestamp: 2000, Value: 2}},
+			},
+			{
+				Labels:  []prompb.Label{{Name: "__name__", Value: "value"}, {Name: "job", Value: "abc"}},
+				Samples: []prompb.Sample{{Timestamp: 3000, Value: 3}},
+			},
+			{
+				Labels:  []prompb.Label{{Name: "__name__", Value: "dropped"}},
+				Samples: []prompb.Sample{{Timestamp: 1000, Value: 4}, {Timestamp: 2000, Value: 5}},
+			},
+		},
+	})
+	s.Require().NoError(err)
+	statelessRelabeler, err := cppbridge.NewStatelessRelabeler(s.rCfgs)
+	s.Require().NoError(err)
+	state := cppbridge.NewStateV2WithoutLock()
+	state.SetRelabelerOptions(&s.options)
+	state.SetStatelessRelabeler(statelessRelabeler)
+	state.Reconfigure(0, s.numberOfShards, nil)
+	pgr := cppbridge.NewPerGoroutineRelabeler(s.numberOfShards, 0)
+	inner := cppbridge.NewShardedInnerSeries(s.numberOfShards)
+	relabeled := cppbridge.NewShardedRelabeledSeries(s.numberOfShards)
+
+	stats, _, err := pgr.Relabeling(s.baseCtx, s.inputLss, s.targetLss, state, h, inner.DataByShard(0), relabeled.DataByShard(0))
+	s.Require().NoError(err)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 3, SeriesAdded: 1, SeriesDrop: 1, SeriesAccepted: 2}, stats)
+	inner = cppbridge.NewShardedInnerSeries(s.numberOfShards)
+	stats, ok, err := pgr.RelabelingFromCache(s.baseCtx, s.inputLss, s.targetLss, state, h, inner.DataByShard(0))
+	s.Require().NoError(err)
+	s.True(ok)
+	s.Equal(cppbridge.RelabelerStats{SamplesAdded: 3, SeriesAccepted: 2}, stats)
+	runtime.KeepAlive(inner)
+	runtime.KeepAlive(relabeled)
+}
+
 func (s *PerGoroutineRelabelerSuite) TestInvalidAction() {
 	h, err := s.makeSnappyProtobufHashdex(&prompb.WriteRequest{
 		Timeseries: []prompb.TimeSeries{
@@ -330,7 +379,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabeling() {
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 1, 1}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 1, 1, 1}, stats)
 	s.True(hasReallocations)
 	s.Equal(uint64(1), shardsInnerSeries.DataByShard(0)[0].Size())
 
@@ -444,7 +493,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingDrop() {
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{0, 0, 2}, stats)
+	s.Equal(cppbridge.RelabelerStats{0, 0, 2, 0}, stats)
 	s.True(hasReallocations)
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -490,7 +539,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCacheTrue() {
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 1, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 1, 0, 1}, stats)
 	s.True(hasReallocations)
 
 	stats, ok, err := pgr.RelabelingFromCache(
@@ -502,7 +551,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCacheTrue() {
 		shardsInnerSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 0, 0, 1}, stats)
 	s.True(ok)
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -550,7 +599,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCacheFalse() {
 		shardsInnerSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{0, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{0, 0, 0, 0}, stats)
 	s.False(ok)
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -719,7 +768,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCachePartially() {
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{4, 4, 4}, stats)
+	s.Equal(cppbridge.RelabelerStats{4, 4, 4, 4}, stats)
 	s.True(hasReallocations)
 	runtime.KeepAlive(shardsInnerSeries)
 
@@ -733,7 +782,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCachePartially() {
 		shardsInnerSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{4, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{4, 0, 0, 4}, stats)
 	s.False(ok)
 	s.Equal(uint64(4), shardsInnerSeries.DataByShard(0)[0].Size())
 
@@ -747,7 +796,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCachePartially() {
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 1, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 1, 0, 1}, stats)
 	s.Equal(uint64(5), shardsInnerSeries.DataByShard(0)[0].Size())
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -797,7 +846,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingTransition() {
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{2, 2, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{2, 2, 0, 2}, stats)
 	s.True(hasReallocations)
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -838,7 +887,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCacheTrueTransition() {
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 1, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 1, 0, 1}, stats)
 	s.True(hasReallocations)
 
 	stats, ok, err := pgr.RelabelingFromCache(
@@ -850,7 +899,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCacheTrueTransition() {
 		shardsInnerSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 0, 0, 1}, stats)
 	s.True(ok)
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -897,7 +946,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCacheFalseTransition() {
 		shardsInnerSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{0, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{0, 0, 0, 0}, stats)
 	s.False(ok)
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -1061,7 +1110,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCachePartiallyTransition(
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{8, 8, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{8, 8, 0, 8}, stats)
 	s.True(hasReallocations)
 	runtime.KeepAlive(shardsInnerSeries)
 
@@ -1075,7 +1124,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCachePartiallyTransition(
 		shardsInnerSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{4, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{4, 0, 0, 4}, stats)
 	s.False(ok)
 	s.Equal(uint64(4), shardsInnerSeries.DataByShard(0)[0].Size())
 
@@ -1089,7 +1138,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingFromCachePartiallyTransition(
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 1, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 1, 0, 1}, stats)
 	s.Equal(uint64(5), shardsInnerSeries.DataByShard(0)[0].Size())
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -1146,7 +1195,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenans() {
 	)
 	cppbridge.PerGoroutineRelabelerTrackStaleNans(shardsInnerSeries.DataByShard(0), state, 0)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 1, 1}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 1, 1, 1}, stats)
 	s.True(hasReallocations)
 	s.Equal(uint64(1), shardsInnerSeries.DataByShard(0)[0].Size())
 
@@ -1166,7 +1215,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenans() {
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{0, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{0, 0, 0, 0}, stats)
 	s.False(hasReallocations)
 
 	cppbridge.PerGoroutineRelabelerTrackStaleNans(shardsInnerSeries.DataByShard(0), state, 0)
@@ -1216,7 +1265,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenansFromCacheTrue() 
 		shardsRelabeledSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 1, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 1, 0, 1}, stats)
 	s.True(hasReallocations)
 
 	stats, ok, err := pgr.RelabelingFromCache(
@@ -1229,7 +1278,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenansFromCacheTrue() 
 	)
 	cppbridge.PerGoroutineRelabelerTrackStaleNans(shardsInnerSeries.DataByShard(0), state, 0)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 0, 0, 1}, stats)
 	s.True(ok)
 
 	h, err = s.makeSnappyProtobufHashdex(&prompb.WriteRequest{})
@@ -1249,7 +1298,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenansFromCacheTrue() 
 	)
 	cppbridge.PerGoroutineRelabelerTrackStaleNans(shardsInnerSeries.DataByShard(0), state, 0)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{0, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{0, 0, 0, 0}, stats)
 	s.False(hasReallocations)
 	s.Equal(uint64(1), shardsInnerSeries.DataByShard(0)[0].Size())
 
@@ -1300,7 +1349,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenansFromCacheFalse()
 	)
 	cppbridge.PerGoroutineRelabelerTrackStaleNans(shardsInnerSeries.DataByShard(0), state, 0)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{0, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{0, 0, 0, 0}, stats)
 	s.False(ok)
 
 	runtime.KeepAlive(shardsInnerSeries)
@@ -1471,7 +1520,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenansFromCachePartial
 	)
 	cppbridge.PerGoroutineRelabelerTrackStaleNans(shardsInnerSeries.DataByShard(0), state, 0)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{4, 4, 4}, stats)
+	s.Equal(cppbridge.RelabelerStats{4, 4, 4, 4}, stats)
 	s.True(hasReallocations)
 	runtime.KeepAlive(shardsInnerSeries)
 
@@ -1485,7 +1534,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenansFromCachePartial
 		shardsInnerSeries.DataByShard(0),
 	)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{4, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{4, 0, 0, 4}, stats)
 	s.False(ok)
 	s.Equal(uint64(4), shardsInnerSeries.DataByShard(0)[0].Size())
 
@@ -1500,7 +1549,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenansFromCachePartial
 	)
 	cppbridge.PerGoroutineRelabelerTrackStaleNans(shardsInnerSeries.DataByShard(0), state, 0)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{1, 1, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{1, 1, 0, 1}, stats)
 	s.Equal(uint64(5), shardsInnerSeries.DataByShard(0)[0].Size())
 
 	h, err := s.makeSnappyProtobufHashdex(&prompb.WriteRequest{})
@@ -1520,7 +1569,7 @@ func (s *PerGoroutineRelabelerSuite) TestRelabelingWithStalenansFromCachePartial
 	)
 	cppbridge.PerGoroutineRelabelerTrackStaleNans(shardsInnerSeries.DataByShard(0), state, 0)
 	s.Require().NoError(err)
-	s.Equal(cppbridge.RelabelerStats{0, 0, 0}, stats)
+	s.Equal(cppbridge.RelabelerStats{0, 0, 0, 0}, stats)
 	s.False(hasReallocations)
 	s.Equal(uint64(5), shardsInnerSeries.DataByShard(0)[0].Size())
 

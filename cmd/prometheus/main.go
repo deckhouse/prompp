@@ -72,6 +72,7 @@ import (
 	"github.com/prometheus/prometheus/pp-pkg/rules"                        // PP_CHANGES.md: rebuild on cpp
 	"github.com/prometheus/prometheus/pp-pkg/scrape"                       // PP_CHANGES.md: rebuild on cpp
 	pp_pkg_storage "github.com/prometheus/prometheus/pp-pkg/storage"       // PP_CHANGES.md: rebuild on cpp
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"         // PP_CHANGES.md: observe-only auto-sharding
 	pp_pkg_remote "github.com/prometheus/prometheus/pp-pkg/storage/remote" // PP_CHANGES.md: rebuild on cpp
 	pp_pkg_tsdb "github.com/prometheus/prometheus/pp-pkg/tsdb"             // PP_CHANGES.md: rebuild on cpp
 
@@ -181,6 +182,7 @@ type flagConfig struct {
 	WalMaxSamplesPerSegment uint32
 	HeadRetentionTimeout    model.Duration
 	UseBlockManagerStorage  bool
+	autoSharding            *autosharding.Config
 
 	labelReplaceCacheSize        int
 	labelReplaceRegexCacheSize   int
@@ -315,6 +317,11 @@ func (c *flagConfig) EnableQueryRangeSplit() {
 // EnableRuleInstantSelectCache reuses active-head instant selections within a rule evaluation phase.
 func (c *flagConfig) EnableRuleInstantSelectCache() {
 	c.enableRuleInstantSelectCache = true
+}
+
+// SetAutoSharding stores the observer's startup configuration.
+func (c *flagConfig) SetAutoSharding(cfg *autosharding.Config) {
+	c.autoSharding = cfg
 }
 
 // SetLabelReplaceCacheSize sets the capacity of the label_replace result cache.
@@ -847,6 +854,7 @@ func main() {
 			DataDir:             localStoragePath,
 			MaxSegmentSize:      cfg.WalMaxSamplesPerSegment,
 			NumberOfShards:      receiverConfig.NumberOfShards,
+			ObservedShardPin:    receiverConfig.ExplicitNumberOfShards(),
 		},
 		clock,
 		headCatalog,
@@ -880,6 +888,14 @@ func main() {
 		level.Error(logger).Log("msg", "failed to apply config to adapter", "err", err)
 		os.Exit(1)
 	}
+
+	adapter.StartAutoSharding(
+		context.Background(),
+		cfg.autoSharding,
+		hManager.ShardingState,
+		log.With(logger, "component", "auto_sharding"),
+		prometheus.DefaultRegisterer,
+	)
 
 	// PP_CHANGES.md: rebuild on cpp end
 
@@ -1170,6 +1186,7 @@ func main() {
 		}
 
 		opts := promql.EngineOpts{
+			QueryObserver:            adapter.QueryObserver(), // PP_CHANGES.md: observe full PromQL executions
 			Logger:                   log.With(logger, "component", "query engine"),
 			Reg:                      prometheus.DefaultRegisterer,
 			MaxSamples:               cfg.queryMaxSamples,
@@ -1695,6 +1712,7 @@ func main() {
 			},
 			func(err error) {
 				level.Info(logger).Log("msg", "Stopping head manager...", "reason", err)
+				adapter.StopAutoSharding()
 				close(cancel)
 				if err := hManager.Shutdown(context.Background()); err != nil {
 					level.Error(logger).Log("msg", "Head manager shutdown failed", "err", err)

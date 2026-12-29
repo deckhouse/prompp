@@ -132,6 +132,13 @@ func (r *Recorder) Start() Lap {
 	return r.RandomStripe().Start()
 }
 
+// StartAt starts a [Lap] at an existing boundary on a randomly selected [Stripe].
+// Subsequent marks use clock; start must belong to that clock's domain.
+// A nil [Recorder] returns a no-op [Lap].
+func (r *Recorder) StartAt(start int64, clock Clock) Lap {
+	return r.RandomStripe().StartAt(start, clock)
+}
+
 // Stripe returns the [Stripe] selected by the hint. A nil [Recorder] returns a no-op [Stripe].
 func (r *Recorder) Stripe(hint uint32) Stripe {
 	if r == nil {
