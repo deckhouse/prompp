@@ -59,3 +59,9 @@ func (s Stripe) Start() Lap {
 
 	return Lap{stripe: s, start: now, prev: now}
 }
+
+// StartAt starts a [Lap] at an existing boundary; subsequent marks use clock.
+// Start and all supplied boundaries must belong to that clock's domain.
+func (s Stripe) StartAt(start int64, clock Clock) Lap {
+	return Lap{stripe: s, start: start, prev: start, clock: clock}
+}

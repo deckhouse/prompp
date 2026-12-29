@@ -391,6 +391,7 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_relabeling(void*
     uint32_t samples_added{0};
     uint32_t series_added{0};
     uint32_t series_drop{0};
+    uint32_t series_accepted{0};
     PromPP::Primitives::Go::Slice<char> error;
     bool target_lss_has_reallocations{};
   };
@@ -432,6 +433,7 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_relabeling_from_
     uint32_t samples_added{0};
     uint32_t series_added{0};
     uint32_t series_drop{0};
+    uint32_t series_accepted{0};
     bool ok{};
     PromPP::Primitives::Go::Slice<char> error;
   };
@@ -472,6 +474,7 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_relabeling_with_
     uint32_t samples_added{0};
     uint32_t series_added{0};
     uint32_t series_drop{0};
+    uint32_t series_accepted{0};
     PromPP::Primitives::Go::Slice<char> error;
     bool target_lss_has_reallocations{};
   };
@@ -514,6 +517,7 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_relabeling_with_
     uint32_t samples_added{0};
     uint32_t series_added{0};
     uint32_t series_drop{0};
+    uint32_t series_accepted{0};
     bool ok{};
     PromPP::Primitives::Go::Slice<char> error;
   };
@@ -548,6 +552,7 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_transition_relab
     uint32_t samples_added{0};
     uint32_t series_added{0};
     uint32_t series_drop{0};
+    uint32_t series_accepted{0};
     PromPP::Primitives::Go::Slice<char> error;
     bool target_lss_has_reallocations{};
   };
@@ -581,6 +586,7 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_transition_relab
     uint32_t samples_added{0};
     uint32_t series_added{0};
     uint32_t series_drop{0};
+    uint32_t series_accepted{0};
     bool ok{};
     PromPP::Primitives::Go::Slice<char> error;
   };

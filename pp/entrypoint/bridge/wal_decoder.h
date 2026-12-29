@@ -64,6 +64,7 @@ void prompp_wal_decoder_decode(void* args, void* res);
  *     cluster               string  // value of label cluster from first sample
  *     replica               string  // value of label __replica__ from first sample
  *     error                 []byte  // error string if thrown
+ *     entries               uint32  // one entry per retained sample, even on a partial decode
  * }
  */
 void prompp_wal_decoder_decode_to_hashdex(void* args, void* res);
@@ -88,6 +89,7 @@ void prompp_wal_decoder_decode_to_hashdex(void* args, void* res);
  *     cluster               string         // value of label cluster from first sample
  *     replica               string         // value of label __replica__ from first sample
  *     error                 []byte         // error string if thrown
+ *     entries               uint32         // one entry per retained sample, including injection
  * }
  */
 void prompp_wal_decoder_decode_to_hashdex_with_metric_injection(void* args, void* res);

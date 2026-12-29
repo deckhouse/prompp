@@ -150,18 +150,24 @@ type DecodedHashdex struct {
 
 var _ HashdexContent = (*DecodedHashdex)(nil)
 
-// NewDecodedHashdex init new DecodedHashdex.
-func NewDecodedHashdex(
-	dec *WALDecoder,
-	hashdex uintptr,
-	meta *MetaInjection,
-	cluster, replica string,
-	stats DecodedSegmentStats,
-) *DecodedHashdex {
-	return &DecodedHashdex{
-		hashdex:             NewWALBasicDecoderHashdex(dec, hashdex, meta, cluster, replica),
-		DecodedSegmentStats: stats,
+// newDecodedHashdex binds the native hashdex to the decoder and injection metadata it may reference.
+func newDecodedHashdex(decoder *WALDecoder, meta *MetaInjection, res *decodedHashdexResult) *DecodedHashdex {
+	hashdex := &WALBasicDecoderHashdex{
+		decoder:  decoder,
+		hashdex:  res.hashdex,
+		metadata: meta,
+		cluster:  res.cluster,
+		replica:  res.replica,
+		entries:  res.entries,
 	}
+	runtime.SetFinalizer(hashdex, func(h *WALBasicDecoderHashdex) {
+		if h.hashdex != 0 {
+			walHashdexDtor(h.hashdex)
+		}
+		runtime.KeepAlive(h.metadata)
+	})
+
+	return &DecodedHashdex{hashdex: hashdex, DecodedSegmentStats: res.DecodedSegmentStats}
 }
 
 // ShardedData return hashdex as ShardedData.
@@ -202,8 +208,9 @@ func (d *WALDecoder) DecodeToHashdex(ctx context.Context, segment []byte) (Hashd
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	stats, hashdex, cluster, replica, exception := walDecoderDecodeToHashdex(d.decoder, segment)
-	return NewDecodedHashdex(d, hashdex, nil, cluster, replica, stats), handleException(exception)
+	res := walDecoderDecodeToHashdex(d.decoder, segment)
+
+	return newDecodedHashdex(d, nil, &res), handleException(res.exception)
 }
 
 // DecodeToHashdexWithMetricInjection decode incoming encoding data and return WALBasicDecoderHashdex
@@ -216,12 +223,9 @@ func (d *WALDecoder) DecodeToHashdexWithMetricInjection(
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	stats, hashdex, cluster, replica, exception := walDecoderDecodeToHashdexWithMetricInjection(
-		d.decoder,
-		meta,
-		segment,
-	)
-	return NewDecodedHashdex(d, hashdex, meta, cluster, replica, stats), handleException(exception)
+	res := walDecoderDecodeToHashdexWithMetricInjection(d.decoder, meta, segment)
+
+	return newDecodedHashdex(d, meta, &res), handleException(res.exception)
 }
 
 // DecodeDry - decode incoming encoding data, restores decoder.

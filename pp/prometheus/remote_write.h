@@ -217,7 +217,7 @@ PROMPP(inline) void read_timeseries_without_samples(ProtobufReader&& pb_timeseri
 }
 
 struct LabelSetReadResult {
-  bool has_samples{};
+  uint32_t samples_count{};
   bool has_duplicate_label_name{};
 };
 
@@ -255,7 +255,7 @@ PROMPP(inline) LabelSetReadResult read_timeseries_label_set(protozero::pbf_reade
       } break;
 
       case 2:  // sample
-        result.has_samples = true;
+        ++result.samples_count;
         pb_timeseries.skip();
         break;
 

@@ -157,11 +157,14 @@ func (s *HashdexSuite) TestSkipsSeriesWithDuplicateLabelNames() {
 	data, err := request.Marshal()
 	s.Require().NoError(err)
 
-	hx, err := cppbridge.NewWALSnappyProtobufHashdex(snappy.Encode(nil, data), cppbridge.DefaultWALHashdexLimits())
+	hx, skipped, err := cppbridge.DecodeWALSnappyProtobufHashdex(
+		snappy.Encode(nil, data), cppbridge.DefaultWALHashdexLimits(),
+	)
 
 	s.Require().NoError(err)
 	s.Equal("cluster-0", hx.Cluster())
-	s.Equal(uint32(1), hx.(*cppbridge.WALProtobufHashdex).SkippedSeriesWithDuplicateLabelName())
+	s.Equal(uint32(1), skipped)
+	s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 1}, hx.InputSize())
 }
 
 func (s *HashdexSuite) TestHashdexWithHardLimitsOnLabelNameLength() {
@@ -209,7 +212,30 @@ func (s *HashdexSuite) TestHashdexWithVeryHardLimitsOnTimeseries() {
 
 	s.Require().Error(err)
 	s.T().Logf("Got an error (it's OK): %s", err.Error())
-	_ = h
+	s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 1}, h.InputSize())
+}
+
+func (s *HashdexSuite) TestInputSizeAcrossRemoteWriteAndWAL() {
+	// Arrange
+	h, err := cppbridge.NewWALSnappyProtobufHashdex(
+		snappy.Encode(nil, s.makeData(1)), cppbridge.DefaultWALHashdexLimits(),
+	)
+	s.Require().NoError(err)
+	enc := cppbridge.NewWALEncoder(0, 0)
+	_, segment, err := enc.Encode(s.baseCtx, h)
+	s.Require().NoError(err)
+	payload, err := framestest.ReadPayload(segment)
+	s.Require().NoError(err)
+	dec := cppbridge.NewWALDecoder(cppbridge.EncodersVersion())
+
+	// Act
+	decoded, err := dec.DecodeToHashdex(s.baseCtx, payload)
+
+	// Assert
+	s.Require().NoError(err)
+	s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 2}, h.InputSize())
+	s.Equal(uint32(1), decoded.Series(), "segment stats count unique series")
+	s.Equal(cppbridge.HashdexSize{Series: 2, Samples: 2}, decoded.ShardedData().InputSize())
 }
 
 func (s *HashdexSuite) TestSnappyProtobufHashdex() {
@@ -454,6 +480,10 @@ func (s *GoModelHashdexTestSuite) TestHappyPath() {
 	testData := s.makeTestData(limits, 1000)
 	hdx, err := cppbridge.NewWALGoModelHashdex(limits, testData)
 	s.Require().NoError(err)
+	s.Equal(
+		cppbridge.HashdexSize{Series: uint32(len(testData)), Samples: uint32(len(testData))},
+		hdx.InputSize(),
+	)
 
 	segStat, err := enc.Add(s.ctx, hdx)
 	s.Require().NoError(err)
@@ -520,8 +550,10 @@ func (s *GoModelHashdexTestSuite) TestHashdexLabels() {
 			Timestamp: 42,
 			Value:     25,
 		}
-		_, err := cppbridge.NewWALGoModelHashdex(limits, []model.TimeSeries{ts})
+		valid := model.TimeSeries{LabelSet: model.LabelSetFromPairs("job", "api")}
+		hdx, err := cppbridge.NewWALGoModelHashdex(limits, []model.TimeSeries{valid, ts})
 		s.Require().Error(err)
+		s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 1}, hdx.InputSize())
 	}
 
 	// max label value size exceeded
@@ -549,7 +581,8 @@ func (s *GoModelHashdexTestSuite) TestHashdexLabels() {
 			{}, {},
 		}
 
-		_, err := cppbridge.NewWALGoModelHashdex(limits, tss)
+		hdx, err := cppbridge.NewWALGoModelHashdex(limits, tss)
 		s.Require().Error(err)
+		s.Equal(cppbridge.HashdexSize{}, hdx.InputSize())
 	}
 }

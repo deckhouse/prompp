@@ -1,5 +1,8 @@
 #include "wal_decoder.h"
 
+#include <experimental/scope>
+#include <utility>
+
 #include "entrypoint/types/exception.h"
 #include "entrypoint/types/hashdex.h"
 #include "entrypoint/types/lss.h"
@@ -58,11 +61,13 @@ extern "C" void prompp_wal_decoder_decode(void* args, void* res) {
   }
 }
 
-extern "C" void prompp_wal_decoder_decode_to_hashdex(void* args, void* res) {
-  struct Arguments {
-    PromPP::WAL::Decoder* decoder;
-    PromPP::Primitives::Go::SliceView<char> segment;
-  };
+namespace {
+
+template <class... PreshardingArgs>
+PROMPP(inline) void decode_to_hashdex(PromPP::WAL::Decoder& decoder,
+                                               const PromPP::Primitives::Go::SliceView<char>& segment,
+                                               void* res,
+                                               PreshardingArgs&&... presharding_args) {
   using Result = struct {
     int64_t created_at;
     int64_t encoded_at;
@@ -75,15 +80,16 @@ extern "C" void prompp_wal_decoder_decode_to_hashdex(void* args, void* res) {
     PromPP::Primitives::Go::String cluster;
     PromPP::Primitives::Go::String replica;
     PromPP::Primitives::Go::Slice<char> error;
+    uint32_t entries;
   };
 
-  Arguments* in = reinterpret_cast<Arguments*>(args);
   Result* out = new (res) Result();
 
   try {
     out->hashdex_variant = new HashdexVariant{std::in_place_index<HashdexType::kDecoder>};
     auto& hashdex = std::get<PromPP::WAL::hashdex::BasicDecoder>(*out->hashdex_variant);
-    in->decoder->decode_to_hashdex(in->segment, hashdex, *out);
+    const auto set_entries = std::experimental::scope_exit([&] { out->entries = static_cast<uint32_t>(hashdex.floats().size()); });
+    decoder.decode_to_hashdex(segment, hashdex, *out, std::forward<PreshardingArgs>(presharding_args)...);
     auto cluster = hashdex.cluster();
     out->cluster.reset_to(cluster.data(), cluster.size());
     auto replica = hashdex.replica();
@@ -92,6 +98,18 @@ extern "C" void prompp_wal_decoder_decode_to_hashdex(void* args, void* res) {
     auto err_stream = PromPP::Primitives::Go::BytesStream(&out->error);
     entrypoint::types::handle_current_exception(err_stream);
   }
+}
+
+}  // namespace
+
+extern "C" void prompp_wal_decoder_decode_to_hashdex(void* args, void* res) {
+  struct Arguments {
+    PromPP::WAL::Decoder* decoder;
+    PromPP::Primitives::Go::SliceView<char> segment;
+  };
+
+  const auto in = static_cast<const Arguments*>(args);
+  decode_to_hashdex(*in->decoder, in->segment, res);
 }
 
 extern "C" void prompp_wal_decoder_decode_to_hashdex_with_metric_injection(void* args, void* res) {
@@ -116,35 +134,9 @@ extern "C" void prompp_wal_decoder_decode_to_hashdex_with_metric_injection(void*
     MetaInjection* meta;
     PromPP::Primitives::Go::SliceView<char> segment;
   };
-  using Result = struct {
-    int64_t created_at;
-    int64_t encoded_at;
-    uint32_t samples;
-    uint32_t series;
-    uint32_t segment_id;
-    PromPP::Primitives::Timestamp earliest_block_sample;
-    PromPP::Primitives::Timestamp latest_block_sample;
-    HashdexVariant* hashdex_variant;
-    PromPP::Primitives::Go::String cluster;
-    PromPP::Primitives::Go::String replica;
-    PromPP::Primitives::Go::Slice<char> error;
-  };
 
-  Arguments* in = reinterpret_cast<Arguments*>(args);
-  Result* out = new (res) Result();
-
-  try {
-    out->hashdex_variant = new HashdexVariant{std::in_place_index<HashdexType::kDecoder>};
-    auto& hashdex = std::get<PromPP::WAL::hashdex::BasicDecoder>(*out->hashdex_variant);
-    in->decoder->decode_to_hashdex(in->segment, hashdex, *out, static_cast<PromPP::WAL::hashdex::BasicDecoder::MetaInjection>(*in->meta));
-    auto cluster = hashdex.cluster();
-    out->cluster.reset_to(cluster.data(), cluster.size());
-    auto replica = hashdex.replica();
-    out->replica.reset_to(replica.data(), replica.size());
-  } catch (...) {
-    auto err_stream = PromPP::Primitives::Go::BytesStream(&out->error);
-    entrypoint::types::handle_current_exception(err_stream);
-  }
+  const auto in = static_cast<const Arguments*>(args);
+  decode_to_hashdex(*in->decoder, in->segment, res, static_cast<PromPP::WAL::hashdex::BasicDecoder::MetaInjection>(*in->meta));
 }
 
 extern "C" void prompp_wal_decoder_decode_dry(void* args, void* res) {
