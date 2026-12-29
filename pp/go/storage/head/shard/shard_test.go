@@ -9,26 +9,24 @@ import (
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 )
 
 // fakeWal is a minimal [shard.Wal] implementation used to observe lifecycle
 // calls made by [shard.Shard].
 type fakeWal struct {
-	closeCalls       int
-	commitCalls      int
-	longCommitCalls  int
-	flushCalls       int
-	syncCalls        int
-	writeCalls       int
-	currentSizeCalls int
+	closeCalls      int
+	commitCalls     int
+	longCommitCalls int
+	flushCalls      int
+	syncCalls       int
+	writeCalls      int
 
 	closeErr  error
 	commitErr error
 	flushErr  error
 	syncErr   error
 	writeErr  error
-
-	currentSize int64
 }
 
 func (m *fakeWal) Close() error {
@@ -46,9 +44,8 @@ func (m *fakeWal) LongCommit() error {
 	return m.commitErr
 }
 
-func (m *fakeWal) CurrentSize() int64 {
-	m.currentSizeCalls++
-	return m.currentSize
+func (*fakeWal) SizeCounter() *size.Counter {
+	return nil
 }
 
 func (m *fakeWal) Flush() error {
@@ -118,7 +115,7 @@ func (s *ShardSuite) TestCloseWalPropagatesError() {
 }
 
 func (s *ShardSuite) TestWalMethodsAfterCloseWalAreSafe() {
-	fw := &fakeWal{currentSize: 42}
+	fw := &fakeWal{}
 	sd := s.newShard(fw)
 	s.Require().NoError(sd.CloseWal())
 
@@ -141,7 +138,6 @@ func (s *ShardSuite) TestWalMethodsAfterCloseWalAreSafe() {
 	s.Equal(0, fw.longCommitCalls)
 	s.Equal(0, fw.flushCalls)
 	s.Equal(0, fw.syncCalls)
-	s.Equal(0, fw.currentSizeCalls)
 	s.Equal(0, fw.writeCalls)
 }
 

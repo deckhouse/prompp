@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/head"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal"
+	"github.com/prometheus/prometheus/pp/go/util/stagestats"
 )
 
 const (
@@ -59,7 +60,9 @@ func BenchmarkAppenderAppend(b *testing.B) {
 		b.Run(metrics.name+"/stats=on", func(b *testing.B) {
 			recorders := appender.NewRecorders(nil)
 			benchmarkAppenderAppend(b, metrics.data, func() appender.Stats {
-				return appender.Stats{Lap: recorders.Stages.Start(), Shards: recorders.Shards}
+				return appender.Stats{
+					Lap: recorders.Stages.StartAt(stagestats.Now(), nil), Shards: recorders.Shards,
+				}
 			})
 		})
 	}

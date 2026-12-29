@@ -13,7 +13,7 @@ import (
 // RotateTimer
 //
 
-// RotateTimer - custom timer with reset the timer for the delay time.
+// RotateTimer arms a seeded phase in each block and tracks its last armed deadline.
 type RotateTimer struct {
 	clock            clockwork.Clock
 	timer            clockwork.Timer
@@ -56,6 +56,16 @@ func NewRotateTimerWithSeed(
 	return rt
 }
 
+// ArmedAt returns the deadline last armed by the timer, or zero if stopped.
+// After a tick, it remains the expired deadline until [RotateTimer.Reset] rearms it.
+func (rt *RotateTimer) ArmedAt() time.Time {
+	rt.mx.Lock()
+	deadline := rt.rotateAt
+	rt.mx.Unlock()
+
+	return deadline
+}
+
 // Chan - return chan with ticker time.
 func (rt *RotateTimer) Chan() <-chan time.Time {
 	return rt.timer.Chan()
@@ -91,13 +101,15 @@ func (rt *RotateTimer) RotateAtNext() time.Time {
 // Stop - prevents the Timer from firing.
 // Stop does not close the channel, to prevent a read from the channel succeeding incorrectly.
 func (rt *RotateTimer) Stop() {
-	// drain  timer
+	rt.mx.Lock()
+	rt.rotateAt = time.Time{}
 	if !rt.timer.Stop() {
 		select {
 		case <-rt.timer.Chan():
 		default:
 		}
 	}
+	rt.mx.Unlock()
 }
 
 //

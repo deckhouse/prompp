@@ -6,6 +6,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/jonboulle/clockwork"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -218,4 +219,34 @@ func (s *MediatorSuite) TestTriggerSkip() {
 
 		require.Equal(t, 0, counter)
 	})
+}
+
+func TestRotateTimerArmedAt(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	clock := clockwork.NewFakeClockAt(time.Unix(0, 0))
+	timer := mediator.NewRotateTimerWithSeed(clock, time.Minute, 0)
+	t.Cleanup(timer.Stop)
+	initial := timer.ArmedAt()
+	require.True(t, initial.After(clock.Now()))
+
+	// Act
+	clock.Advance(initial.Sub(clock.Now()))
+	afterTick := timer.ArmedAt()
+	var tick time.Time
+	select {
+	case tick = <-timer.Chan():
+	default:
+	}
+
+	timer.Reset()
+	afterReset := timer.ArmedAt()
+	timer.Stop()
+
+	// Assert
+	require.Equal(t, initial, tick)
+	require.Equal(t, initial, afterTick, "a fired timer still reports its prior arm until reset")
+	require.True(t, afterReset.After(initial))
+	require.Zero(t, timer.ArmedAt())
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
 	"github.com/prometheus/prometheus/pp/go/storage/storagetest"
+	"github.com/prometheus/prometheus/pp/go/util/stagestats"
 )
 
 // stageExecutions the number of executions by stage of a stage stats family.
@@ -28,7 +29,7 @@ func (s *AppenderSuite) appendWithStats(
 	_, err := appender.New(
 		s.head,
 		services.CFViaRangeByMask[*shard.Shard, *storage.Head],
-		appender.Stats{Lap: recorders.Stages.Start(), Shards: recorders.Shards},
+		appender.Stats{Lap: recorders.Stages.StartAt(stagestats.Now(), nil), Shards: recorders.Shards},
 	).Append(ctx, storagetest.NewIncomingData(s.Require().NoError, timeSeries), state, commitToWal)
 
 	return err

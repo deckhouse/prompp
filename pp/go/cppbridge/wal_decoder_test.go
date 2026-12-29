@@ -77,6 +77,21 @@ func (s *DecoderSuite) TestDecodeV1() {
 	actualWr := new(prompb.WriteRequest)
 	s.Require().NoError(protocont.UnmarshalTo(actualWr))
 	s.Equal(expectedString, actualWr.String())
+
+	s.Run("hashdex size survives a checksum mismatch", func() {
+		// Arrange: the final byte belongs to the values checksum, checked after all samples are decoded.
+		badSegment := segment
+		badSegment[len(badSegment)-1] ^= 1
+		hashdexDecoder := cppbridge.NewWALDecoder(defaultEncodersVersion)
+
+		// Act
+		decoded, decodeErr := hashdexDecoder.DecodeToHashdex(s.baseCtx, badSegment[:])
+
+		// Assert: segment stats are not committed, but the hashdex retains the decoded entries.
+		s.Require().ErrorContains(decodeErr, "CRC for LabelSet's values mismatch")
+		s.Zero(decoded.Samples())
+		s.Equal(cppbridge.HashdexSize{Series: 3, Samples: 3}, decoded.ShardedData().InputSize())
+	})
 }
 
 func (s *DecoderSuite) TestDecodeV3() {

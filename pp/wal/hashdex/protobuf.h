@@ -64,6 +64,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
   };
 
   [[nodiscard]] PROMPP(inline) const auto& floats() const noexcept { return floats_; }
+  [[nodiscard]] PROMPP(inline) uint32_t samples_count() const noexcept { return samples_count_; }
   [[nodiscard]] PROMPP(inline) const auto& metadata() const noexcept { return metadata_; }
 
   // skipped_series_with_duplicate_label_name returns the number of series that presharding skipped,
@@ -88,6 +89,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
   std::string protobuf_;
   BareBones::Vector<Item> floats_;
   BareBones::Vector<Metadata> metadata_;
+  uint32_t samples_count_{};
   const Prometheus::RemoteWrite::PbLabelSetMemoryLimits limits_{};
   BareBones::Vector<Primitives::LabelView> labels_;
   uint32_t skipped_series_with_duplicate_label_name_{};
@@ -98,14 +100,14 @@ class Protobuf : public Prometheus::hashdex::Abstract {
     }
     auto pb_view = pb.get_view();
     const auto clear_labels = std::experimental::scope_exit([this]() noexcept { labels_.clear(); });
-    const auto [has_samples, has_duplicate_label_name] = read_timeseries_label_set(protozero::pbf_reader{pb_view}, labels_, limits_);
+    const auto [samples_count, has_duplicate_label_name] = read_timeseries_label_set(protozero::pbf_reader{pb_view}, labels_, limits_);
 
     if (has_duplicate_label_name) [[unlikely]] {
       ++skipped_series_with_duplicate_label_name_;
       return;
     }
 
-    if (!has_samples) [[unlikely]] {
+    if (samples_count == 0) [[unlikely]] {
       if (skip_no_samples_series) [[unlikely]] {
         return;
       }
@@ -118,6 +120,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
     }
 
     floats_.emplace_back(Primitives::hash::hash_of_label_set(labels_), pb_view);
+    samples_count_ += samples_count;
   }
 
   void parse_metadata(protozero::pbf_reader pb_metadata) {

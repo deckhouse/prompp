@@ -9,6 +9,7 @@ import (
 
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -127,12 +128,12 @@ func (s *BatchStorageSuite) TestAppendTimeSeries() {
 	batch := &testTimeSeriesBatch{
 		timeSeries: []pp_model.TimeSeries{
 			{
-				LabelSet:  pp_model.NewLabelSetBuilder().Set("__name__", "metric").Set("job", "test").Build(),
+				LabelSet:  pp_model.NewLabelSetBuilder().Set(labels.MetricName, "metric").Set(model.JobLabel, "test").Build(),
 				Timestamp: 1000,
 				Value:     42.0,
 			},
 			{
-				LabelSet:  pp_model.NewLabelSetBuilder().Set("__name__", "metric").Set("job", "test").Build(),
+				LabelSet:  pp_model.NewLabelSetBuilder().Set(labels.MetricName, "metric").Set(model.JobLabel, "test").Build(),
 				Timestamp: 2000,
 				Value:     43.0,
 			},
@@ -179,7 +180,10 @@ func (s *BatchStorageSuite) TestCommit_WithSamplesAdded() {
 	batch := &testTimeSeriesBatch{
 		timeSeries: []pp_model.TimeSeries{
 			{
-				LabelSet:  pp_model.NewLabelSetBuilder().Set("__name__", "test_metric").Set("job", "batch_test").Build(),
+				LabelSet: pp_model.NewLabelSetBuilder().
+					Set(labels.MetricName, "test_metric").
+					Set(model.JobLabel, "batch_test").
+					Build(),
 				Timestamp: 5000,
 				Value:     100.0,
 			},
@@ -197,7 +201,7 @@ func (s *BatchStorageSuite) TestCommit_WithSamplesAdded() {
 
 	shard := s.manager.Proxy().Get().Shards()[0]
 	s.Equal(
-		[]cppbridge.Labels{{{Name: "__name__", Value: "test_metric"}, {Name: "job", Value: "batch_test"}}},
+		[]cppbridge.Labels{{{Name: labels.MetricName, Value: "test_metric"}, {Name: model.JobLabel, Value: "batch_test"}}},
 		shard.LSS().Target().GetLabelSets([]uint32{0}).LabelsSets())
 
 	queryResult := shard.DataStorage().Query(cppbridge.DataStorageQuery{
@@ -233,7 +237,10 @@ func (s *BatchStorageSuite) TestEphemeralHead_IsSterileBetweenEvaluations() {
 	batch := &testTimeSeriesBatch{
 		timeSeries: []pp_model.TimeSeries{
 			{
-				LabelSet:  pp_model.NewLabelSetBuilder().Set("__name__", "leak_check").Set("job", "ephemeral").Build(),
+				LabelSet: pp_model.NewLabelSetBuilder().
+					Set(labels.MetricName, "leak_check").
+					Set(model.JobLabel, "ephemeral").
+					Build(),
 				Timestamp: 1_000,
 				Value:     1.0,
 			},
@@ -247,7 +254,7 @@ func (s *BatchStorageSuite) TestEphemeralHead_IsSterileBetweenEvaluations() {
 	s.Require().NoError(err)
 	defer func() { s.Require().NoError(q1.Close()) }()
 
-	matcher := labels.MustNewMatcher(labels.MatchEqual, "__name__", "leak_check")
+	matcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "leak_check")
 	got1 := collectLabelSets(q1.Select(s.ctx, false, nil, matcher))
 	s.Require().Len(got1, 1, "bs1 must see its own series")
 
@@ -321,7 +328,10 @@ func (*BatchStorageSuite) statsBatch() *testTimeSeriesBatch {
 	return &testTimeSeriesBatch{
 		timeSeries: []pp_model.TimeSeries{
 			{
-				LabelSet:  pp_model.NewLabelSetBuilder().Set("__name__", "stats_metric").Set("job", "stats").Build(),
+				LabelSet: pp_model.NewLabelSetBuilder().
+					Set(labels.MetricName, "stats_metric").
+					Set(model.JobLabel, "stats").
+					Build(),
 				Timestamp: 1000,
 				Value:     1.0,
 			},

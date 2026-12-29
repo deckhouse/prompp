@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sync/atomic"
+
+	"github.com/prometheus/prometheus/pp/go/storage/head/shard/wal/size"
 )
 
 //go:generate -command moq go run github.com/matryer/moq --rm --skip-ensure --pkg writer_test --out
@@ -94,7 +95,7 @@ type Buffered[TSegment SegmentToWrite] struct {
 	segmentMarkup  SegmentMarkup
 	swriter        SegmentWriterFN[TSegment]
 	writer         FileWriter
-	currentSize    int64
+	size           *size.Counter
 	writeCompleted bool
 }
 
@@ -118,7 +119,7 @@ func NewBuffered[TSegment SegmentToWrite](
 		segmentMarkup:  segmentMarkup,
 		swriter:        swriter,
 		writer:         writer,
-		currentSize:    info.Size(),
+		size:           size.NewCounter(info.Size()),
 		writeCompleted: true,
 	}, nil
 }
@@ -128,9 +129,9 @@ func (w *Buffered[TSegment]) Close() error {
 	return w.writer.Close()
 }
 
-// CurrentSize return current shard wal size.
-func (w *Buffered[TSegment]) CurrentSize() int64 {
-	return atomic.LoadInt64(&w.currentSize)
+// SizeCounter returns the file size counter, which can be read after the writer is closed.
+func (w *Buffered[TSegment]) SizeCounter() *size.Counter {
+	return w.size
 }
 
 // Flush buffer and collected segments to [WriteSyncFileWriterCloser].
@@ -197,7 +198,7 @@ func (w *Buffered[TSegment]) Write(segment TSegment) error {
 // flushBuffer write the contents from buffer to [FileWriter].
 func (w *Buffered[TSegment]) flushBuffer() error {
 	n, err := w.buffer.WriteTo(w.writer)
-	atomic.AddInt64(&w.currentSize, n)
+	w.size.Add(n)
 	if err != nil {
 		return fmt.Errorf("buffer write: %w", err)
 	}

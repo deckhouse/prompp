@@ -1382,6 +1382,7 @@ void prompp_prometheus_per_goroutine_relabeler_dtor(void* args);
  *     samples_added                uint32             // number of added samples;
  *     series_added                 uint32             // number of added series;
  *     series_drop                  uint32             // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     error                        []byte             // error string if thrown;
  *     target_lss_has_reallocations bool               // true if target lss has reallocations
  * }
@@ -1405,6 +1406,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_relabeling(void* args, void
  *     samples_added       uint32               // number of added samples;
  *     series_added        uint32               // number of added series;
  *     series_drop         uint32               // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     ok                  bool                 // true if all label set find in cache;
  *     error               []byte               // error string if thrown;
  * }
@@ -1431,6 +1433,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_relabeling_from_cache(void*
  *     samples_added                uint32             // number of added samples;
  *     series_added                 uint32             // number of added series;
  *     series_drop                  uint32             // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     error                        []byte             // error string if thrown;
  *     target_lss_has_reallocations bool               // true if target lss has reallocations
  * }
@@ -1455,6 +1458,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_relabeling_with_stalenans(v
  *     samples_added           uint32           // number of added samples;
  *     series_added            uint32           // number of added series;
  *     series_drop             uint32           // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     ok                      bool             // true if all label set find in cache;
  *     error                   []byte           // error string if thrown;
  * }
@@ -1475,6 +1479,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_relabeling_with_stalenans_f
  *     samples_added                uint32             // number of added samples;
  *     series_added                 uint32             // number of added series;
  *     series_drop                  uint32             // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     error                        []byte             // error string if thrown;
  *     target_lss_has_reallocations bool               // true if target lss has reallocations
  * }
@@ -1495,6 +1500,7 @@ void prompp_prometheus_per_goroutine_relabeler_input_transition_relabeling(void*
  *     samples_added       uint32               // number of added samples;
  *     series_added        uint32               // number of added series;
  *     series_drop         uint32               // number of dropped series;
+ *     series_accepted              uint32             // kept/relabelled input entries, including empty entries and cache hits;
  *     ok                  bool                 // true if all label set find in cache;
  *     error               []byte               // error string if thrown;
  * }
@@ -2184,6 +2190,7 @@ void prompp_wal_decoder_decode(void* args, void* res);
  *     cluster               string  // value of label cluster from first sample
  *     replica               string  // value of label __replica__ from first sample
  *     error                 []byte  // error string if thrown
+ *     entries               uint32  // one entry per retained sample, even on a partial decode
  * }
  */
 void prompp_wal_decoder_decode_to_hashdex(void* args, void* res);
@@ -2208,6 +2215,7 @@ void prompp_wal_decoder_decode_to_hashdex(void* args, void* res);
  *     cluster               string         // value of label cluster from first sample
  *     replica               string         // value of label __replica__ from first sample
  *     error                 []byte         // error string if thrown
+ *     entries               uint32         // one entry per retained sample, including injection
  * }
  */
 void prompp_wal_decoder_decode_to_hashdex_with_metric_injection(void* args, void* res);
@@ -2677,6 +2685,8 @@ void prompp_wal_protobuf_hashdex_ctor(void* args, void* res);
  *     replica string // value of label __replica__ from first sample
  *     error   []byte // error string if thrown
  *     skipped_series_with_duplicate_label_name uint32 // number of series skipped because of a repeated label name
+ *     series uint32 // retained entries, including any parsed before an error
+ *     samples uint32 // samples in the retained entries
  * }
  */
 void prompp_wal_protobuf_hashdex_snappy_presharding(void* args, void* res);
@@ -2728,6 +2738,7 @@ void prompp_wal_go_model_hashdex_ctor(void* args, void* res);
  *     cluster string // value of label cluster from first sample
  *     replica string // value of label __replica__ from first sample
  *     error   []byte // error string if thrown
+ *     entries uint32 // retained entries, including any parsed before an error
  * }
  */
 void prompp_wal_go_model_hashdex_presharding(void* args, void* res);
@@ -2827,8 +2838,12 @@ void prompp_wal_go_head_hashdex_ctor(void* res);
  *     lss uintptr      // pointer to constructed lss
  *     dataStorage uintptr // pointer to constructed DataStorage
  * }
+ * @param res {
+ *     series uint32 // input label sets, including empty entries
+ *     samples uint32 // samples in those entries
+ * }
  */
-void prompp_wal_go_head_hashdex_presharding(void* args);
+void prompp_wal_go_head_hashdex_presharding(void* args, void* res);
 
 #ifdef __cplusplus
 }  // extern "C"

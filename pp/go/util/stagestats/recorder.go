@@ -127,9 +127,11 @@ func (r *Recorder) RandomStripe() Stripe {
 	return r.Stripe(rand.Uint32()) // #nosec G404 // it's only a stripe selection
 }
 
-// Start starts a [Lap] on a randomly selected [Stripe]. A nil [Recorder] returns a no-op [Lap].
-func (r *Recorder) Start() Lap {
-	return r.RandomStripe().Start()
+// StartAt starts a [Lap] at an existing boundary on a randomly selected [Stripe].
+// Subsequent marks use clock; start must belong to that clock's domain.
+// A nil [Recorder] returns a no-op [Lap].
+func (r *Recorder) StartAt(start int64, clock Clock) Lap {
+	return r.RandomStripe().StartAt(start, clock)
 }
 
 // Stripe returns the [Stripe] selected by the hint. A nil [Recorder] returns a no-op [Stripe].

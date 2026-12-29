@@ -52,13 +52,15 @@ func TestFeaturesAreDocumented(t *testing.T) {
 	}
 }
 
-// parserOptions returns the option names from the case labels of the switch in applyFeature.
+// parserOptions returns the option names from literals and named constants in [applyFeature].
 func parserOptions(t *testing.T) []string {
 	t.Helper()
 
-	file, err := parser.ParseFile(token.NewFileSet(), parserSourceFile, nil, parser.SkipObjectResolution)
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, parserSourceFile, nil, parser.SkipObjectResolution)
 	require.NoError(t, err)
 
+	constants := packageConstantValues(file)
 	var options []string
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -73,8 +75,17 @@ func parserOptions(t *testing.T) []string {
 			}
 
 			for _, expr := range clause.List {
-				lit, isLit := expr.(*ast.BasicLit)
-				require.Truef(t, isLit && lit.Kind == token.STRING, "case label is not a string literal")
+				value := expr
+				if ident, ok := expr.(*ast.Ident); ok {
+					value = constants[ident.Name]
+				}
+
+				lit, isLit := value.(*ast.BasicLit)
+				require.Truef(
+					t, isLit && lit.Kind == token.STRING,
+					"%s: feature case label must be a string literal or a package constant initialized with one",
+					fset.Position(expr.Pos()),
+				)
 
 				option, errUnquote := strconv.Unquote(lit.Value)
 				require.NoError(t, errUnquote)
@@ -86,4 +97,24 @@ func parserOptions(t *testing.T) []string {
 	}
 
 	return options
+}
+
+// packageConstantValues indexes explicit package-level constant initializers in file.
+func packageConstantValues(file *ast.File) map[string]ast.Expr {
+	values := make(map[string]ast.Expr)
+	for _, decl := range file.Decls {
+		group, ok := decl.(*ast.GenDecl)
+		if !ok || group.Tok != token.CONST {
+			continue
+		}
+
+		for _, spec := range group.Specs {
+			constant := spec.(*ast.ValueSpec)
+			for i, value := range constant.Values {
+				values[constant.Names[i].Name] = value
+			}
+		}
+	}
+
+	return values
 }

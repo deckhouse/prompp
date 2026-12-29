@@ -22,7 +22,7 @@ type Head[T any] interface {
 	*T
 }
 
-// Weighted container for [Head] with weighted locker.
+// Weighted controls concurrent access to the active [Head].
 type Weighted[T any, THead Head[T]] struct {
 	wlocker      *locker.Weighted
 	head         *T
@@ -42,7 +42,7 @@ func NewWeighted[T any, THead Head[T]](head THead, backPressure int64) *Weighted
 	}
 }
 
-// Close closes wlocker semaphore for the inability work with [Head].
+// Close drains admitted work and closes the semaphore to new operations.
 func (c *Weighted[T, THead]) Close() error {
 	return c.wlocker.Close()
 }
@@ -54,20 +54,24 @@ func (c *Weighted[T, THead]) Get() THead {
 	)
 }
 
-// Replace the active head [Head] with a new head under the exlusive priority lock.
-func (c *Weighted[T, THead]) Replace(ctx context.Context, newHead THead) error {
+// ReplaceWith drains admitted work, then runs the optional in-memory commit and
+// installs newHead under the priority lock. If acquisition fails, neither happens.
+func (c *Weighted[T, THead]) ReplaceWith(
+	ctx context.Context,
+	newHead THead,
+	commit func(),
+) error {
 	unlock, err := c.wlocker.LockWithPriority(ctx)
 	if err != nil {
-		return fmt.Errorf("weighted lock with priority: %w", err)
+		return fmt.Errorf("lock weighted head for replacement: %w", err)
+	}
+	defer unlock()
+
+	if commit != nil {
+		commit()
 	}
 
-	atomic.StorePointer(
-		(*unsafe.Pointer)(unsafe.Pointer(&c.head)), // #nosec G103 // it's meant to be that way
-		unsafe.Pointer(newHead),                    // #nosec G103 // it's meant to be that way
-	)
-	c.wlocker.Resize(c.backPressure * newHead.Concurrency())
-
-	unlock()
+	c.replaceHead(newHead)
 
 	return nil
 }
@@ -81,4 +85,13 @@ func (c *Weighted[T, THead]) With(ctx context.Context, fn func(h THead) error) e
 	defer runlock()
 
 	return fn(c.head)
+}
+
+// replaceHead stores newHead and updates admission while the priority lock is held.
+func (c *Weighted[T, THead]) replaceHead(newHead THead) {
+	atomic.StorePointer(
+		(*unsafe.Pointer)(unsafe.Pointer(&c.head)), // #nosec G103 // it's meant to be that way
+		unsafe.Pointer(newHead),                    // #nosec G103 // it's meant to be that way
+	)
+	c.wlocker.Resize(c.backPressure * newHead.Concurrency())
 }
