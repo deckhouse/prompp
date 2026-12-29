@@ -66,6 +66,9 @@ The next line inverted three defaults and removed one option (#439). An option n
 | [`disable_shrink_shard_copier`](#disable_shrink_shard_copier) | none | next |
 | [`shrink_shard_copier`](#shrink_shard_copier) | none | 0.8 |
 | [`disable_unload_data_storage`](#disable_unload_data_storage) | none | 0.8 |
+| [`disable_auto_sharding_observe`](#disable_auto_sharding_observe) | boolean, optional | next |
+| [`enable_auto_sharding`](#enable_auto_sharding) | boolean, optional; `true` is unsupported | next |
+| [Auto-sharding observer settings](#auto-sharding-observer-settings) | varies | next |
 
 ### `head_read_concurrency`
 
@@ -120,6 +123,57 @@ The next line inverted three defaults and removed one option (#439). An option n
 - **Default (0.8 line):** Prom++ periodically (each 5 minutes) unloads from memory to disk the sample data of the active head that no query uses.
 - **Effect:** the sample data stays in memory. Memory use increases.
 - **Versions:** `v0.7.4` to the end of the 0.8 line (#230). The next line does not know this name: the unload is always on.
+
+### `disable_auto_sharding_observe`
+
+- **Value:** an optional boolean. A bare option means `true`. Set `false` or omit the option to keep observation enabled.
+- **Default (next line):** Prom++ samples active-head resources and write workload and, in server mode, observes PromQL executions. It reports recommendations and why they were made, but never changes the shard count.
+- **Effect:** stops observer sampling and its workload instrumentation. An invalid observer configuration still produces a warning.
+- **Versions:** next line only. Remove the obsolete `enable_auto_sharding_observe` option; its presence, even with `false`, blocks the observer.
+
+The observer reports an explicit nonzero `number_of_shards` in YAML as a pin, but still offers recommendations. The default receiver shard count and `head_default_number_of_shards` fallback are not pins. Observation does not change how Prom++ chooses the actual shard count.
+
+The observer discards windows that cross a head swap or a detected configuration change. It cannot see the preparation of a scheduled rotation before the swap. If the sampler panics, it logs the failure, sets `prompp_auto_sharding_state{state="sampler_failed"}`, and stops making recommendations until restart. Prom++ continues to serve traffic.
+
+### `enable_auto_sharding`
+
+- **Value:** an optional boolean. A bare option means `true`.
+- **Effect:** automatic shard changes are not supported. A `true` or invalid value blocks observation and logs a warning, but does not prevent Prom++ from starting. `false` has no effect; it does not disable observation.
+- **Versions:** next line only.
+
+### Auto-sharding observer settings
+
+These `PROMPP_FEATURES` settings only affect observation and recommendations. Prom++ applies them as one startup configuration: an unknown `auto_sharding_` option or an invalid setting blocks the observer and logs a warning. Other features still apply. Use positive durations such as `500ms` or `2m`, and decimal integers. Counts must be positive, except where zero is explicitly allowed.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `auto_sharding_sample_interval` | `5s` | Time between samples. Must not exceed the maximum observation window. |
+| `auto_sharding_window_min_duration` | `4.9s` | Minimum time covered by a usable observation window. |
+| `auto_sharding_window_max_duration` | `30s` | Maximum time to accumulate evidence over a window. |
+| `auto_sharding_window_max_staleness` | `1s` | Maximum accepted age of a resource snapshot. |
+| `auto_sharding_window_min_calls` | `8` | Minimum append calls per window. |
+| `auto_sharding_window_min_samples` | `2000` | Minimum appended samples per window. |
+| `auto_sharding_min_shards` | `1` | Lower bound for recommendations, not the initial shard count. |
+| `auto_sharding_max_shards` | Startup `GOMAXPROCS`, capped at `65535` | Upper bound for recommendations, not a limit on the actual shard count. |
+| `auto_sharding_query_idle_policy` | `append_driven` | Use append evidence when query traffic is sparse. `hold` requires query evidence; `absolute_budget` permits windows with no queries. |
+| `auto_sharding_min_query_calls` | `2` | Minimum calls for query evidence. |
+| `auto_sharding_max_query_skew` | `100ms` | Maximum time difference between the query and resource snapshots. |
+| `auto_sharding_query_p95_budget` | `500ms` | Absolute p95 query latency budget. |
+| `auto_sharding_append_p95_budget` | `100ms` | p95 append latency threshold for detecting write pressure. |
+| `auto_sharding_append_safety_p95_budget` | `1s` | p95 append latency ceiling for a safe recommendation. |
+| `auto_sharding_down_append_p95` | `25ms` | p95 append latency limit for recommending fewer shards. |
+| `auto_sharding_wait_p95` | `16ms` | p95 write admission wait threshold for detecting pressure. |
+| `auto_sharding_down_wait_p95` | `5ms` | p95 write admission wait limit for recommending fewer shards. |
+| `auto_sharding_pending_samples` | `32768` | Pending sample threshold for detecting pressure. |
+| `auto_sharding_down_pending_samples` | `16384` | Pending sample limit for recommending fewer shards; accepts `0`. |
+| `auto_sharding_up_windows` | `2` | Consecutive qualifying windows needed to recommend more shards. |
+| `auto_sharding_down_windows` | `2` | Consecutive qualifying windows needed to recommend fewer shards. |
+| `auto_sharding_min_reshard_interval` | `3s` | Minimum startup delay before a shard count recommendation is eligible. |
+| `auto_sharding_min_available_bytes` | `268435456` (256 MiB) | Minimum available memory for recommendations. |
+| `auto_sharding_max_rss_bytes` | No RSS ceiling | Maximum process resident memory for recommendations. |
+| `auto_sharding_min_free_fds` | `64` | Minimum free file descriptors for recommendations. |
+| `auto_sharding_max_retained_heads` | `6` | Maximum retained heads for recommendations; accepts `0`. |
+| `auto_sharding_estimate_profile` | Unset | Path to a JSON calibration with measured shard counts, CPU budget and workload bounds. The observer estimates only within matching measured bounds while the calibration is valid. |
 
 ## Queries
 

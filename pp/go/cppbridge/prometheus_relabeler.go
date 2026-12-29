@@ -617,6 +617,9 @@ type RelabelerStats struct {
 	SamplesAdded uint32
 	SeriesAdded  uint32
 	SeriesDrop   uint32
+	// SeriesAccepted counts kept or relabeled input entries, including empty entries and cache hits.
+	// It excludes drops and generated stale markers.
+	SeriesAccepted uint32
 }
 
 // Add another stats.
@@ -625,6 +628,7 @@ func (rs *RelabelerStats) Add(stats ...RelabelerStats) {
 		rs.SamplesAdded += s.SamplesAdded
 		rs.SeriesAdded += s.SeriesAdded
 		rs.SeriesDrop += s.SeriesDrop
+		rs.SeriesAccepted += s.SeriesAccepted
 	}
 }
 

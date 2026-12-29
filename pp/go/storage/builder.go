@@ -198,6 +198,16 @@ func (b *Builder) BuildTransactionHead() *TransactionHead {
 	return th
 }
 
+// CreatedAt returns the persisted catalog creation time of a head, including after restart.
+func (b *Builder) CreatedAt(headID string) (time.Time, error) {
+	record, err := b.catalog.Get(headID)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	return time.UnixMilli(record.CreatedAt()), nil
+}
+
 // createShardOnDisk create [shard.Shard] with [wal.Wal] which is written to disk.
 //
 //revive:disable-next-line:function-length // long but readable.

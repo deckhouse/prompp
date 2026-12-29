@@ -238,12 +238,27 @@ struct DataStorage {
       metrics->dec_chunk_count(chunk.encoding_state.encoding_type);
       metrics->finalized_chunks().dec();
 
+      if constexpr (!kUseArenas) {
+        finalized_samples_ -= timestamp_store.count(chunk.timestamp_id);
+      }
+
       erase_chunk_timestamp_and_encoder<chunk::DataChunk::Type::kFinalized>(chunk);
       finalized_it->second.erase(chunk);
       if (finalized_it->second.count() == 0) {
         finalized_chunks.erase(finalized_it);
       }
     }
+  }
+
+  PROMPP(inline) void account_finalized_chunk(const chunk::DataChunk& chunk) noexcept {
+    if constexpr (!kUseArenas) {
+      finalized_samples_ += timestamp_store.count(chunk.timestamp_id);
+    }
+  }
+
+  // The transaction-head hashdex counts open samples during presharding and uses this total for finalized chunks.
+  [[nodiscard]] PROMPP(inline) uint32_t finalized_samples_count() const noexcept requires(!kUseArenas) {
+    return finalized_samples_;
   }
 
   void delete_open_chunk(uint32_t ls_id) noexcept {
@@ -363,6 +378,9 @@ struct DataStorage {
   }
 
  private:
+  struct NoFinalizedSampleCount {};
+  [[no_unique_address]] std::conditional_t<kUseArenas, NoFinalizedSampleCount, uint32_t> finalized_samples_{};
+
   template <chunk::DataChunk::Type chunk_type>
   void erase_chunk_timestamp_and_encoder(const chunk::DataChunk& chunk) {
     erase_timestamp_stream<chunk_type>(chunk.timestamp_id);

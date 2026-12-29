@@ -34,6 +34,7 @@ class ChunkFinalizer {
         .first->second.emplace(chunk, [&storage](const chunk::DataChunk& chunk) PROMPP(lambda_inline) {
           return Decoder::get_chunk_first_timestamp<chunk::DataChunk::Type::kFinalized>(storage, chunk);
         });
+    storage.account_finalized_chunk(chunk);
     storage.metrics->finalized_chunks().inc();
   }
 };
