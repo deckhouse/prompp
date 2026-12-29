@@ -117,7 +117,7 @@ func (s *ManagerSuite) TestManagerAppliesBlocksToDeleteOnInitialReload() {
 	s.Require().True(os.IsNotExist(err), "expected deleted block dir to be removed")
 }
 
-func (s *ManagerSuite) TestManagerClearsBlockMetricsOnClose() {
+func (s *ManagerSuite) TestManagerClearsBlockCountAndSymbolBytesOnClose() {
 	// Arrange
 	reg := prometheus.NewRegistry()
 	m := s.openManager(reg)
