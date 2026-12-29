@@ -21,7 +21,7 @@ const configIntegerBase = 10
 const configFieldErrorFormat = "%w: %s: %w"
 
 const (
-	// disableObserveKey stops periodic sampling without granting any publication capability.
+	// disableObserveKey disables periodic sampling and adapter workload observations.
 	disableObserveKey = "disable_auto_sharding_observe"
 	// obsoleteObserveKey is rejected so a formerly disabled deployment cannot start sampling unexpectedly.
 	obsoleteObserveKey = "enable_auto_sharding_observe"

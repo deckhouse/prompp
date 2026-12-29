@@ -4,10 +4,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 	queryobservations "github.com/prometheus/prometheus/pp-pkg/storage/observations/query"
 	"github.com/prometheus/prometheus/pp-pkg/storage/observations/testutil"
+	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
 	"github.com/prometheus/prometheus/promql"
 )
 
@@ -65,4 +70,43 @@ func TestQueryProfileCountsOneExecAcrossHeads(t *testing.T) {
 	}
 
 	require.Equal(t, uint64(2), headOperations)
+}
+
+func TestDisabledAutoShardingSkipsAppendAndQueryInstrumentation(t *testing.T) {
+	// Arrange
+	f := new(AdapterAppendSuite)
+	f.SetT(t)
+	f.setup()
+	cfg := autosharding.ParseConfig(map[string]string{"disable_auto_sharding_observe": "true"})
+	require.NoError(t, cfg.Err)
+	f.adapter.StartAutoSharding(t.Context(), &cfg, func() pp_storage.ShardingState {
+		return pp_storage.ShardingState{DesiredShards: 2}
+	}, log.NewNopLogger(), f.registry)
+	engine := promql.NewEngine(promql.EngineOpts{
+		MaxSamples: 1000000, Timeout: time.Minute, LookbackDelta: time.Minute, QueryObserver: f.adapter.QueryObserver(),
+	})
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+	hx, err := cppbridge.NewWALGoModelHashdex(cppbridge.DefaultWALHashdexLimits(), f.batch(3).timeSeries)
+	require.NoError(t, err)
+
+	// Act
+	added, err := f.adapter.AppendHashdex(t.Context(), hx, f.state, false)
+	require.NoError(t, err)
+	query, err := engine.NewInstantQuery(t.Context(), f.adapter, nil, "append_observation", time.Unix(1, 0))
+	require.NoError(t, err)
+	defer query.Close()
+	result := query.Exec(t.Context())
+
+	// Assert
+	require.NoError(t, result.Err)
+	vector, err := result.Vector()
+	require.NoError(t, err)
+	require.Len(t, vector, 1)
+	require.Equal(t, uint32(3), added.SamplesAdded)
+	require.Equal(t, float64(3), promtestutil.ToFloat64(f.adapter.samplesAppended))
+	count, err := promtestutil.GatherAndCount(f.registry,
+		"prompp_head_append_operations_total", "prompp_query_operations_total", "prompp_observer_resources_valid",
+	)
+	require.NoError(t, err)
+	require.Zero(t, count)
 }

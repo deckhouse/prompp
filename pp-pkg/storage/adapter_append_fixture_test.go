@@ -64,6 +64,12 @@ func TestAdapterAppendSuite(t *testing.T) {
 }
 
 func (s *AdapterAppendSuite) SetupTest() {
+	s.setup()
+	s.adapter.enableObservations(s.registry)
+}
+
+// setup creates a real file-backed adapter without auto-sharding instrumentation.
+func (s *AdapterAppendSuite) setup() {
 	s.ctx = s.T().Context()
 	s.clock = clockwork.NewFakeClockAt(time.Unix(0, 0))
 	s.registry = prometheus.NewRegistry()

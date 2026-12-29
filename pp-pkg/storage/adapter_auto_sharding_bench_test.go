@@ -14,7 +14,7 @@ import (
 	pp_storage "github.com/prometheus/prometheus/pp/go/storage"
 )
 
-// BenchmarkAdapterAutoSharding measures disabled/enabled sampling with the same append/query/export workload.
+// BenchmarkAdapterAutoSharding isolates sampling cost with workload instrumentation enabled in both cases.
 // AUTO_SHARDING_BENCH_OBSERVE=1 enables the explicit synthetic policy at a 100ms stress cadence.
 //
 //revive:disable-next-line:cognitive-complexity // this is a benchmark.
@@ -23,6 +23,8 @@ func BenchmarkAdapterAutoSharding(b *testing.B) {
 		for _, writers := range []int{1, 4} {
 			b.Run(fmt.Sprintf("samples=%d/writers=%d", samples, writers), func(b *testing.B) {
 				f := newAdapterObservationBench(b, samples, writers)
+				f.adapter.enableObservations(f.registry)
+				f.warmup(b)
 				cfg := autoShardingTestConfig()
 				cfg.Observe = os.Getenv("AUTO_SHARDING_BENCH_OBSERVE") == "1"
 				cfg.Interval = 100 * time.Millisecond

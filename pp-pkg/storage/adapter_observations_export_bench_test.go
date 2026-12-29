@@ -168,6 +168,8 @@ func BenchmarkAdapterObservationsExport(b *testing.B) {
 		for _, writers := range []int{1, 4} {
 			b.Run(fmt.Sprintf("samples=%d/writers=%d", samples, writers), func(b *testing.B) {
 				fixture := newAdapterObservationBench(b, samples, writers)
+				fixture.adapter.enableObservations(fixture.registry)
+				fixture.warmup(b)
 				fixture.exporter = newAdapterObservationExport(b, fixture.registry)
 				fixture.measure(b)
 			})

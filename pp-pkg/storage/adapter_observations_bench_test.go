@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -52,7 +53,7 @@ type adapterObservationBench struct {
 	queries  *autoShardingBenchQueries
 }
 
-// newAdapterObservationBench warms a real two-shard head with isolated writer states and stable series.
+// newAdapterObservationBench creates a real two-shard head with isolated writer states and stable series.
 func newAdapterObservationBench(b *testing.B, samples, writers int) *adapterObservationBench {
 	b.Helper()
 	profiler := newAdapterObservationProfiler(b)
@@ -102,11 +103,6 @@ func newAdapterObservationBench(b *testing.B, samples, writers int) *adapterObse
 				Value: float64(series + 1),
 			}
 		}
-
-		for round := range observerBenchWarmup {
-			_, err = f.append(writer, round)
-			require.NoError(b, err)
-		}
 	}
 
 	require.True(b, f.adapter.appendRecorders.Stages.Stripe(0).Enabled())
@@ -115,12 +111,29 @@ func newAdapterObservationBench(b *testing.B, samples, writers int) *adapterObse
 	return f
 }
 
+// warmup primes each writer's append and relabeling caches outside the measured interval.
+func (f *adapterObservationBench) warmup(b *testing.B) {
+	b.Helper()
+	for writer := range f.states {
+		for round := range observerBenchWarmup {
+			_, err := f.append(writer, round)
+			require.NoError(b, err)
+		}
+	}
+}
+
 // BenchmarkAdapterObservations measures real Adapter calls, including admission, shards and buffered WAL encoding.
+// ADAPTER_APPEND_OBSERVATIONS=0 disables workload observations without disabling ordinary append metrics.
 func BenchmarkAdapterObservations(b *testing.B) {
 	for _, samples := range []int{1, 1000} {
 		for _, writers := range []int{1, 4} {
 			b.Run(fmt.Sprintf("samples=%d/writers=%d", samples, writers), func(b *testing.B) {
-				newAdapterObservationBench(b, samples, writers).measure(b)
+				f := newAdapterObservationBench(b, samples, writers)
+				if os.Getenv("ADAPTER_APPEND_OBSERVATIONS") != "0" {
+					f.adapter.enableObservations(f.registry)
+				}
+				f.warmup(b)
+				f.measure(b)
 			})
 		}
 	}
@@ -150,10 +163,9 @@ func (f *adapterObservationBench) append(writer, sequence int) (time.Duration, e
 func (f *adapterObservationBench) check(b *testing.B) {
 	b.Helper()
 	calls := uint64(b.N + len(f.states)*observerBenchWarmup)
-	profile := f.adapter.appendObservations.Snapshot()
-	snapshot := profile.Load()
-
-	if snapshot.Offered.Calls != 0 {
+	if observations := f.adapter.appendObservations; observations != nil {
+		profile := observations.Snapshot()
+		snapshot := profile.Load()
 		require.Equal(b, calls, snapshot.Offered.Calls)
 		require.Equal(b, calls, snapshot.Completed.Calls)
 		require.Equal(b, calls*uint64(f.samples), snapshot.Completed.Samples)

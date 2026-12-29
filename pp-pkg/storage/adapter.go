@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/storage/head/services"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 	"github.com/prometheus/prometheus/pp/go/util"
+	"github.com/prometheus/prometheus/pp/go/util/stagestats"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 )
@@ -125,22 +126,26 @@ func NewAdapter(
 			Name: "prompp_remote_write_duplicate_label_name_series_skipped_total",
 			Help: "Total number of Remote Write series skipped because they have a repeated label name.",
 		}),
-		appendRecorders:    appender.NewRecorders(registerer),
-		appendObservations: util.MustRegisterOrGet(registerer, aobservations.NewObservations(clock)),
+		appendRecorders: appender.NewRecorders(registerer),
 	}
 	ar.hashdexLimits.Store(cppbridge.DefaultWALHashdexLimits())
-	ar.observationProfile.Store(initialObservationProfile)
-	ar.queryObservations = util.MustRegisterOrGet(registerer, qobservations.NewObservations(ar.appendObservations))
-	ar.resourceObservations = util.MustRegisterOrGet(
-		registerer, robservations.NewObservations(
-			clock, ar.appendObservations, ar.resourceSnapshot, robservations.ReadProcess,
-		),
-	)
 
 	return ar
 }
 
-// AppendGoHeadHashdex appends a rule transaction to tlfdfhe active head, accounting only this final append.
+// enableObservations registers the collectors used by the auto-sharding observer.
+func (ar *Adapter) enableObservations(registerer prometheus.Registerer) {
+	ar.observationProfile.Store(initialObservationProfile)
+	ar.appendObservations = util.MustRegisterOrGet(registerer, aobservations.NewObservations(ar.clock))
+	ar.queryObservations = util.MustRegisterOrGet(registerer, qobservations.NewObservations(ar.appendObservations))
+	ar.resourceObservations = util.MustRegisterOrGet(
+		registerer, robservations.NewObservations(
+			ar.clock, ar.appendObservations, ar.resourceSnapshot, robservations.ReadProcess,
+		),
+	)
+}
+
+// AppendGoHeadHashdex appends a rule transaction to the active head, accounting only this final append.
 func (ar *Adapter) AppendGoHeadHashdex(
 	ctx context.Context,
 	hashdex *cppbridge.WALGoHeadHashdex,
@@ -157,9 +162,12 @@ func (ar *Adapter) AppendHashdex(
 	state *cppbridge.StateV2,
 	commitToWal bool,
 ) (cppbridge.RelabelerStats, error) {
-	observation := ar.appendObservations.Begin()
-	size := hashdex.InputSize()
-	observation.SetInput(uint64(size.Samples), uint64(size.Series))
+	var observation aobservations.Observation
+	if ar.appendObservations != nil {
+		observation = ar.appendObservations.Begin()
+		size := hashdex.InputSize()
+		observation.SetInput(uint64(size.Samples), uint64(size.Series))
+	}
 
 	return ar.append(ctx, appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hashdex}, state: state,
@@ -174,20 +182,28 @@ func (ar *Adapter) AppendSnappyProtobuf(
 	state *cppbridge.StateV2,
 	commitToWal bool,
 ) error {
-	observation := ar.appendObservations.Begin()
+	var observation aobservations.Observation
+	if ar.appendObservations != nil {
+		observation = ar.appendObservations.Begin()
+	}
 	hx, err := cppbridge.NewWALSnappyProtobufHashdex(
 		compressedData.Bytes(), ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits),
 	)
 	compressedData.Destroy()
 
 	if err != nil {
-		observation.Reject()
+		if ar.appendObservations != nil {
+			observation.Reject()
+		}
 
 		return err
 	}
 
-	size := hx.InputSize()
-	observation.SetInput(uint64(size.Samples), uint64(size.Series))
+	if ar.appendObservations != nil {
+		size := hx.InputSize()
+		observation.SetInput(uint64(size.Samples), uint64(size.Series))
+	}
+
 	request := appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hx}, state: state,
 		commitToWal: commitToWal, observation: observation,
@@ -208,13 +224,23 @@ func (ar *Adapter) AppendTimeSeries(
 	state *cppbridge.StateV2,
 	commitToWal bool,
 ) (cppbridge.RelabelerStats, error) {
-	observation := ar.appendObservations.Begin()
+	observe := ar.appendObservations != nil
+	var observation aobservations.Observation
+	if observe {
+		observation = ar.appendObservations.Begin()
+	}
+
 	series := data.TimeSeries()
-	observation.SetInput(uint64(len(series)), uint64(len(series)))
+	if observe {
+		observation.SetInput(uint64(len(series)), uint64(len(series)))
+	}
+
 	hx, err := ar.hashdexFactory.GoModel(series, ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits))
 	if err != nil {
 		data.Destroy()
-		observation.Reject()
+		if observe {
+			observation.Reject()
+		}
 
 		return cppbridge.RelabelerStats{}, err
 	}
@@ -393,8 +419,12 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 	return querier.NewMultiQuerier(queriers), nil
 }
 
-// QueryObserver connects the engine Exec lifecycle to the Adapter's in-process query profiles.
+// QueryObserver returns the Exec observer, or nil when workload observations are disabled.
 func (ar *Adapter) QueryObserver() promql.QueryObserver {
+	if ar.queryObservations == nil {
+		return nil
+	}
+
 	return ar.queryObservations
 }
 
@@ -408,6 +438,15 @@ func (ar *Adapter) StartAutoSharding(
 	logger log.Logger,
 	registerer prometheus.Registerer,
 ) {
+	if cfg.Err != nil || !cfg.Observe {
+		ar.autoSharding = autosharding.NewObserver(ctx, cfg, autosharding.Source{}, registerer)
+
+		return
+	}
+	if ar.appendObservations == nil {
+		ar.enableObservations(registerer)
+	}
+
 	var previous pp_storage.ShardingState
 	var previousConfig uint64
 	profile := uint64(1)
@@ -452,8 +491,7 @@ func (ar *Adapter) StopAutoSharding() {
 	}
 }
 
-// append filters HA replicas, waits for active-head admission and records the append outcome.
-// It releases any input not consumed by the appender.
+// append filters HA replicas and releases any input not consumed by the appender.
 func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cppbridge.RelabelerStats, err error) {
 	defer func() {
 		if request.incoming.Hashdex != nil {
@@ -462,41 +500,77 @@ func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cpp
 	}()
 
 	if ar.haTracker.IsDrop(request.incoming.Hashdex.Cluster(), request.incoming.Hashdex.Replica()) {
-		request.observation.Reject()
+		if ar.appendObservations != nil {
+			request.observation.Reject()
+		}
 
 		return stats, nil
 	}
 
 	ar.duplicateLabelNameSeriesSkipped.Add(float64(request.duplicateLabelNameSeriesSkipped))
 
-	lap := ar.appendRecorders.Stages.StartAt(request.observation.Wait(), ar.appendObservations)
-	var finished int64
+	return ar.appendToHead(ctx, &request)
+}
+
+// appendToHead records the normal append metrics and shares timing boundaries with the observer when enabled.
+func (ar *Adapter) appendToHead(
+	ctx context.Context,
+	request *appendRequest,
+) (stats cppbridge.RelabelerStats, err error) {
+	observe := ar.appendObservations != nil
+	var lap stagestats.Lap
+	if observe {
+		lap = ar.appendRecorders.Stages.StartAt(request.observation.Wait(), ar.appendObservations)
+	} else {
+		lap = ar.appendRecorders.Stages.StartAt(stagestats.Now(), nil)
+	}
+
 	admitted := false
+	var duration float64
 	err = ar.proxy.With(ctx, func(h *pp_storage.Head) error {
 		admitted = true
-		lap.MarkAt(appender.StageSemaphoreWait, request.observation.Admit(h.ID(), h.Generation()))
+		if observe {
+			lap.MarkAt(appender.StageSemaphoreWait, request.observation.Admit(h.ID(), h.Generation()))
+		} else {
+			lap.Mark(appender.StageSemaphoreWait)
+		}
+
 		var appendErr error
 		stats, appendErr = appender.New(
 			h, services.CFViaRangeByMask, appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
 		).Append(ctx, request.incoming, request.state, request.commitToWal)
-		finished = request.observation.Finish(
-			uint64(stats.SamplesAdded), uint64(stats.SeriesAccepted), uint64(stats.SeriesAdded), appendErr,
-		)
+		duration = ar.finishAppend(&lap, &request.observation, stats, appendErr)
 
 		return appendErr
 	})
 
 	if !admitted {
-		finished = request.observation.Finish(0, 0, 0, err)
+		duration = ar.finishAppend(&lap, &request.observation, stats, err)
 	}
 
-	ar.appendDuration.Observe(lap.SinceMicrosecondsAt(finished))
+	ar.appendDuration.Observe(duration)
 	ar.samplesAppended.Add(float64(stats.SamplesAdded))
 
 	return stats, err
 }
 
-// resourceSnapshot binds active-head resources and append observations under publication protection.
+// finishAppend accounts the final boundary on the same clock that started the append lap.
+func (ar *Adapter) finishAppend(
+	lap *stagestats.Lap,
+	observation *aobservations.Observation,
+	stats cppbridge.RelabelerStats,
+	err error,
+) float64 {
+	if ar.appendObservations == nil {
+		return lap.SinceMicroseconds()
+	}
+
+	return lap.SinceMicrosecondsAt(observation.Finish(
+		uint64(stats.SamplesAdded), uint64(stats.SeriesAccepted), uint64(stats.SeriesAdded), err,
+	))
+}
+
+// resourceSnapshot protects native reads with admission, then snapshots append counters after releasing it.
 func (ar *Adapter) resourceSnapshot(ctx context.Context) (robservations.Head, error) {
 	var snapshot robservations.Head
 	err := ar.proxy.With(ctx, func(h *pp_storage.Head) error {
@@ -521,12 +595,16 @@ func (ar *Adapter) resourceSnapshot(ctx context.Context) (robservations.Head, er
 			snapshot.WALBytes += shard.WalCurrentSize()
 		}
 
-		snapshot.Append = ar.appendObservations.Snapshot()
-
 		return nil
 	})
+	if err != nil {
+		return robservations.Head{}, err
+	}
 
-	return snapshot, err
+	// Window qualification rejects mismatched head identities if rotation crosses these reads.
+	snapshot.Append = ar.appendObservations.Snapshot()
+
+	return snapshot, nil
 }
 
 // activeHeadIsInQueryRange reports whether the active head can hold data for the [mint, maxt]
