@@ -1,7 +1,6 @@
 package featuresflags
 
 import (
-	"bytes"
 	"os"
 	"strings"
 	"testing"
@@ -13,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
-	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 	"github.com/prometheus/prometheus/pp/go/storage/querier"
 )
 
@@ -219,20 +217,16 @@ func (noopFlagConfig) EnableQueryRangeSplit() {}
 // EnableRuleInstantSelectCache implements [FlagConfig].
 func (noopFlagConfig) EnableRuleInstantSelectCache() {}
 
-// SetAutoSharding implements [FlagConfig].
-func (noopFlagConfig) SetAutoSharding(*autosharding.Config) {}
-
 // SetLabelReplaceCacheSize implements FlagConfig.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}
 
 // SetLabelReplaceRegexCacheSize implements FlagConfig.
 func (noopFlagConfig) SetLabelReplaceRegexCacheSize(int) {}
 
-// recordingFlagConfig implements [FlagConfig] and records applied server settings.
+// recordingFlagConfig implements [FlagConfig] and records applied cache sizes.
 type recordingFlagConfig struct {
 	noopFlagConfig
 
-	autoSharding                 *autosharding.Config
 	disableNewSDManager          bool
 	enableQueryRangeSplit        bool
 	enableRuleInstantSelectCache bool
@@ -255,11 +249,6 @@ func (c *recordingFlagConfig) EnableRuleInstantSelectCache() {
 	c.enableRuleInstantSelectCache = true
 }
 
-// SetAutoSharding implements [FlagConfig].
-func (c *recordingFlagConfig) SetAutoSharding(cfg *autosharding.Config) {
-	c.autoSharding = cfg
-}
-
 // SetLabelReplaceCacheSize implements FlagConfig.
 func (c *recordingFlagConfig) SetLabelReplaceCacheSize(size int) {
 	c.labelReplaceCacheSize = size
@@ -268,112 +257,6 @@ func (c *recordingFlagConfig) SetLabelReplaceCacheSize(size int) {
 // SetLabelReplaceRegexCacheSize implements FlagConfig.
 func (c *recordingFlagConfig) SetLabelReplaceRegexCacheSize(size int) {
 	c.labelReplaceRegexCacheSize = size
-}
-
-func TestReadPromPPFeaturesAutoSharding(t *testing.T) {
-	// Arrange
-	const (
-		observe = "observe"
-		blocked = "blocked_config"
-	)
-
-	tests := []struct {
-		name     string
-		raw      string
-		state    string
-		interval time.Duration
-	}{
-		{
-			name:     "enabled by default",
-			state:    observe,
-			interval: 5 * time.Second,
-		},
-		{
-			name:  "explicitly disabled",
-			raw:   "disable_auto_sharding_observe",
-			state: "disabled",
-		},
-		{
-			name:     "explicit false keeps observation enabled",
-			raw:      "disable_auto_sharding_observe=false,auto_sharding_sample_interval=1s",
-			state:    observe,
-			interval: time.Second,
-		},
-		{
-			name:  "actuation is unsupported",
-			raw:   "enable_auto_sharding",
-			state: blocked,
-		},
-		{
-			name:     "explicitly disabled actuation does not disable observation",
-			raw:      "enable_auto_sharding=false",
-			state:    observe,
-			interval: 5 * time.Second,
-		},
-		{
-			name:  "retired opt-in is rejected",
-			raw:   "enable_auto_sharding_observe=false",
-			state: blocked,
-		},
-		{
-			name:  "unknown observer setting blocks observation",
-			raw:   "auto_sharding_unknown=1",
-			state: blocked,
-		},
-		{
-			name:  "bad opt-out value blocks observation",
-			raw:   "disable_auto_sharding_observe=bad",
-			state: blocked,
-		},
-		{
-			name:  "bad setting is rejected even when disabled",
-			raw:   "disable_auto_sharding_observe,auto_sharding_sample_interval=bad",
-			state: blocked,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			raw := tt.raw + ",enable_query_range_split"
-			t.Setenv(featuresEnv, raw)
-			t.Setenv(featuresDefaultEnv, raw)
-			cfg := new(recordingFlagConfig)
-			var logs bytes.Buffer
-
-			// Act
-			ReadPromPPFeatures(log.NewLogfmtLogger(&logs), cfg, prometheus.NewRegistry())
-
-			// Assert
-			require.NotNil(t, cfg.autoSharding)
-			require.Equal(t, tt.state == observe, cfg.autoSharding.Observe)
-			if tt.state == observe {
-				require.Equal(t, tt.interval, cfg.autoSharding.Interval)
-			}
-
-			logLevel := "info"
-			if tt.state == blocked {
-				require.ErrorIs(t, cfg.autoSharding.Err, autosharding.ErrPolicy)
-				logLevel = "warn"
-			} else {
-				require.NoError(t, cfg.autoSharding.Err)
-			}
-
-			require.True(t, cfg.enableQueryRangeSplit)
-			output := logs.String()
-			var observerLog string
-
-			for line := range strings.SplitSeq(output, "\n") {
-				if strings.Contains(line, `msg="Active-head auto-sharding configuration."`) {
-					observerLog = line
-					break
-				}
-			}
-
-			require.Contains(t, observerLog, "level="+logLevel)
-			require.Contains(t, observerLog, "state="+tt.state)
-			require.NotContains(t, output, "Unknown PROMPP_FEATURES option.")
-		})
-	}
 }
 
 func TestRuleInstantSelectCacheFeature(t *testing.T) {

@@ -16,7 +16,6 @@ import (
 
 	"github.com/prometheus/prometheus/pp-pkg/handler"
 	"github.com/prometheus/prometheus/pp-pkg/handler/processor"
-	"github.com/prometheus/prometheus/pp-pkg/storage/autosharding"
 	pp_pkg_tsdb "github.com/prometheus/prometheus/pp-pkg/tsdb"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/storage"
@@ -71,9 +70,6 @@ type FlagConfig interface {
 	// EnableRuleInstantSelectCache reuses active-head instant selections within a rule evaluation phase.
 	EnableRuleInstantSelectCache()
 
-	// SetAutoSharding stores the startup configuration for observe-only active-head auto-sharding.
-	SetAutoSharding(*autosharding.Config)
-
 	// SetLabelReplaceCacheSize sets the capacity of the label_replace result cache
 	// (0 keeps the engine default, a negative value disables the cache).
 	SetLabelReplaceCacheSize(size int)
@@ -95,13 +91,7 @@ func ReadPromPPFeatures(logger log.Logger, cfg FlagConfig, registerer prometheus
 
 	logger = log.With(logger, "component", featuresEnv)
 	features := parseFeatures(os.Getenv(featuresEnv))
-	setAutoSharding(logger, cfg, features)
-
 	for _, fname := range slices.Sorted(maps.Keys(features)) {
-		if isAutoShardingFeature(fname) {
-			continue
-		}
-
 		applyFeature(logger, cfg, &cppFeatures, fname, features[fname])
 	}
 

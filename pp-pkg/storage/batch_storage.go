@@ -86,7 +86,6 @@ func (bs *BatchStorage) CommitWithState(ctx context.Context, state *cppbridge.St
 	s := bs.transactionHead.Shards()[0]
 	lss := s.LSS()
 	lss.ResetSnapshot()
-	// Relabeler stats count samples before encoding; presharding counts retained samples after the merge.
 	_, err := bs.adapter.AppendGoHeadHashdex(
 		ctx,
 		cppbridge.NewGoHeadHashdex(lss.Target(), s.DataStorage().Raw()),
