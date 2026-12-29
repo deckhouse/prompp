@@ -72,6 +72,8 @@ func TestAppendObservationsExportLiveCountersAndGauges(t *testing.T) {
 	rejected.Reject()
 	unknown := load.Begin()
 	unknown.Reject()
+	duplicate := load.Begin()
+	duplicate.DropHA(23)
 	preparing := load.Begin()
 	preparing.SetInput(19, 19)
 	waiting := load.Begin()
@@ -125,12 +127,13 @@ func TestAppendObservationsExportLiveCountersAndGauges(t *testing.T) {
 	}
 
 	require.Equal(t, map[string]float64{
-		"prompp_head_append_operations_total/offered": 8, "prompp_head_append_samples_total/offered": 75,
+		"prompp_head_append_operations_total/offered": 9, "prompp_head_append_samples_total/offered": 98,
 		"prompp_head_append_operations_total/admitted": 3, "prompp_head_append_samples_total/admitted": 21,
 		"prompp_head_append_operations_total/completed": 1, "prompp_head_append_samples_total/completed": 3,
 		"prompp_head_append_operations_total/canceled": 1, "prompp_head_append_samples_total/canceled": 11,
 		"prompp_head_append_operations_total/rejected": 2, "prompp_head_append_samples_total/rejected": 17,
 		"prompp_head_append_operations_total/failed": 1, "prompp_head_append_samples_total/failed": 13,
+		"prompp_head_append_operations_total/ha_dropped": 1, "prompp_head_append_samples_total/ha_dropped": 23,
 		"prompp_head_append_outstanding/preparing": 1, "prompp_head_append_outstanding/waiting": 1,
 		"prompp_head_append_outstanding/inflight": 1, "prompp_head_append_outstanding_samples/waiting": 7,
 		"prompp_head_append_outstanding_samples/inflight":       5,

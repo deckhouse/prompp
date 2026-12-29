@@ -121,6 +121,7 @@ func (s *Snapshot) Qualify(previous *Snapshot, now int64, requirements Requireme
 
 	if current.Completed.Calls < before.Completed.Calls || current.Completed.Samples < before.Completed.Samples ||
 		current.Offered.Calls < before.Offered.Calls || current.Offered.Samples < before.Offered.Samples ||
+		current.HADropped.Calls < before.HADropped.Calls || current.HADropped.Samples < before.HADropped.Samples ||
 		current.Admitted.Calls < before.Admitted.Calls || current.Admitted.Samples < before.Admitted.Samples ||
 		current.AcceptedSamples < before.AcceptedSamples ||
 		current.CacheMissSeries < before.CacheMissSeries || s.head.Series < previous.head.Series ||

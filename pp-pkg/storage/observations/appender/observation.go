@@ -59,6 +59,18 @@ func (o *Observation) Admit(headID string, generation uint64) int64 {
 	return now
 }
 
+// DropHA records a decoded request filtered by HA selection, before [Observation.SetInput] or admission.
+func (o *Observation) DropHA(samples uint64) {
+	r := o.stripe
+	r.mu.Lock()
+	r.load.Preparing--
+	r.load.Undecoded--
+	r.load.Offered.Samples += samples
+	r.load.HADropped.Calls++
+	r.load.HADropped.Samples += samples
+	r.mu.Unlock()
+}
+
 // Finish accounts completed input and accepted output or a returned error, then releases outstanding gauges.
 // It returns the boundary time shared with the concurrency integrals.
 func (o *Observation) Finish(added, series, cacheMissSeries uint64, err error) int64 {
@@ -87,7 +99,7 @@ func (o *Observation) Finish(added, series, cacheMissSeries uint64, err error) i
 	return now
 }
 
-// Reject accounts invalid input or an HA drop without treating it as a completed append.
+// Reject accounts invalid input without treating it as a completed append.
 func (o *Observation) Reject() {
 	r := o.stripe
 	r.mu.Lock()
@@ -97,7 +109,7 @@ func (o *Observation) Reject() {
 	r.mu.Unlock()
 }
 
-// SetInput records decoded input sample and series-entry counts before admission.
+// SetInput records decoded input counts after HA selection, or before rejecting known invalid input.
 // It is called once per observation; unknown input must not be supplied as zero.
 func (o *Observation) SetInput(samples, series uint64) {
 	o.samples = samples

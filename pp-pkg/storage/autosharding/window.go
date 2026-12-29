@@ -260,6 +260,17 @@ func measureAppendWindow(previous, current *resource.Snapshot) (window, Reason) 
 	return result, reasonQualified
 }
 
+// headOffered returns offered input in a qualified window, excluding expected HA duplicate drops.
+func (w *window) headOffered() appender.LoadCount {
+	before, after := &w.before, &w.current
+
+	return appender.LoadCount{
+		Calls: (after.Offered.Calls - before.Offered.Calls) - (after.HADropped.Calls - before.HADropped.Calls),
+		Samples: (after.Offered.Samples - before.Offered.Samples) -
+			(after.HADropped.Samples - before.HADropped.Samples),
+	}
+}
+
 // pressure distinguishes proven overload from the stricter reserve required before a downscale trial.
 func (w *window) pressure(policy *Policy) Action {
 	beforeAdmissionBacklog := w.before.WaitingSamples + w.before.InflightSamples
@@ -273,7 +284,7 @@ func (w *window) pressure(policy *Policy) Action {
 
 	if w.latency.Upper <= float64(policy.DownAppendP95) && w.wait.Upper <= float64(policy.DownWaitP95) &&
 		pending <= policy.DownPendingSamples && pending <= w.before.PendingSamples() &&
-		w.current.Offered.Samples-w.before.Offered.Samples <= w.current.Completed.Samples-w.before.Completed.Samples {
+		w.headOffered().Samples <= w.current.Completed.Samples-w.before.Completed.Samples {
 		return Decrease
 	}
 

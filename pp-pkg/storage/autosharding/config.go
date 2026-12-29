@@ -81,8 +81,6 @@ const (
 
 	// defaultObserveMinAvailableBytes is the minimum available memory for proposals.
 	defaultObserveMinAvailableBytes = 256 << 20
-	// defaultObserveMaxRSSBytes is the process RSS ceiling for proposals.
-	defaultObserveMaxRSSBytes = 3 << 30
 	// defaultObserveMinFreeFDs is the minimum file descriptor reserve for proposals.
 	defaultObserveMinFreeFDs = 64
 	// defaultObserveMaxRetainedHeads is the retained head limit for proposals.
@@ -337,9 +335,10 @@ func defaultObservePolicy() Policy {
 		MinReshardInterval: defaultObserveMinReshardInterval,
 		Backoff:            defaultObserveBackoff,
 		MinAvailableBytes:  defaultObserveMinAvailableBytes,
-		MaxRSSBytes:        defaultObserveMaxRSSBytes,
-		MinFreeFDs:         defaultObserveMinFreeFDs,
-		MaxRetainedHeads:   defaultObserveMaxRetainedHeads,
+		// Observe-only requires available memory but has no default absolute RSS ceiling.
+		MaxRSSBytes:      math.MaxUint64,
+		MinFreeFDs:       defaultObserveMinFreeFDs,
+		MaxRetainedHeads: defaultObserveMaxRetainedHeads,
 	}
 }
 

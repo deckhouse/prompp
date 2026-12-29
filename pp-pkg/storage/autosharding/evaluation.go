@@ -340,14 +340,15 @@ func (e *Evaluator) appendRatesComparable(baseline, candidate *window) Reason {
 	oldDuration, newDuration := baseline.duration, candidate.duration
 	oldSamples := float64(baseline.current.Completed.Samples - baseline.before.Completed.Samples)
 	newSamples := float64(candidate.current.Completed.Samples - candidate.before.Completed.Samples)
+	oldOffered, newOffered := baseline.headOffered(), candidate.headOffered()
 	for _, rates := range [...][evaluationPairSize]float64{
 		{
-			float64(baseline.current.Offered.Calls-baseline.before.Offered.Calls) / oldDuration,
-			float64(candidate.current.Offered.Calls-candidate.before.Offered.Calls) / newDuration,
+			float64(oldOffered.Calls) / oldDuration,
+			float64(newOffered.Calls) / newDuration,
 		},
 		{
-			float64(baseline.current.Offered.Samples-baseline.before.Offered.Samples) / oldDuration,
-			float64(candidate.current.Offered.Samples-candidate.before.Offered.Samples) / newDuration,
+			float64(oldOffered.Samples) / oldDuration,
+			float64(newOffered.Samples) / newDuration,
 		},
 		{
 			float64(baseline.current.CacheMissSeries-baseline.before.CacheMissSeries) / oldSamples,
@@ -505,6 +506,5 @@ func evaluationRegression(after, before float64) float64 {
 // evaluationServed requires completed input to cover offered input without growing outstanding work.
 func evaluationServed(measured *window) bool {
 	return measured.current.PendingSamples() <= measured.before.PendingSamples() &&
-		measured.current.Offered.Samples-measured.before.Offered.Samples <=
-			measured.current.Completed.Samples-measured.before.Completed.Samples
+		measured.headOffered().Samples <= measured.current.Completed.Samples-measured.before.Completed.Samples
 }

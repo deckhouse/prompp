@@ -254,9 +254,10 @@ func (i *estimateInterval) load() estimateLoad {
 	w := i.window
 	seconds := w.duration / float64(time.Second)
 	beforeHead, head := i.previous.Resource.Head(), i.current.Resource.Head()
+	offered := w.headOffered()
 	load := estimateLoad{
-		calls:        float64(w.current.Offered.Calls-w.before.Offered.Calls) / seconds,
-		samples:      float64(w.current.Offered.Samples-w.before.Offered.Samples) / seconds,
+		calls:        float64(offered.Calls) / seconds,
+		samples:      float64(offered.Samples) / seconds,
 		misses:       float64(w.current.CacheMissSeries-w.before.CacheMissSeries) / seconds,
 		inputSamples: estimateRange{Min: w.profile.samplesLower, Max: w.profile.samplesUpper},
 		inputSeries:  estimateRange{Min: w.profile.seriesLower, Max: w.profile.seriesUpper},

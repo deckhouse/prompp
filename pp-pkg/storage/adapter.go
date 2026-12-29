@@ -165,8 +165,6 @@ func (ar *Adapter) AppendHashdex(
 	var observation aobservations.Observation
 	if ar.appendObservations != nil {
 		observation = ar.appendObservations.Begin()
-		size := hashdex.InputSize()
-		observation.SetInput(uint64(size.Samples), uint64(size.Series))
 	}
 
 	return ar.append(ctx, appendRequest{
@@ -199,11 +197,6 @@ func (ar *Adapter) AppendSnappyProtobuf(
 		return err
 	}
 
-	if ar.appendObservations != nil {
-		size := hx.InputSize()
-		observation.SetInput(uint64(size.Samples), uint64(size.Series))
-	}
-
 	request := appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hx}, state: state,
 		commitToWal: commitToWal, observation: observation,
@@ -229,16 +222,13 @@ func (ar *Adapter) AppendTimeSeries(
 	}
 
 	series := data.TimeSeries()
-	if observe {
-		observation.SetInput(uint64(len(series)), uint64(len(series)))
-	}
-
 	hx, err := ar.hashdexFactory.GoModel(series, ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits))
 	if err != nil {
-		data.Destroy()
 		if observe {
+			observation.SetInput(uint64(len(series)), uint64(len(series)))
 			observation.Reject()
 		}
+		data.Destroy()
 
 		return cppbridge.RelabelerStats{}, err
 	}
@@ -499,10 +489,15 @@ func (ar *Adapter) append(ctx context.Context, request appendRequest) (stats cpp
 
 	if ar.haTracker.IsDrop(request.incoming.Hashdex.Cluster(), request.incoming.Hashdex.Replica()) {
 		if ar.appendObservations != nil {
-			request.observation.Reject()
+			request.observation.DropHA(uint64(request.incoming.Hashdex.InputSize().Samples))
 		}
 
 		return stats, nil
+	}
+
+	if ar.appendObservations != nil {
+		size := request.incoming.Hashdex.InputSize()
+		request.observation.SetInput(uint64(size.Samples), uint64(size.Series))
 	}
 
 	ar.duplicateLabelNameSeriesSkipped.Add(float64(request.duplicateLabelNameSeriesSkipped))

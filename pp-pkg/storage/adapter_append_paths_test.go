@@ -63,7 +63,7 @@ func (s *AdapterAppendSuite) TestGoInputCompletionAndOwnership() {
 	}, snapshot.Load())
 }
 
-func (s *AdapterAppendSuite) TestHADropIsRejectedRatherThanCompleted() {
+func (s *AdapterAppendSuite) TestHADropIsNotHeadWorkload() {
 	s.Require().False(s.adapter.haTracker.IsDrop("cluster", "primary"))
 	batch := s.batch(1)
 	batch.timeSeries[0].LabelSet = pp_model.LabelSetFromPairs(
@@ -76,9 +76,13 @@ func (s *AdapterAppendSuite) TestHADropIsRejectedRatherThanCompleted() {
 
 	s.Require().NoError(err)
 	snapshot := s.adapter.appendObservations.Snapshot()
+	load := snapshot.Load()
 	s.Equal(appendobservations.LoadSnapshot{
-		Offered: appendobservations.LoadCount{Calls: 1, Samples: 1}, Rejected: appendobservations.LoadCount{Calls: 1, Samples: 1},
-	}, snapshot.Load())
+		Offered:   appendobservations.LoadCount{Calls: 1, Samples: 1},
+		HADropped: appendobservations.LoadCount{Calls: 1, Samples: 1},
+	}, load)
+	s.Zero(load.PendingSamples())
+	s.Equal(appendobservations.Distributions{}, snapshot.Distributions())
 }
 
 func (s *AdapterAppendSuite) TestInvalidGoInputRetainsKnownOfferedSamples() {

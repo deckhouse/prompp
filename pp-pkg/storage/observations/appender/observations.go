@@ -17,6 +17,8 @@ import (
 const (
 	// maxObservationStripes bounds accounting memory independently of append concurrency.
 	maxObservationStripes = 64
+	// loadMetricCount sizes the export for the seven lifecycle pairs and the remaining gauges and histograms.
+	loadMetricCount = 29
 	// loadStatePreparing is the metric state label for calls decoding input
 	// or undergoing HA selection before admission.
 	loadStatePreparing = "preparing"
@@ -50,6 +52,8 @@ type LoadSnapshot struct {
 	Canceled  LoadCount
 	Rejected  LoadCount
 	Failed    LoadCount
+	// HADropped counts known duplicate-replica input included in Offered but excluded from head workload.
+	HADropped LoadCount
 
 	// AcceptedSamples counts SamplesAdded reported by successful append calls, not WAL durability.
 	AcceptedSamples uint64
@@ -58,7 +62,7 @@ type LoadSnapshot struct {
 
 	// UnknownSamples counts finished requests whose input sample count could not be decoded.
 	UnknownSamples uint64
-	// Undecoded counts outstanding calls whose input sample count is not known yet.
+	// Undecoded counts outstanding calls not yet known to have decoded input eligible for admission.
 	Undecoded       uint64
 	Preparing       uint64
 	Waiting         uint64
@@ -80,7 +84,8 @@ type LoadSnapshot struct {
 // The outcome totals and offered input are collected under the same stripe locks.
 // Their difference remains exact across cumulative counter wrap if outstanding input fits in uint64.
 func (s *LoadSnapshot) PendingSamples() uint64 {
-	return s.Offered.Samples - s.Completed.Samples - s.Canceled.Samples - s.Rejected.Samples - s.Failed.Samples
+	return s.Offered.Samples - s.Completed.Samples - s.Canceled.Samples - s.Rejected.Samples -
+		s.Failed.Samples - s.HADropped.Samples
 }
 
 //
@@ -197,6 +202,8 @@ func (o *Observations) Snapshot() ProfileSnapshot {
 		snapshot.load.Rejected.Samples += stripe.load.Rejected.Samples
 		snapshot.load.Failed.Calls += stripe.load.Failed.Calls
 		snapshot.load.Failed.Samples += stripe.load.Failed.Samples
+		snapshot.load.HADropped.Calls += stripe.load.HADropped.Calls
+		snapshot.load.HADropped.Samples += stripe.load.HADropped.Samples
 		snapshot.load.AcceptedSamples += stripe.load.AcceptedSamples
 		snapshot.load.CacheMissSeries += stripe.load.CacheMissSeries
 		snapshot.load.UnknownSamples += stripe.load.UnknownSamples
@@ -227,7 +234,7 @@ func (o *Observations) collectMetrics() []prometheus.Metric {
 	profile := o.Snapshot()
 	s := profile.Load()
 	d := profile.Distributions()
-	metrics := make([]prometheus.Metric, 0, 27)
+	metrics := make([]prometheus.Metric, 0, loadMetricCount)
 	emitCount := func(state string, count LoadCount) {
 		metrics = append(metrics,
 			prometheus.MustNewConstMetric(loadOperationsDesc, prometheus.CounterValue, float64(count.Calls), state),
@@ -241,6 +248,7 @@ func (o *Observations) collectMetrics() []prometheus.Metric {
 	emitCount("canceled", s.Canceled)
 	emitCount("rejected", s.Rejected)
 	emitCount("failed", s.Failed)
+	emitCount("ha_dropped", s.HADropped)
 
 	return append(metrics,
 		prometheus.MustNewConstMetric(loadGaugesDesc, prometheus.GaugeValue, float64(s.Preparing), loadStatePreparing),

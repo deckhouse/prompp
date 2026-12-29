@@ -86,6 +86,8 @@ func (s *CoreSuite) TestObserveOnlyDefaults() {
 			s.Require().NoError(cfg.Err)
 			f := newCoreFixture(s.T())
 			f.inputSamples, f.policy = tc.samples, cfg.Policy
+			// A large but healthy process must not be blocked by the old benchmark RSS cap.
+			f.process.RSSBytes = 4096 * coreTestMiB
 			f.restart()
 
 			var got Decision
@@ -263,6 +265,23 @@ func (s *CoreSuite) TestNeutralWindowBreaksDirectionalEvidence() {
 	s.Equal(Hold, neutral.Action)
 	s.Equal("within_hysteresis", string(neutral.Reason))
 	s.Equal(Hold, got.Action)
+}
+
+func (s *CoreSuite) TestExpectedHADropsDoNotBlockDownscale() {
+	// Arrange
+	f := s.f
+	f.policy.UpWindows, f.policy.DownWindows = 1, 1
+	f.restart()
+	duplicate := f.append.Begin()
+	f.clock.Advance(2 * f.policy.AppendP95)
+	duplicate.DropHA(f.policy.PendingSamples + 1)
+
+	// Act
+	got := f.low()
+
+	// Assert
+	s.Equal(Decrease, got.Action, "decision reason: %s", got.Reason)
+	s.Equal(uint16(1), got.CandidateShards)
 }
 
 func (s *CoreSuite) TestDecodedPreparationKeepsDownscaleOnHold() {
