@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1467,6 +1468,138 @@ func (*mockCompactorFailing) Compact(string, []string, []*Block) ([]ulid.ULID, e
 
 func (*mockCompactorFailing) CompactOOO(string, *OOOCompactionHead) (result []ulid.ULID, err error) {
 	return nil, fmt.Errorf("mock compaction failing CompactOOO")
+}
+
+func TestBlockMetricsDuringReload(t *testing.T) {
+	// Arrange
+	const (
+		firstMin   = 1000
+		secondMin  = 65000
+		newHeadMin = 120000
+		waitLimit  = 5 * time.Second
+	)
+	dir := filepath.Join(t.TempDir(), "blocks")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+
+	firstDir := createBlock(t, dir, []storage.Series{
+		storage.NewListSeries(labels.FromStrings(labels.MetricName, "first"), []chunks.Sample{
+			sample{t: firstMin, f: 1},
+			sample{t: 60999, f: 2},
+		}),
+	})
+	createBlock(t, dir, []storage.Series{
+		storage.NewListSeries(labels.FromStrings(labels.MetricName, "second"), []chunks.Sample{
+			sample{t: secondMin, f: 1},
+			sample{t: secondMin + 1, f: 2},
+		}),
+	})
+
+	reg := prometheus.NewRegistry()
+	opts := DefaultOptions()
+	opts.WALSegmentSize = -1
+	db, err := Open(dir, nil, reg, opts, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	// Exclude background reloads while the test controls retention and block paths.
+	db.cmtx.Lock()
+	originalBlocksToDelete := db.blocksToDelete
+
+	defer func() {
+		db.blocksToDelete = originalBlocksToDelete
+		db.cmtx.Unlock()
+	}()
+
+	blocks := db.Blocks()
+	require.Len(t, blocks, 2)
+	secondSymbols := blocks[1].GetSymbolTableSize()
+	initial := blockMetricValues{
+		count: 2, symbolBytes: blocks[0].GetSymbolTableSize() + secondSymbols,
+		lowest: firstMin, durations: []int{0, 1},
+	}
+	require.NoError(t, compareBlockMetricValues(reg, initial))
+
+	movedDir := dir + "-offline"
+	require.NoError(t, os.Rename(dir, movedDir))
+	err = db.reloadBlocks()
+	require.NoError(t, os.Rename(movedDir, dir))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NoError(t, compareBlockMetricValues(reg, initial))
+
+	paused := make(chan struct{})
+	gate, resume := context.WithCancel(t.Context())
+	db.blocksToDelete = func([]*Block) map[ulid.ULID]struct{} {
+		close(paused)
+		<-gate.Done()
+
+		return map[ulid.ULID]struct{}{blocks[0].Meta().ULID: {}}
+	}
+
+	// Act
+	reloaded := make(chan error, 1)
+
+	go func() {
+		reloaded <- db.reloadBlocks()
+		close(reloaded)
+	}()
+
+	defer func() {
+		resume()
+		<-reloaded
+	}()
+
+	select {
+	case <-paused:
+	case <-time.After(waitLimit):
+		t.Fatal("reload did not reach the retention callback")
+	}
+
+	// Discovery has loaded the first block; fail its Stat during deletion, after publication.
+	require.NoError(t, os.Rename(firstDir, filepath.Join(dir, "retired")))
+	require.NoError(t, os.Symlink(filepath.Base(firstDir), firstDir))
+
+	gathered := make(chan error, 1)
+
+	go func() {
+		gathered <- compareBlockMetricValues(reg, initial)
+		close(gathered)
+	}()
+
+	defer func() {
+		resume()
+		<-gathered
+	}()
+
+	// Assert
+	select {
+	case err := <-gathered:
+		require.NoError(t, err)
+	case <-time.After(waitLimit):
+		t.Fatal("gather did not finish while reload held the block mutex")
+	}
+
+	resume()
+
+	select {
+	case err := <-reloaded:
+		require.ErrorContains(t, err, "stat dir")
+	case <-time.After(waitLimit):
+		t.Fatal("reload did not finish after releasing the retention callback")
+	}
+
+	require.NoError(t, compareBlockMetricValues(reg, blockMetricValues{
+		count: 1, symbolBytes: secondSymbols, lowest: secondMin, durations: []int{0},
+	}))
+
+	db.blocksToDelete = func([]*Block) map[ulid.ULID]struct{} {
+		return map[ulid.ULID]struct{}{blocks[1].Meta().ULID: {}}
+	}
+
+	require.NoError(t, db.reloadBlocks())
+	require.NoError(t, compareBlockMetricValues(reg, blockMetricValues{lowest: db.Head().MinTime()}))
+
+	require.NoError(t, db.Head().Truncate(newHeadMin))
+	require.NoError(t, compareBlockMetricValues(reg, blockMetricValues{lowest: newHeadMin}))
 }
 
 func TestTimeRetention(t *testing.T) {
@@ -7642,4 +7775,54 @@ func TestGenerateCompactionDelay(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		assertDelay(db.generateCompactionDelay())
 	}
+}
+
+// blockMetricValues holds the expected samples for one scrape of the persisted block metrics.
+type blockMetricValues struct {
+	count       int
+	symbolBytes uint64
+	lowest      int64
+	durations   []int
+}
+
+func compareBlockMetricValues(reg prometheus.Gatherer, values blockMetricValues) error {
+	const (
+		countMetric    = "prometheus_tsdb_blocks_loaded"
+		durationMetric = "prometheus_tsdb_blocks_loaded_by_duration"
+		symbolMetric   = "prometheus_tsdb_symbol_table_size_bytes"
+		lowestMetric   = "prometheus_tsdb_lowest_timestamp"
+	)
+	var want strings.Builder
+
+	fmt.Fprintf(&want, `
+# HELP %[1]s Number of currently loaded data blocks
+# TYPE %[1]s gauge
+%[1]s %[2]d
+# HELP %[3]s Size of symbol table in memory for loaded blocks
+# TYPE %[3]s gauge
+%[3]s %[4]d
+# HELP %[5]s Lowest timestamp value stored in the database. The unit is decided by the library consumer.
+# TYPE %[5]s gauge
+%[5]s %[6]d
+`, countMetric, values.count, symbolMetric, values.symbolBytes, lowestMetric, values.lowest)
+
+	if len(values.durations) > 0 {
+		fmt.Fprintf(&want, `
+# HELP %[1]s Number of currently loaded blocks grouped by block duration in minutes.
+# TYPE %[1]s gauge
+`, durationMetric)
+
+		for _, duration := range values.durations {
+			fmt.Fprintf(&want, "%s{duration_minutes=\"%d\"} 1\n", durationMetric, duration)
+		}
+	}
+
+	return prom_testutil.GatherAndCompare(
+		reg,
+		strings.NewReader(want.String()),
+		countMetric,
+		durationMetric,
+		symbolMetric,
+		lowestMetric,
+	)
 }

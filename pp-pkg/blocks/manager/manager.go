@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-kit/log"
@@ -64,6 +65,10 @@ type Manager struct {
 	mtx       sync.RWMutex
 	blocks    []*block.Block
 	compactor compactionRunner
+
+	// Published with blocks so that metric collection never needs mtx.
+	loadedBlockCount  atomic.Int64
+	loadedSymbolBytes atomic.Uint64
 
 	stopc          chan struct{}
 	stoppedc       chan struct{}
@@ -224,6 +229,8 @@ func (m *Manager) Close() {
 	}
 
 	m.blocks = nil
+	m.loadedBlockCount.Store(0)
+	m.loadedSymbolBytes.Store(0)
 }
 
 // Querier returns a new querier over the persisted blocks overlapping the time
@@ -395,6 +402,7 @@ func (m *Manager) reloadBlocks() (err error) {
 	var (
 		toLoad               = make([]*block.Block, 0, len(loadable))
 		blocksSize           int64
+		symbolBytes          uint64
 		blocksByDurationMins = map[int64]int{}
 	)
 	// All deletable blocks should be unloaded.
@@ -408,10 +416,14 @@ func (m *Manager) reloadBlocks() (err error) {
 
 		toLoad = append(toLoad, blk)
 		blocksSize += blk.Size()
+		symbolBytes += blk.GetSymbolTableSize()
 		durationMinutes := normalizeBlockDurationMinutes(blk.Meta().MaxTime - blk.Meta().MinTime)
 		blocksByDurationMins[durationMinutes]++
 	}
 	m.metrics.blocksBytes.Set(float64(blocksSize))
+
+	// Serialize duration updates with block reloads. [prometheus.MetricVec.Reset] can wait for
+	// collection with mtx held, so gauge callbacks must not take mtx and stall the registry.
 	m.metrics.loadedBlocksByDuration.Reset()
 	for durationMinutes, count := range blocksByDurationMins {
 		m.metrics.loadedBlocksByDuration.WithLabelValues(strconv.FormatInt(durationMinutes, 10)).Set(float64(count))
@@ -431,6 +443,8 @@ func (m *Manager) reloadBlocks() (err error) {
 	// Swap new blocks first for subsequently created readers to be seen.
 	oldBlocks := m.blocks
 	m.blocks = toLoad
+	m.loadedBlockCount.Store(int64(len(toLoad)))
+	m.loadedSymbolBytes.Store(symbolBytes)
 
 	// Only check overlapping blocks when overlapping compaction is enabled.
 	if m.opts.EnableOverlappingCompaction {
@@ -572,9 +586,7 @@ func newMetrics(manager *Manager, r prometheus.Registerer) *metrics {
 			Name: "prometheus_tsdb_blocks_loaded",
 			Help: "Number of currently loaded data blocks.",
 		}, func() float64 {
-			manager.mtx.RLock()
-			defer manager.mtx.RUnlock()
-			return float64(len(manager.blocks))
+			return float64(manager.loadedBlockCount.Load())
 		}),
 		loadedBlocksByDuration: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "prometheus_tsdb_blocks_loaded_by_duration",
@@ -584,13 +596,7 @@ func newMetrics(manager *Manager, r prometheus.Registerer) *metrics {
 			Name: "prometheus_tsdb_symbol_table_size_bytes",
 			Help: "Size of symbol table in memory for loaded blocks.",
 		}, func() float64 {
-			manager.mtx.RLock()
-			defer manager.mtx.RUnlock()
-			var symTblSize uint64
-			for _, b := range manager.blocks {
-				symTblSize += b.GetSymbolTableSize()
-			}
-			return float64(symTblSize)
+			return float64(manager.loadedSymbolBytes.Load())
 		}),
 		reloads: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "prometheus_tsdb_reloads_total",

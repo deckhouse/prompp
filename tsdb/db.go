@@ -242,6 +242,11 @@ type DB struct {
 	mtx    sync.RWMutex
 	blocks []*Block
 
+	// PP_CHANGES.md: Publish metric values with blocks so that collection never needs mtx.
+	loadedBlockCount  atomic.Int64
+	loadedSymbolBytes atomic.Uint64
+	firstLoadedBlock  atomic.Pointer[Block]
+
 	// The last OOO chunk that was compacted and written to disk. New queriers must not read chunks less
 	// than or equal to this reference, as these chunks could be garbage collected at any time.
 	lastGarbageCollectedMmapRef chunks.ChunkDiskMapperRef
@@ -307,9 +312,7 @@ func newDBMetrics(db *DB, r prometheus.Registerer) *dbMetrics {
 		Name: "prometheus_tsdb_blocks_loaded",
 		Help: "Number of currently loaded data blocks",
 	}, func() float64 {
-		db.mtx.RLock()
-		defer db.mtx.RUnlock()
-		return float64(len(db.blocks))
+		return float64(db.loadedBlockCount.Load())
 	})
 	m.loadedBlocksByDuration = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "prometheus_tsdb_blocks_loaded_by_duration",
@@ -319,14 +322,7 @@ func newDBMetrics(db *DB, r prometheus.Registerer) *dbMetrics {
 		Name: "prometheus_tsdb_symbol_table_size_bytes",
 		Help: "Size of symbol table in memory for loaded blocks",
 	}, func() float64 {
-		db.mtx.RLock()
-		blocks := db.blocks
-		db.mtx.RUnlock()
-		symTblSize := uint64(0)
-		for _, b := range blocks {
-			symTblSize += b.GetSymbolTableSize()
-		}
-		return float64(symTblSize)
+		return float64(db.loadedSymbolBytes.Load())
 	})
 	m.reloads = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "prometheus_tsdb_reloads_total",
@@ -356,12 +352,11 @@ func newDBMetrics(db *DB, r prometheus.Registerer) *dbMetrics {
 		Name: "prometheus_tsdb_lowest_timestamp",
 		Help: "Lowest timestamp value stored in the database. The unit is decided by the library consumer.",
 	}, func() float64 {
-		db.mtx.RLock()
-		defer db.mtx.RUnlock()
-		if len(db.blocks) == 0 {
-			return float64(db.head.MinTime())
+		if first := db.firstLoadedBlock.Load(); first != nil {
+			return float64(first.MinTime())
 		}
-		return float64(db.blocks[0].meta.MinTime)
+
+		return float64(db.head.MinTime())
 	})
 	m.tombCleanTimer = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Name:                            "prometheus_tsdb_tombstone_cleanup_seconds",
@@ -1644,6 +1639,7 @@ func (db *DB) reloadBlocks() (err error) {
 	var (
 		toLoad              []*Block
 		blocksSize          int64
+		symbolBytes         uint64
 		blocksByDurationMin = map[int64]int{}
 	)
 	// All deletable blocks should be unloaded.
@@ -1656,10 +1652,14 @@ func (db *DB) reloadBlocks() (err error) {
 
 		toLoad = append(toLoad, block)
 		blocksSize += block.Size()
+		symbolBytes += block.GetSymbolTableSize()
 		durationMinutes := normalizeBlockDurationMinutes(block.Meta().MaxTime - block.Meta().MinTime)
 		blocksByDurationMin[durationMinutes]++
 	}
 	db.metrics.blocksBytes.Set(float64(blocksSize))
+
+	// Serialize duration updates with block reloads. [prometheus.MetricVec.Reset] can wait for
+	// collection with mtx held, so gauge callbacks must not take mtx and stall the registry.
 	db.metrics.loadedBlocksByDuration.Reset()
 	for durationMinutes, count := range blocksByDurationMin {
 		db.metrics.loadedBlocksByDuration.WithLabelValues(strconv.FormatInt(durationMinutes, 10)).Set(float64(count))
@@ -1679,6 +1679,15 @@ func (db *DB) reloadBlocks() (err error) {
 	// Swap new blocks first for subsequently created readers to be seen.
 	oldBlocks := db.blocks
 	db.blocks = toLoad
+	db.loadedBlockCount.Store(int64(len(toLoad)))
+	db.loadedSymbolBytes.Store(symbolBytes)
+
+	var first *Block
+	if len(toLoad) > 0 {
+		first = toLoad[0]
+	}
+
+	db.firstLoadedBlock.Store(first)
 
 	// Only check overlapping blocks when overlapping compaction is enabled.
 	if db.opts.EnableOverlappingCompaction {
