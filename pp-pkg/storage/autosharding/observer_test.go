@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -69,7 +70,9 @@ func TestObserverSamplerPanicStopsAndClearsLiveMetrics(t *testing.T) {
 		registry := prometheus.NewRegistry()
 		var logs bytes.Buffer
 		var reads int
-		input := f.capture()
+		var input atomic.Pointer[Input]
+		initial := f.capture()
+		input.Store(&initial)
 		observer := NewObserver(t.Context(), &cfg, Source{
 			Clock: clockwork.NewRealClock(), Now: f.append.Now, Logger: log.NewLogfmtLogger(&logs),
 			Read: func(context.Context) Input {
@@ -78,14 +81,15 @@ func TestObserverSamplerPanicStopsAndClearsLiveMetrics(t *testing.T) {
 					panic(failure)
 				}
 
-				return input
+				return *input.Load()
 			},
 		}, registry)
 		t.Cleanup(observer.Close)
 		time.Sleep(cfg.Interval)
 		synctest.Wait()
 		for range 2 {
-			input = f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+			next := f.prepare(64*time.Millisecond, 8*time.Millisecond, 8*time.Millisecond)
+			input.Store(&next)
 			time.Sleep(cfg.Interval)
 			synctest.Wait()
 		}
