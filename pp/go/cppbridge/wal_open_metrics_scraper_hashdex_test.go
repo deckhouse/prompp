@@ -41,6 +41,10 @@ func (s *OpenMetricsScraperHashdexSuite) TestInputSizeOnReuse() {
 	s.Equal(uint32(0), s.hasdex.InputSize().Samples)
 	s.Equal(cppbridge.HashdexSize{Series: 0, Samples: 0}, s.hasdex.InputSize())
 
+	_, err = s.hasdex.Parse([]byte("retained 1\nmetric{job=\"api\",job=\"other\"} 1\n# EOF\n"), 1)
+	s.Require().ErrorIs(err, cppbridge.ErrScraperDuplicateLabelName)
+	s.Equal(cppbridge.HashdexSize{Series: 1, Samples: 1}, s.hasdex.InputSize())
+
 	_, err = s.hasdex.Parse([]byte("fourth 4\n# EOF\n"), 1)
 	s.Require().NoError(err)
 	s.Equal(uint32(1), s.hasdex.InputSize().Samples)

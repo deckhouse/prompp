@@ -561,28 +561,11 @@ func walHashdexDtor(hashdex uintptr) {
 	)
 }
 
-// walHashdexInputSize returns the decoded input entry and sample counts in one native read.
-// The caller must keep the hashdex alive until the call returns.
-func walHashdexInputSize(hashdex uintptr) HashdexSize {
-	args := struct {
-		hashdex uintptr
-	}{hashdex}
-	var res HashdexSize
-
-	testGC()
-	fastcgo.UnsafeCall2(
-		C.prompp_wal_hashdex_input_size,
-		uintptr(unsafe.Pointer(&args)),
-		uintptr(unsafe.Pointer(&res)),
-	)
-
-	return res
-}
-
+// walProtobufHashdexSnappyPresharding returns the decoded size in the same call as HA labels.
 func walProtobufHashdexSnappyPresharding(
 	hashdex uintptr,
 	compressedProtobuf []byte,
-) (cluster, replica string, skippedSeries uint32, err []byte) {
+) (cluster, replica string, size HashdexSize, skippedSeries uint32, err []byte) {
 	args := struct {
 		hashdex            uintptr
 		compressedProtobuf []byte
@@ -593,6 +576,7 @@ func walProtobufHashdexSnappyPresharding(
 		exception []byte
 		// skippedSeries is the number of series with a repeated label name.
 		skippedSeries uint32
+		size          HashdexSize
 	}
 
 	testGC()
@@ -602,7 +586,7 @@ func walProtobufHashdexSnappyPresharding(
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.cluster, res.replica, res.skippedSeries, res.exception
+	return res.cluster, res.replica, res.size, res.skippedSeries, res.exception
 }
 
 func walProtobufHashdexGetMetadata(hashdex uintptr) []WALScraperHashdexMetadata {
@@ -642,7 +626,11 @@ func walGoModelHashdexCtor(limits WALHashdexLimits) uintptr {
 	return res.hashdex
 }
 
-func walGoModelHashdexPresharding(hashdex uintptr, data []model.TimeSeries) (cluster, replica string, err []byte) {
+// walGoModelHashdexPresharding returns the retained entry count alongside HA labels, even on a partial decode.
+func walGoModelHashdexPresharding(
+	hashdex uintptr,
+	data []model.TimeSeries,
+) (cluster, replica string, entries uint32, err []byte) {
 	args := struct {
 		hashdex uintptr
 		data    []model.TimeSeries
@@ -651,6 +639,7 @@ func walGoModelHashdexPresharding(hashdex uintptr, data []model.TimeSeries) (clu
 		cluster   string
 		replica   string
 		exception []byte
+		entries   uint32
 	}
 
 	testGC()
@@ -660,7 +649,7 @@ func walGoModelHashdexPresharding(hashdex uintptr, data []model.TimeSeries) (clu
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.cluster, res.replica, res.exception
+	return res.cluster, res.replica, res.entries, res.exception
 }
 
 //
@@ -1026,27 +1015,23 @@ func walDecoderDecode(decoder uintptr, segment []byte) (stats DecodedSegmentStat
 	return res.DecodedSegmentStats, res.protobuf, res.error
 }
 
+// decodedHashdexResult matches the shared native result layout for both hashdex decoder entrypoints.
+// entries counts retained samples even when an error prevented the segment stats from being written.
+type decodedHashdexResult struct {
+	DecodedSegmentStats
+	hashdex   uintptr
+	cluster   string
+	replica   string
+	exception []byte
+	entries   uint32
+}
+
 // walDecoderDecodeToHashdex decode WAL-segment into BasicDecoderHashdex through C++ decoder.
-func walDecoderDecodeToHashdex(
-	decoder uintptr,
-	segment []byte,
-) (
-	stats DecodedSegmentStats,
-	hashdex uintptr,
-	cluster, replica string,
-	err []byte,
-) {
+func walDecoderDecodeToHashdex(decoder uintptr, segment []byte) (res decodedHashdexResult) {
 	args := struct {
 		decoder uintptr
 		segment []byte
 	}{decoder, segment}
-	var res struct {
-		DecodedSegmentStats
-		hashdex uintptr
-		cluster string
-		replica string
-		error   []byte
-	}
 
 	testGC()
 	fastcgo.UnsafeCall2(
@@ -1055,7 +1040,7 @@ func walDecoderDecodeToHashdex(
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.DecodedSegmentStats, res.hashdex, res.cluster, res.replica, res.error
+	return res
 }
 
 // walDecoderDecodeToHashdexWithMetricInjection decode WAL-segment into BasicDecoderHashdex through C++ decoder
@@ -1064,24 +1049,12 @@ func walDecoderDecodeToHashdexWithMetricInjection(
 	decoder uintptr,
 	meta *MetaInjection,
 	segment []byte,
-) (
-	stats DecodedSegmentStats,
-	hashdex uintptr,
-	cluster, replica string,
-	err []byte,
-) {
+) (res decodedHashdexResult) {
 	args := struct {
 		decoder uintptr
 		meta    *MetaInjection
 		segment []byte
 	}{decoder, meta, segment}
-	var res struct {
-		DecodedSegmentStats
-		hashdex uintptr
-		cluster string
-		replica string
-		error   []byte
-	}
 
 	testGC()
 	fastcgo.UnsafeCall2(
@@ -1090,7 +1063,7 @@ func walDecoderDecodeToHashdexWithMetricInjection(
 		uintptr(unsafe.Pointer(&res)),
 	)
 
-	return res.DecodedSegmentStats, res.hashdex, res.cluster, res.replica, res.error
+	return res
 }
 
 // decoderDecode - decode WAL-segment and drop decoded data through C++ decoder.
@@ -3339,18 +3312,23 @@ func walGoHeadHashdexCtor() uintptr {
 	return res.hashdex
 }
 
-func walGoHeadPresharding(hashdex uintptr, lss uintptr, dataStorage uintptr) {
+// walGoHeadPresharding returns the counts calculated while preparing the Go head for append.
+func walGoHeadPresharding(hashdex uintptr, lss uintptr, dataStorage uintptr) HashdexSize {
 	args := struct {
 		hashdex     uintptr
 		lss         uintptr
 		dataStorage uintptr
 	}{hashdex, lss, dataStorage}
+	var res HashdexSize
 
 	testGC()
-	fastcgo.UnsafeCall1(
+	fastcgo.UnsafeCall2(
 		C.prompp_wal_go_head_hashdex_presharding,
 		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(&res)),
 	)
+
+	return res
 }
 
 //

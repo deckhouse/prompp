@@ -27,7 +27,7 @@ type ShardedData interface {
 	// Replica returns the HA replica label value, or an empty string if none is available.
 	Replica() string
 
-	// InputSize returns the decoded input entry and sample counts in one native read.
+	// InputSize returns the decoded input entry and sample counts before relabeling.
 	InputSize() HashdexSize
 
 	// RangeMetadata calls f sequentially for each available metadata entry.
@@ -38,10 +38,10 @@ type ShardedData interface {
 
 // WALProtobufHashdex - Presharding data, GO wrapper for WALProtobufHashdex, init from GO and filling from C/C++.
 type WALProtobufHashdex struct {
-	hashdex       uintptr
-	cluster       string
-	replica       string
-	skippedSeries uint32
+	hashdex uintptr
+	cluster string
+	replica string
+	size    HashdexSize
 }
 
 // WALHashdexLimits - memory limits for Hashdex.
@@ -102,8 +102,18 @@ func (l *WALHashdexLimits) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
-// NewWALSnappyProtobufHashdex init new WALProtobufHashdex with limits from compressed via snappy protobuf.
+// NewWALSnappyProtobufHashdex decodes a Snappy payload without returning decode diagnostics.
 func NewWALSnappyProtobufHashdex(compressedProtobuf []byte, limits WALHashdexLimits) (ShardedData, error) {
+	h, _, err := DecodeWALSnappyProtobufHashdex(compressedProtobuf, limits)
+
+	return h, err
+}
+
+// DecodeWALSnappyProtobufHashdex decodes a payload and reports how many entries had duplicate label names.
+func DecodeWALSnappyProtobufHashdex(
+	compressedProtobuf []byte,
+	limits WALHashdexLimits,
+) (*WALProtobufHashdex, uint32, error) {
 	// cluster and replica - in memory GO(protoData)
 	h := &WALProtobufHashdex{
 		hashdex: walProtobufHashdexCtor(limits),
@@ -111,9 +121,10 @@ func NewWALSnappyProtobufHashdex(compressedProtobuf []byte, limits WALHashdexLim
 	runtime.SetFinalizer(h, func(h *WALProtobufHashdex) {
 		walHashdexDtor(h.hashdex)
 	})
-	var exception []byte
-	h.cluster, h.replica, h.skippedSeries, exception = walProtobufHashdexSnappyPresharding(h.hashdex, compressedProtobuf)
-	return h, handleException(exception)
+	cluster, replica, size, skippedSeries, exception := walProtobufHashdexSnappyPresharding(h.hashdex, compressedProtobuf)
+	h.cluster, h.replica, h.size = cluster, replica, size
+
+	return h, skippedSeries, handleException(exception)
 }
 
 // cptr - pointer to underlying c++ object.
@@ -128,21 +139,12 @@ func (h *WALProtobufHashdex) Cluster() string {
 
 // InputSize returns the decoded input size before relabeling.
 func (h *WALProtobufHashdex) InputSize() HashdexSize {
-	size := walHashdexInputSize(h.hashdex)
-	runtime.KeepAlive(h)
-
-	return size
+	return h.size
 }
 
 // Replica - get Replica name.
 func (h *WALProtobufHashdex) Replica() string {
 	return strings.Clone(h.replica)
-}
-
-// SkippedSeriesWithDuplicateLabelName returns the number of series that the hashdex skipped,
-// because they have a repeated label name. Prometheus skips such series in Remote Write too.
-func (h *WALProtobufHashdex) SkippedSeriesWithDuplicateLabelName() uint32 {
-	return h.skippedSeries
 }
 
 // RangeMetadata calls f sequentially for each metadata present in the hashdex.
@@ -160,12 +162,13 @@ func (h *WALProtobufHashdex) RangeMetadata(f func(metadata WALScraperHashdexMeta
 	freeBytes(*(*[]byte)(unsafe.Pointer(&mds)))
 }
 
-// WALGoModelHashdex - Go wrapper for PromPP::WAL::GoModelHashdex..
+// WALGoModelHashdex keeps native views of the Go model input.
 type WALGoModelHashdex struct {
 	hashdex uintptr
-	data    []model.TimeSeries
+	data    *model.TimeSeries // Keeps the backing array alive while native views reference it.
 	cluster string
 	replica string
+	entries uint32
 }
 
 func (h *WALGoModelHashdex) RangeMetadata(f func(metadata WALScraperHashdexMetadata) bool) {
@@ -185,10 +188,7 @@ func (h *WALGoModelHashdex) Cluster() string {
 
 // InputSize returns the decoded input size before relabeling.
 func (h *WALGoModelHashdex) InputSize() HashdexSize {
-	size := walHashdexInputSize(h.hashdex)
-	runtime.KeepAlive(h)
-
-	return size
+	return HashdexSize{Series: h.entries, Samples: h.entries}
 }
 
 // Replica - get Replica name.
@@ -200,14 +200,14 @@ func (h *WALGoModelHashdex) Replica() string {
 func NewWALGoModelHashdex(limits WALHashdexLimits, data []model.TimeSeries) (ShardedData, error) {
 	h := &WALGoModelHashdex{
 		hashdex: walGoModelHashdexCtor(limits),
-		data:    data,
+		data:    unsafe.SliceData(data),
 	}
 	runtime.SetFinalizer(h, func(h *WALGoModelHashdex) {
-		runtime.KeepAlive(h.data)
 		walHashdexDtor(h.hashdex)
+		runtime.KeepAlive(h.data)
 	})
 	var exception []byte
-	h.cluster, h.replica, exception = walGoModelHashdexPresharding(h.hashdex, data)
+	h.cluster, h.replica, h.entries, exception = walGoModelHashdexPresharding(h.hashdex, data)
 	return h, handleException(exception)
 }
 
@@ -239,30 +239,12 @@ type WALBasicDecoderHashdex struct {
 	metadata *MetaInjection
 	cluster  string
 	replica  string
+	entries  uint32
 }
 
 func (h *WALBasicDecoderHashdex) RangeMetadata(f func(metadata WALScraperHashdexMetadata) bool) {
 	// TODO implement me
 	panic("implement me")
-}
-
-// NewWALBasicDecoderHashdex init new WALBasicDecoderHashdex with c-pointer PromPP::WAL::WALBasicDecoderHashdex.
-func NewWALBasicDecoderHashdex(decoder *WALDecoder, hashdex uintptr, meta *MetaInjection, cluster, replica string) *WALBasicDecoderHashdex {
-	h := &WALBasicDecoderHashdex{
-		decoder:  decoder,
-		hashdex:  hashdex,
-		metadata: meta,
-		cluster:  cluster,
-		replica:  replica,
-	}
-	runtime.SetFinalizer(h, func(h *WALBasicDecoderHashdex) {
-		runtime.KeepAlive(h.metadata)
-		if h.hashdex == 0 {
-			return
-		}
-		walHashdexDtor(h.hashdex)
-	})
-	return h
 }
 
 // Cluster get Cluster name.
@@ -272,10 +254,7 @@ func (h *WALBasicDecoderHashdex) Cluster() string {
 
 // InputSize returns the decoded input size, including injected metrics.
 func (h *WALBasicDecoderHashdex) InputSize() HashdexSize {
-	size := walHashdexInputSize(h.hashdex)
-	runtime.KeepAlive(h)
-
-	return size
+	return HashdexSize{Series: h.entries, Samples: h.entries}
 }
 
 // Replica get Replica name.
@@ -359,7 +338,8 @@ type WALScraperHashdexMetadata struct {
 // WALPrometheusScraperHashdex hashdex for sraped incoming data.
 type WALPrometheusScraperHashdex struct {
 	hashdex uintptr
-	buffer  []byte
+	buffer  *byte // Keeps the backing array alive while native views reference it.
+	scraped uint32
 }
 
 var _ ShardedData = (*WALPrometheusScraperHashdex)(nil)
@@ -368,7 +348,6 @@ var _ ShardedData = (*WALPrometheusScraperHashdex)(nil)
 func NewPrometheusScraperHashdex() *WALPrometheusScraperHashdex {
 	h := &WALPrometheusScraperHashdex{
 		hashdex: walPrometheusScraperHashdexCtor(),
-		buffer:  nil,
 	}
 	runtime.SetFinalizer(h, func(h *WALPrometheusScraperHashdex) {
 		walHashdexDtor(h.hashdex)
@@ -378,8 +357,9 @@ func NewPrometheusScraperHashdex() *WALPrometheusScraperHashdex {
 
 // Parse parsing incoming slice byte with default timestamp to hashdex.
 func (h *WALPrometheusScraperHashdex) Parse(buffer []byte, default_timestamp int64) (uint32, error) {
-	h.buffer = buffer
-	scraped, errorCode := walPrometheusScraperHashdexParse(h.hashdex, h.buffer, default_timestamp)
+	h.buffer = unsafe.SliceData(buffer)
+	scraped, errorCode := walPrometheusScraperHashdexParse(h.hashdex, buffer, default_timestamp)
+	h.scraped = scraped
 	runtime.KeepAlive(h)
 	return scraped, errorFromCode(errorCode)
 }
@@ -406,10 +386,7 @@ func (*WALPrometheusScraperHashdex) Cluster() string {
 
 // InputSize returns the most recent decoded input size, including a partial parse on error.
 func (h *WALPrometheusScraperHashdex) InputSize() HashdexSize {
-	size := walHashdexInputSize(h.hashdex)
-	runtime.KeepAlive(h)
-
-	return size
+	return HashdexSize{Series: h.scraped, Samples: h.scraped}
 }
 
 // Replica get Replica name.
@@ -425,7 +402,8 @@ func (h *WALPrometheusScraperHashdex) cptr() uintptr {
 // WALOpenMetricsScraperHashdex hashdex for sraped incoming data.
 type WALOpenMetricsScraperHashdex struct {
 	hashdex uintptr
-	buffer  []byte
+	buffer  *byte // Keeps the backing array alive while native views reference it.
+	scraped uint32
 }
 
 var _ ShardedData = (*WALOpenMetricsScraperHashdex)(nil)
@@ -434,7 +412,6 @@ var _ ShardedData = (*WALOpenMetricsScraperHashdex)(nil)
 func NewOpenMetricsScraperHashdex() *WALOpenMetricsScraperHashdex {
 	h := &WALOpenMetricsScraperHashdex{
 		hashdex: walOpenMetricsScraperHashdexCtor(),
-		buffer:  nil,
 	}
 	runtime.SetFinalizer(h, func(h *WALOpenMetricsScraperHashdex) {
 		walHashdexDtor(h.hashdex)
@@ -444,8 +421,9 @@ func NewOpenMetricsScraperHashdex() *WALOpenMetricsScraperHashdex {
 
 // Parse parsing incoming slice byte with default timestamp to hashdex.
 func (h *WALOpenMetricsScraperHashdex) Parse(buffer []byte, default_timestamp int64) (uint32, error) {
-	h.buffer = buffer
-	scraped, errorCode := walOpenMetricsScraperHashdexParse(h.hashdex, h.buffer, default_timestamp)
+	h.buffer = unsafe.SliceData(buffer)
+	scraped, errorCode := walOpenMetricsScraperHashdexParse(h.hashdex, buffer, default_timestamp)
+	h.scraped = scraped
 	runtime.KeepAlive(h)
 	return scraped, errorFromCode(errorCode)
 }
@@ -472,10 +450,7 @@ func (*WALOpenMetricsScraperHashdex) Cluster() string {
 
 // InputSize returns the most recent decoded input size, including a partial parse on error.
 func (h *WALOpenMetricsScraperHashdex) InputSize() HashdexSize {
-	size := walHashdexInputSize(h.hashdex)
-	runtime.KeepAlive(h)
-
-	return size
+	return HashdexSize{Series: h.scraped, Samples: h.scraped}
 }
 
 // Replica get Replica name.
@@ -488,10 +463,12 @@ func (h *WALOpenMetricsScraperHashdex) cptr() uintptr {
 	return h.hashdex
 }
 
+// WALGoHeadHashdex points to transaction-head data prepared for append.
 type WALGoHeadHashdex struct {
 	hashdex     uintptr
 	lss         *LabelSetStorage
 	dataStorage *DataStorage
+	size        HashdexSize
 }
 
 // Cluster get Cluster name.
@@ -501,10 +478,7 @@ func (*WALGoHeadHashdex) Cluster() string {
 
 // InputSize returns the decoded input size captured at presharding, before relabeling.
 func (h *WALGoHeadHashdex) InputSize() HashdexSize {
-	size := walHashdexInputSize(h.hashdex)
-	runtime.KeepAlive(h)
-
-	return size
+	return h.size
 }
 
 // Replica get Replica name.
@@ -520,6 +494,7 @@ func (h *WALGoHeadHashdex) cptr() uintptr {
 func (h *WALGoHeadHashdex) RangeMetadata(func(metadata WALScraperHashdexMetadata) bool) {
 }
 
+// NewGoHeadHashdex prepares the transaction head and captures its input size before relabeling.
 func NewGoHeadHashdex(lss *LabelSetStorage, dataStorage *DataStorage) *WALGoHeadHashdex {
 	hashdex := &WALGoHeadHashdex{
 		hashdex:     walGoHeadHashdexCtor(),
@@ -530,6 +505,6 @@ func NewGoHeadHashdex(lss *LabelSetStorage, dataStorage *DataStorage) *WALGoHead
 		walHashdexDtor(hashdex.hashdex)
 	})
 
-	walGoHeadPresharding(hashdex.hashdex, lss.pointer, dataStorage.dataStorage)
+	hashdex.size = walGoHeadPresharding(hashdex.hashdex, lss.pointer, dataStorage.dataStorage)
 	return hashdex
 }

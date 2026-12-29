@@ -1,5 +1,7 @@
 #include "wal_hashdex.h"
 
+#include <experimental/scope>
+
 #include "entrypoint/types/data_storage.h"
 #include "entrypoint/types/exception.h"
 #include "entrypoint/types/feature_flags.h"
@@ -67,29 +69,6 @@ extern "C" void prompp_wal_hashdex_dtor(void* args) {
   delete in->hashdex;
 }
 
-extern "C" void prompp_wal_hashdex_input_size(void* args, void* res) {
-  struct Arguments {
-    const HashdexVariant* hashdex;
-  };
-  struct Result {
-    uint32_t series;
-    uint32_t samples;
-  };
-
-  const auto in = static_cast<const Arguments*>(args);
-  const auto size = std::visit(
-      [](const auto& hashdex) -> Result {
-        const auto series = static_cast<uint32_t>(hashdex.floats().size());
-        if constexpr (requires { hashdex.samples_count(); }) {
-          return {.series = series, .samples = hashdex.samples_count()};
-        } else {
-          return {.series = series, .samples = series};
-        }
-      },
-      *in->hashdex);
-  new (res) Result(size);
-}
-
 extern "C" void prompp_wal_protobuf_hashdex_snappy_presharding(void* args, void* res) {
   struct Arguments {
     HashdexVariant* hashdex_variant;
@@ -100,12 +79,18 @@ extern "C" void prompp_wal_protobuf_hashdex_snappy_presharding(void* args, void*
     PromPP::Primitives::Go::String replica;
     PromPP::Primitives::Go::Slice<char> error;
     uint32_t skipped_series_with_duplicate_label_name;
+    uint32_t series;
+    uint32_t samples;
   };
   Arguments* in = reinterpret_cast<Arguments*>(args);
   Result* out = new (res) Result();
 
   try {
     auto& hashdex = std::get<PromPP::WAL::hashdex::Protobuf>(*in->hashdex_variant);
+    const auto set_size = std::experimental::scope_exit([&] {
+      out->series = static_cast<uint32_t>(hashdex.floats().size());
+      out->samples = hashdex.samples_count();
+    });
     hashdex.snappy_presharding(static_cast<std::string_view>(in->compressed_protobuf), entrypoint::types::feature_flags().features().skip_no_samples_series);
     out->skipped_series_with_duplicate_label_name = hashdex.skipped_series_with_duplicate_label_name();
     auto cluster = hashdex.cluster();
@@ -146,12 +131,14 @@ extern "C" void prompp_wal_go_model_hashdex_presharding(void* args, void* res) {
     PromPP::Primitives::Go::String cluster;
     PromPP::Primitives::Go::String replica;
     PromPP::Primitives::Go::Slice<char> error;
+    uint32_t entries;
   };
   Arguments* in = reinterpret_cast<Arguments*>(args);
   Result* out = new (res) Result();
 
   try {
     auto& hashdex = std::get<PromPP::WAL::hashdex::GoModel>(*in->hashdex_variant);
+    const auto set_entries = std::experimental::scope_exit([&] { out->entries = static_cast<uint32_t>(hashdex.floats().size()); });
     hashdex.presharding(in->data);
     auto cluster = hashdex.cluster();
     out->cluster.reset_to(cluster.data(), cluster.size());
@@ -221,14 +208,20 @@ extern "C" void prompp_wal_go_head_hashdex_ctor(void* res) {
   new (res) Result{.hashdex = new HashdexVariant{std::in_place_index<HashdexType::kGoHead>}};
 }
 
-extern "C" void prompp_wal_go_head_hashdex_presharding(void* args) {
+extern "C" void prompp_wal_go_head_hashdex_presharding(void* args, void* res) {
   struct Arguments {
     HashdexVariant* hashdex;
     entrypoint::types::LssVariantPtr lss;
     entrypoint::types::DataStoragePtr data_storage;
   };
+  struct Result {
+    uint32_t series;
+    uint32_t samples;
+  };
 
   const auto in = static_cast<Arguments*>(args);
-  std::get<GoHeadHashdex>(*in->hashdex)
-      .presharding(&std::get<entrypoint::types::QueryableEncodingBimap>(*in->lss), &std::get<entrypoint::types::DataStorageWithoutArenas>(*in->data_storage));
+  auto& hashdex = std::get<GoHeadHashdex>(*in->hashdex);
+  hashdex.presharding(&std::get<entrypoint::types::QueryableEncodingBimap>(*in->lss),
+                      &std::get<entrypoint::types::DataStorageWithoutArenas>(*in->data_storage));
+  new (res) Result{.series = static_cast<uint32_t>(hashdex.floats().size()), .samples = hashdex.samples_count()};
 }

@@ -186,7 +186,7 @@ func (ar *Adapter) AppendSnappyProtobuf(
 	if ar.appendObservations != nil {
 		observation = ar.appendObservations.Begin()
 	}
-	hx, err := cppbridge.NewWALSnappyProtobufHashdex(
+	hx, skippedSeries, err := cppbridge.DecodeWALSnappyProtobufHashdex(
 		compressedData.Bytes(), ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits),
 	)
 	compressedData.Destroy()
@@ -207,9 +207,7 @@ func (ar *Adapter) AppendSnappyProtobuf(
 	request := appendRequest{
 		incoming: &appender.IncomingData{Hashdex: hx}, state: state,
 		commitToWal: commitToWal, observation: observation,
-	}
-	if phx, ok := hx.(*cppbridge.WALProtobufHashdex); ok {
-		request.duplicateLabelNameSeriesSkipped = phx.SkippedSeriesWithDuplicateLabelName()
+		duplicateLabelNameSeriesSkipped: skippedSeries,
 	}
 
 	_, err = ar.append(ctx, request)
