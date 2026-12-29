@@ -61,9 +61,11 @@ import (
 	"github.com/prometheus/prometheus/pp-pkg/blocks/block"
 	"github.com/prometheus/prometheus/pp-pkg/blocks/expirationpolicy"
 	"github.com/prometheus/prometheus/pp-pkg/blocks/lcompactor"
-	"github.com/prometheus/prometheus/pp-pkg/blocks/manager"
-	"github.com/prometheus/prometheus/pp-pkg/blocks/tcompactor" // PP_CHANGES.md: rebuild on cpp
+	"github.com/prometheus/prometheus/pp-pkg/blocks/manager" // PP_CHANGES.md: rebuild on cpp
+	"github.com/prometheus/prometheus/pp-pkg/blocks/tcompactor"
+	"github.com/prometheus/prometheus/pp-pkg/blocks/upsampler"
 	"github.com/prometheus/prometheus/pp-pkg/featuresflags"
+	v1 "github.com/prometheus/prometheus/web/api/v1"
 
 	"github.com/prometheus/prometheus/pp-pkg/localstorageobserver"
 	pp_pkg_logger "github.com/prometheus/prometheus/pp-pkg/logger"         // PP_CHANGES.md: rebuild on cpp
@@ -182,6 +184,7 @@ type flagConfig struct {
 	HeadRetentionTimeout    model.Duration
 	UseBlockManagerStorage  bool
 
+	Downsampling                 model.Duration
 	labelReplaceCacheSize        int
 	labelReplaceRegexCacheSize   int
 	enableRuleInstantSelectCache bool
@@ -315,6 +318,11 @@ func (c *flagConfig) EnableQueryRangeSplit() {
 // EnableRuleInstantSelectCache reuses active-head instant selections within a rule evaluation phase.
 func (c *flagConfig) EnableRuleInstantSelectCache() {
 	c.enableRuleInstantSelectCache = true
+}
+
+// SetDownsampling sets the resolution used to write and query downsampled data.
+func (c *flagConfig) SetDownsampling(downsampling model.Duration) {
+	c.Downsampling = downsampling
 }
 
 // SetLabelReplaceCacheSize sets the capacity of the label_replace result cache.
@@ -692,6 +700,17 @@ func main() {
 		cfg.tsdb.OutOfOrderTimeWindow = cfgFile.StorageConfig.TSDBConfig.OutOfOrderTimeWindow
 	}
 
+	// check if the downsampling value is greater than the scrape interval
+	if cfg.Downsampling != 0 && cfg.Downsampling < cfgFile.GlobalConfig.ScrapeInterval {
+		_ = level.Error(logger).Log(
+			"msg", "The downsampling value must be greater than the scrape interval",
+			"scrape_interval", cfgFile.GlobalConfig.ScrapeInterval,
+			"downsampling", cfg.Downsampling,
+		)
+
+		os.Exit(2)
+	}
+
 	// Now that the validity of the config is established, set the config
 	// success metrics accordingly, although the config isn't really loaded
 	// yet. This will happen later (including setting these metrics again),
@@ -840,6 +859,7 @@ func main() {
 		&pp_storage.Options{
 			Seed:                cfgFile.GlobalConfig.ExternalLabels.Hash(),
 			BlockDuration:       time.Duration(cfg.tsdb.MinBlockDuration),
+			Downsampling:        time.Duration(cfg.Downsampling),
 			CommitInterval:      time.Duration(cfg.WalCommitInterval),
 			MaxRetentionPeriod:  ppRetentionPeriod,
 			HeadRetentionPeriod: time.Duration(cfg.HeadRetentionTimeout),
@@ -869,10 +889,16 @@ func main() {
 		prometheus.DefaultRegisterer,
 	)
 
+	retentionMS := int64(time.Duration(cfg.tsdb.RetentionDuration) / time.Millisecond)
+	downsamplingMS := int64(time.Duration(cfg.Downsampling) / time.Millisecond)
 	adapter := pp_pkg_storage.NewAdapter(
 		clock,
 		hManager.Proxy(),
 		hManager.Builder(),
+		&pp_pkg_storage.AdapterOptions{
+			RetentionMS:    retentionMS,
+			DownsamplingMS: downsamplingMS,
+		},
 		hManager.MergeOutOfOrderChunks,
 		prometheus.DefaultRegisterer,
 	)
@@ -898,6 +924,7 @@ func main() {
 		tsdbHistorical   *tsdbHistoricalStorage
 		persistedStorage storage.Storage = localStorage
 		startTimeFn                      = localStorage.StartTime
+		minTimeBlocks    v1.MinTimeBlocks
 		blockBoundsFn    querysplit.BoundsFunc
 	)
 	if !agentMode {
@@ -930,7 +957,6 @@ func main() {
 				"CorruptedRetentionDuration", cfg.tsdb.CorruptedRetentionDuration,
 				"EnableOverlappingCompaction", cfg.tsdb.EnableOverlappingCompaction,
 			)
-			retentionMS := int64(time.Duration(cfg.tsdb.RetentionDuration) / time.Millisecond)
 
 			chunkPool := chunkenc.NewPool()
 			compactCtx, compactCancel := context.WithCancel(context.Background())
@@ -966,6 +992,7 @@ func main() {
 				localStoragePath,
 				&manager.Options{
 					RetentionDuration:           retentionMS,
+					DownsamplingMS:              downsamplingMS,
 					CorruptedRetentionDuration:  time.Duration(cfg.tsdb.CorruptedRetentionDuration),
 					EnableOverlappingCompaction: cfg.tsdb.EnableOverlappingCompaction,
 				},
@@ -985,6 +1012,8 @@ func main() {
 				level.Error(logger).Log("msg", "failed to initialize block manager", "err", errCompactor)
 				os.Exit(1)
 			}
+
+			minTimeBlocks = blockManager.MinTimeBlocks
 
 			bs := &blockStorage{m: blockManager, onClose: func() error {
 				// Cancel any in-flight leveled compaction first so the manager
@@ -1024,8 +1053,9 @@ func main() {
 		log.With(logger, "component", "remote"),
 		startTimeFn,
 	)
-	fanoutStorage := storage.NewFanout(
+	fanoutStorage := newFanoutStorage(
 		logger,
+		downsamplingMS > 0,
 		adapter,
 		persistedStorage,
 		remoteRead,
@@ -1232,17 +1262,26 @@ func main() {
 	// stay nil, and the server ignores the split header.
 	if cfg.queryRangeSplitEnabled {
 		cfg.web.QueryRangeSplitBounds = blockBoundsFn
-	}
-	cfg.web.QueryRangeSplit = querysplit.Options{
-		SeriesCount:        adapter.HeadSeriesCount,
-		Timeout:            time.Duration(cfg.queryTimeout),
-		MaxSamples:         cfg.queryMaxSamples,
-		DelayedNameRemoval: cfg.promqlEnableDelayedNameRemoval,
+		cfg.web.QueryRangeSplit = querysplit.Options{
+			SeriesCount:        adapter.HeadSeriesCount,
+			Timeout:            time.Duration(cfg.queryTimeout),
+			MaxSamples:         cfg.queryMaxSamples,
+			DelayedNameRemoval: cfg.promqlEnableDelayedNameRemoval,
+		}
+		if downsamplingMS > 0 {
+			// Shortening the selection could switch the head from downsampled to raw.
+			cfg.web.QueryRangeSplit.AllowSplitRange = func(mint, maxt int64) bool {
+				return maxt-mint <= retentionMS
+			}
+		}
 	}
 	cfg.web.ScrapeManager = scrapeManager
 	cfg.web.RuleManager = ruleManager
 	cfg.web.Notifier = notifierManager
 	cfg.web.LookbackDelta = time.Duration(cfg.lookbackDelta)
+	// x2 because the needed minimum lookback delta is 2*downsampling
+	cfg.web.DownsamplingLookbackDelta = time.Duration(cfg.Downsampling * 2)
+	cfg.web.MinTimeBlocks = minTimeBlocks
 	cfg.web.IsAgent = agentMode
 	cfg.web.AppName = modeAppName
 
@@ -1902,6 +1941,20 @@ func computeExternalURL(u, listenAddr string) (*url.URL, error) {
 	return eu, nil
 }
 
+// newFanoutStorage adds upsampling only when downsampling is enabled.
+func newFanoutStorage(
+	logger log.Logger,
+	enableDownsampling bool,
+	primary storage.Storage,
+	secondaries ...storage.Storage,
+) storage.Storage {
+	if !enableDownsampling {
+		return storage.NewFanout(logger, primary, secondaries...)
+	}
+
+	return storage.NewFanoutWithQuerierWrapper(logger, upsampler.WrapMergedQuerier, primary, secondaries...)
+}
+
 // PP_CHANGES.md: rebuild on cpp
 // blockStorage adapts a read-only manager.Manager (persisted blocks) to
 // storage.Storage so it can be used as a fanout secondary. Appends are dropped:
@@ -1932,8 +1985,7 @@ func (b *blockStorage) StartTime() (int64, error) {
 	return math.MaxInt64, nil
 }
 
-// BlockBounds returns the sorted bounds of the loaded blocks without the downsampling blocks,
-// which the querier does not read.
+// BlockBounds returns the sorted bounds of loaded raw blocks for range-query planning.
 func (b *blockStorage) BlockBounds() []int64 {
 	blocks := b.m.Blocks()
 	bounds := make([]int64, 0, len(blocks)+1)

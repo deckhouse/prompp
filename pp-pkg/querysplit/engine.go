@@ -44,6 +44,9 @@ type Options struct {
 	// LookbackDelta is the default lookback delta of the inner engine. It is used when the
 	// query options do not set a lookback delta.
 	LookbackDelta time.Duration
+	// AllowSplitRange can veto a split for the original selector time range in milliseconds.
+	// Nil allows splitting regardless of that range.
+	AllowSplitRange func(mint, maxt int64) bool
 	// Timeout is the query timeout of the inner engine. A split query obeys it as a whole: all
 	// sub-queries and the merge share one deadline. Zero means no timeout of the split query.
 	Timeout time.Duration
@@ -86,6 +89,7 @@ type Engine struct {
 	defaults           Settings
 	seriesCount        SeriesCountFunc
 	lookbackDelta      time.Duration
+	allowSplitRange    func(mint, maxt int64) bool
 	timeout            time.Duration
 	maxSamples         int
 	delayedNameRemoval bool
@@ -107,6 +111,7 @@ func New(inner promql.QueryEngine, bounds BoundsFunc, opts Options) *Engine {
 		defaults:           defaultSettings,
 		seriesCount:        opts.SeriesCount,
 		lookbackDelta:      lookbackDelta,
+		allowSplitRange:    opts.AllowSplitRange,
 		timeout:            opts.Timeout,
 		maxSamples:         opts.MaxSamples,
 		delayedNameRemoval: opts.DelayedNameRemoval,
@@ -287,6 +292,20 @@ func (e *Engine) plan(
 	// All selectors read data around fixed times: each sub-query would read the same data.
 	if !moving {
 		return nil, nil, nil
+	}
+
+	if e.allowSplitRange != nil {
+		stmt := parser.EvalStmt{
+			Expr:          expr,
+			Start:         start,
+			End:           end,
+			Interval:      interval,
+			LookbackDelta: lookbackDelta,
+		}
+		mint, maxt := promql.FindMinMaxTime(&stmt)
+		if !e.allowSplitRange(mint, maxt) {
+			return nil, nil, nil
+		}
 	}
 
 	window := w.Milliseconds()

@@ -36,6 +36,8 @@ type ChunkQuerier[
 	deduplicatorCtor deduplicatorCtor
 	mint             int64
 	maxt             int64
+	retentionMS      int64
+	downsamplingMS   int64
 	metrics          *Metrics
 	results          queryResults[storage.ChunkSeries, chunkResultResources]
 }
@@ -126,6 +128,7 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) LabelValues(
 //
 //revive:disable-next-line:function-length // this is a complex algorithm.
 //revive:disable-next-line:confusing-naming // other type of querier.
+//revive:disable-next-line:function-length // this is a complex algorithm
 func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	ctx context.Context,
 	_ bool,
@@ -159,7 +162,8 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	resources.serializedData = poolProvider.GetSerializedData()
 
 	t := queryDataStorage(
-		dsQueryChunkQuerier, q.head, resources.lssQueryResults, resources.serializedData, q.mint, q.maxt, hints, stats,
+		dsQueryChunkQuerier, q.head, resources.lssQueryResults, resources.serializedData,
+		q.mint, q.maxt, q.getDownsamplingMs(), hints, stats,
 	)
 	resources.addTask(t)
 
@@ -186,4 +190,20 @@ func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) Select(
 	stats.lap.Mark(stageBuildResult)
 
 	return result
+}
+
+// SetDownsampling enables downsampling at resolutionMS for ranges wider than retentionMS.
+// Call it before using the querier. A zero resolution leaves downsampling disabled.
+func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) SetDownsampling(retentionMS, resolutionMS int64) {
+	q.retentionMS = retentionMS
+	q.downsamplingMS = resolutionMS
+}
+
+// getDownsamplingMs calculates the downsampling milliseconds based on the time range.
+func (q *ChunkQuerier[TTask, TDataStorage, TLSS, TShard, THead]) getDownsamplingMs() int64 {
+	if q.maxt-q.mint > q.retentionMS {
+		return q.downsamplingMS
+	}
+
+	return cppbridge.NoDownsampling
 }

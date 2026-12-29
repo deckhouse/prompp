@@ -409,7 +409,14 @@ func newFederationBenchHandler(b *testing.B) *Handler {
 			ExternalLabels: labels.FromStrings(federationBenchClusterLabel, federationBenchCluster),
 		},
 	}
-	adapter := ppadapter.NewAdapter(clockwork.NewRealClock(), proxy, nil, nil, prometheus.NewRegistry())
+	adapter := ppadapter.NewAdapter(
+		clockwork.NewRealClock(),
+		proxy,
+		nil,
+		&ppadapter.AdapterOptions{},
+		nil,
+		prometheus.NewRegistry(),
+	)
 	b.Cleanup(func() { require.NoError(b, adapter.Close()) })
 	require.NoError(b, adapter.ApplyConfig(cfg))
 

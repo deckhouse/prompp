@@ -21,9 +21,18 @@ import (
 // EnableRangeQuerySplit wraps the query engine of the API with the split of range queries by
 // block bounds. It does nothing if bounds is nil. The split works only for the requests with
 // [querysplit.Header].
+// When downsampling is enabled, queries that reach older data are not split, since storage
+// selects a resolution for the original query range and the query may need a wider lookback.
 func (api *API) EnableRangeQuerySplit(bounds querysplit.BoundsFunc, opts querysplit.Options) {
 	if bounds == nil {
 		return
+	}
+
+	if api.downsamplingLookbackDelta > 0 {
+		allowSplitRange := opts.AllowSplitRange
+		opts.AllowSplitRange = func(mint, maxt int64) bool {
+			return mint >= api.minTimeBlocks() && (allowSplitRange == nil || allowSplitRange(mint, maxt))
+		}
 	}
 
 	api.QueryEngine = querysplit.New(api.QueryEngine, bounds, opts)
@@ -38,6 +47,24 @@ func (api *API) ApplyConfig(conf *config.Config) error {
 	}
 
 	return nil
+}
+
+// applyDownsamplingLookback extends the effective lookback of a prepared [parser.EvalStmt]
+// when its selector ranges reach old data. It must run before [promql.Query.Exec].
+func (api *API) applyDownsamplingLookback(query promql.Query) {
+	if api.downsamplingLookbackDelta <= 0 {
+		return
+	}
+
+	stmt, ok := query.Statement().(*parser.EvalStmt)
+	if !ok {
+		return
+	}
+
+	mint, _ := promql.FindMinMaxTime(stmt)
+	if mint < api.minTimeBlocks() {
+		stmt.LookbackDelta = max(stmt.LookbackDelta, api.downsamplingLookbackDelta)
+	}
 }
 
 // Register the API's endpoints in the given router from op.

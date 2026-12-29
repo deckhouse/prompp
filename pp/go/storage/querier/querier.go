@@ -13,6 +13,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/logger"
 	"github.com/prometheus/prometheus/pp/go/model"
+	"github.com/prometheus/prometheus/pp/go/storage/upsampler"
 	"github.com/prometheus/prometheus/pp/go/util/locker"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/annotations"
@@ -163,10 +164,13 @@ type Querier[
 	maxt             int64
 	scrapeIntervalMS int64
 	headMinTSMS      int64
+	retentionMS      int64
+	downsamplingMS   int64
 	head             THead
 	deduplicatorCtor deduplicatorCtor
 	metrics          *Metrics
 	queryOptimize    queryOptimizeType
+	activeHead       bool
 	results          queryResults[storage.Series, []*cppbridge.DataStorageSerializedData]
 	// instantSelectCacheEligible is set only for the active head picked by the storage adapter.
 	instantSelectCacheEligible bool
@@ -185,7 +189,7 @@ func NewQuerier[
 	mint, maxt, scrapeIntervalMS, headMinTSMS int64,
 	metrics *Metrics,
 ) *Querier[TTask, TDataStorage, TLSS, TShard, THead] {
-	return newQuerierWithSelectFuncOptimize(
+	q := newQuerierWithSelectFuncOptimize(
 		head,
 		deduplicatorCtor,
 		mint,
@@ -195,6 +199,9 @@ func NewQuerier[
 		metrics,
 		selectFuncOptimize,
 	)
+	q.activeHead = true
+
+	return q
 }
 
 // NewQuerierWithOutSelectFuncOptimize init new [Querier] without select func optimization.
@@ -365,6 +372,27 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) SeriesCount(
 	}
 
 	return count, nil
+}
+
+// SetDownsampling enables downsampling at resolutionMS for ranges wider than retentionMS.
+// Call it before using the querier. A zero resolution leaves downsampling disabled.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) SetDownsampling(retentionMS, resolutionMS int64) {
+	q.retentionMS = retentionMS
+	q.downsamplingMS = resolutionMS
+}
+
+// WouldDownsample reports whether the querier's time range enables downsampling.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) WouldDownsample() bool {
+	return q.getDownsamplingMS() != cppbridge.NoDownsampling
+}
+
+// getDownsamplingMS calculates the downsampling interval for the querier's time range.
+func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) getDownsamplingMS() int64 {
+	if q.maxt-q.mint > q.retentionMS {
+		return q.downsamplingMS
+	}
+
+	return cppbridge.NoDownsampling
 }
 
 // readInstant loads one selection and optionally materializes it for an in-flight cache entry.
@@ -607,6 +635,14 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 	}
 
 	mint, maxt := q.selectorTimeRange(hints)
+	downsamplingMS := q.getDownsamplingMS()
+
+	// Interpolation of rate-like functions needs the dense samples from the active head.
+	if q.activeHead && downsamplingMS != cppbridge.NoDownsampling && upsampler.NeedsUpsampling(hints) {
+		downsamplingMS = cppbridge.NoDownsampling
+	}
+
+	queryHints := hints
 	hints = SwitchFuncOptimize(hints, q.queryOptimize)
 
 	if hints != emptySelectHints &&
@@ -614,9 +650,15 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 		hints = emptySelectHints
 	}
 
+	isDownsampled := downsamplingMS != cppbridge.NoDownsampling
+	if isDownsampled && queryHints != nil && !queryHints.IsSubquery {
+		hints = queryHints
+	}
+
 	resources.serializedData = poolProvider.GetSerializedData()
 	t := queryDataStorage(
-		dsQueryRangeQuerier, q.head, resources.lssQueryResults, resources.serializedData, mint, maxt, hints, stats,
+		dsQueryRangeQuerier, q.head, resources.lssQueryResults, resources.serializedData,
+		mint, maxt, downsamplingMS, hints, stats,
 	)
 	resources.addTask(t)
 
@@ -624,14 +666,18 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 	optimizationType := "none"
 
 	switch {
-	case isCrossSeriesFunc(hints):
+	case !isDownsampled && isCrossSeriesFunc(hints):
 		optimizationType = "cross_series"
 		result = q.makeCrossSeriesSet(
 			resources.lssQueryResults, resources.snapshots, resources.serializedData, hints, sortSeries, mint, maxt,
 		)
 
-	case isAggregationSeriesFunc(hints):
+	case isDownsampled || isAggregationSeriesFunc(hints):
 		optimizationType = "aggregation"
+		if isDownsampled {
+			optimizationType = "downsampling"
+		}
+
 		resources.seriesSets = poolProvider.GetSeriesSet()
 		result = q.makeAggrSeriesSet(
 			resources.snapshots, resources.serializedData, resources.seriesSets, sortSeries,
@@ -992,7 +1038,7 @@ func queryDataStorage[
 	head THead,
 	lssQueryResults []*cppbridge.LSSQueryResult,
 	shardedSerializedData []*cppbridge.DataStorageSerializedData,
-	mint, maxt int64,
+	mint, maxt, downsamplingMS int64,
 	hints *storage.SelectHints,
 	stats *queryStats,
 ) TTask {
@@ -1014,7 +1060,7 @@ func queryDataStorage[
 					EndTimestampMs:   maxt,
 					LabelSetIDs:      lssQueryResult.IDs(),
 				},
-				cppbridge.NoDownsampling,
+				downsamplingMS,
 				hints,
 			)
 			slots.Since(shardID, slotDataStorageQuery, start)

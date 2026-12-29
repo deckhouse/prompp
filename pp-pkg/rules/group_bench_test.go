@@ -188,7 +188,14 @@ func loadRuleBenchHead(
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, loader.Close()) })
 	hm := loader.HManager()
-	adapter := ppstorage.NewAdapter(clockwork.NewRealClock(), hm.Proxy(), hm.Builder(), hm.MergeOutOfOrderChunks, registry)
+	adapter := ppstorage.NewAdapter(
+		clockwork.NewRealClock(),
+		hm.Proxy(),
+		hm.Builder(),
+		&ppstorage.AdapterOptions{},
+		hm.MergeOutOfOrderChunks,
+		registry,
+	)
 	b.Cleanup(func() { require.NoError(b, adapter.Close()) })
 	app := adapter.Appender(loader.Context())
 	ts := time.Now().UnixMilli()

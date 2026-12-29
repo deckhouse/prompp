@@ -10,6 +10,7 @@ import (
 
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/pp-pkg/blocks/upsampler"
 	"github.com/prometheus/prometheus/pp-pkg/model"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/pp/go/hatracker"
@@ -20,6 +21,29 @@ import (
 	"github.com/prometheus/prometheus/pp/go/util"
 	"github.com/prometheus/prometheus/storage"
 )
+
+//
+// downsampler
+//
+
+// downsampler is an interface for types that know if downsampling would be applied.
+type downsampler interface {
+	// WouldDownsample reports whether the current query would apply downsampling.
+	WouldDownsample() bool
+}
+
+//
+// AdapterOptions
+//
+
+// AdapterOptions is the options for the Adapter.
+type AdapterOptions struct {
+	// RetentionMS is the retention time in milliseconds.
+	RetentionMS int64
+
+	// DownsamplingMS is the downsampling time in milliseconds.
+	DownsamplingMS int64
+}
 
 //
 // Adapter
@@ -37,6 +61,7 @@ type Adapter struct {
 	transparentState      *cppbridge.StateV2
 	mergeOutOfOrderChunks func()
 	scrapeInterval        atomic.Int64
+	opts                  *AdapterOptions
 
 	// stat
 	activeQuerierMetrics  *querier.Metrics
@@ -53,6 +78,7 @@ func NewAdapter(
 	clock clockwork.Clock,
 	proxy *pp_storage.Proxy,
 	builder *pp_storage.Builder,
+	opts *AdapterOptions,
 	mergeOutOfOrderChunks func(),
 	registerer prometheus.Registerer,
 ) *Adapter {
@@ -64,6 +90,7 @@ func NewAdapter(
 		hashdexFactory:        cppbridge.HashdexFactory{},
 		transparentState:      cppbridge.NewTransitionStateV2(),
 		mergeOutOfOrderChunks: mergeOutOfOrderChunks,
+		opts:                  opts,
 		activeQuerierMetrics:  querier.NewMetrics(registerer, querier.QueryableAppenderSource),
 		storageQuerierMetrics: querier.NewMetrics(registerer, querier.QueryableStorageSource),
 		appendDuration: factory.NewHistogram(
@@ -250,12 +277,15 @@ func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) 
 	queriers := make([]storage.ChunkQuerier, 0, 1) //revive:disable-line:add-constant // the best way
 	ahead := ar.proxy.Get()
 	if !headIsOutOfQueryRange(ahead, mint, maxt) {
-		queriers = append(
-			queriers,
-			querier.NewChunkQuerier(
-				ahead, querier.NewNoOpShardedDeduplicator, mint, maxt, ar.activeQuerierMetrics,
-			),
+		q := querier.NewChunkQuerier(
+			ahead,
+			querier.NewNoOpShardedDeduplicator,
+			mint,
+			maxt,
+			ar.activeQuerierMetrics,
 		)
+		q.SetDownsampling(ar.opts.RetentionMS, ar.opts.DownsamplingMS)
+		queriers = append(queriers, q)
 	}
 
 	for _, head := range ar.proxy.Heads() {
@@ -263,12 +293,15 @@ func (ar *Adapter) ChunkQuerier(mint, maxt int64) (storage.ChunkQuerier, error) 
 			continue
 		}
 
-		queriers = append(
-			queriers,
-			querier.NewChunkQuerier(
-				head, querier.NewNoOpShardedDeduplicator, mint, maxt, ar.storageQuerierMetrics,
-			),
+		q := querier.NewChunkQuerier(
+			head,
+			querier.NewNoOpShardedDeduplicator,
+			mint,
+			maxt,
+			ar.storageQuerierMetrics,
 		)
+		q.SetDownsampling(ar.opts.RetentionMS, ar.opts.DownsamplingMS)
+		queriers = append(queriers, q)
 	}
 
 	return querier.NewMergedChunkQuerier(queriers), nil
@@ -298,7 +331,7 @@ func (ar *Adapter) Close() error {
 func (ar *Adapter) HeadQuerier(mint, maxt int64) (storage.Querier, error) {
 	ahead := ar.proxy.Get()
 	aTimeInterval := headTimeInterval(ahead)
-	return querier.NewQuerier(
+	q := querier.NewQuerier(
 		ahead,
 		querier.NewNoOpShardedDeduplicator,
 		mint,
@@ -306,7 +339,10 @@ func (ar *Adapter) HeadQuerier(mint, maxt int64) (storage.Querier, error) {
 		ar.scrapeInterval.Load(),
 		aTimeInterval.MinT,
 		ar.activeQuerierMetrics,
-	), nil
+	)
+	q.SetDownsampling(ar.opts.RetentionMS, ar.opts.DownsamplingMS)
+
+	return q, nil
 }
 
 // HeadSeriesCount returns the number of series in the active head that match the given label
@@ -356,6 +392,7 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 			ar.activeQuerierMetrics,
 		)
 		q.EnableInstantSelectCache()
+		q.SetDownsampling(ar.opts.RetentionMS, ar.opts.DownsamplingMS)
 		queriers = append(queriers, q)
 	}
 
@@ -369,27 +406,41 @@ func (ar *Adapter) Querier(mint, maxt int64) (storage.Querier, error) {
 			continue
 		}
 
-		queriers = append(
-			queriers,
-			querier.NewQuerierWithOutSelectFuncOptimize(
-				head,
-				querier.NewNoOpShardedDeduplicator,
-				mint,
-				maxt,
-				ar.scrapeInterval.Load(),
-				timeInterval.MinT,
-				ar.storageQuerierMetrics,
-			),
+		q := querier.NewQuerierWithOutSelectFuncOptimize(
+			head,
+			querier.NewNoOpShardedDeduplicator,
+			mint,
+			maxt,
+			ar.scrapeInterval.Load(),
+			timeInterval.MinT,
+			ar.storageQuerierMetrics,
 		)
+		q.SetDownsampling(ar.opts.RetentionMS, ar.opts.DownsamplingMS)
+		queriers = append(queriers, q)
 	}
 
-	return querier.NewMultiQuerier(queriers), nil
+	mq := querier.NewMultiQuerier(queriers)
+	if len(queriers) > 0 && ar.wouldDownsample(queriers[0]) {
+		return upsampler.NewResolutionQuerier(mq, ar.opts.DownsamplingMS), nil
+	}
+
+	return mq, nil
 }
 
 // StartTime returns the oldest timestamp stored in the storage.
 // Implements the [storage.Storage] interface.
 func (*Adapter) StartTime() (int64, error) {
 	return math.MaxInt64, nil
+}
+
+// wouldDownsample reports whether the querier would apply its own query-time downsampling.
+func (*Adapter) wouldDownsample(hq storage.Querier) bool {
+	downsamplerQuerier, ok := hq.(downsampler)
+	if !ok {
+		return false
+	}
+
+	return downsamplerQuerier.WouldDownsample()
 }
 
 // headIsOutOfQueryRange reports whether the [pp_storage.Head] holds no data for the [mint, maxt]

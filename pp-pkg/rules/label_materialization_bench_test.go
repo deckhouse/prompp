@@ -124,7 +124,14 @@ func newRuleBenchFixture(b *testing.B) ruleBenchFixture {
 	)
 	b.Cleanup(func() { require.NoError(b, proxy.Close()) })
 
-	adapter := ppadapter.NewAdapter(clockwork.NewRealClock(), proxy, nil, nil, prometheus.NewRegistry())
+	adapter := ppadapter.NewAdapter(
+		clockwork.NewRealClock(),
+		proxy,
+		nil,
+		&ppadapter.AdapterOptions{},
+		nil,
+		prometheus.NewRegistry(),
+	)
 	b.Cleanup(func() { require.NoError(b, adapter.Close()) })
 	require.NoError(b, adapter.ApplyConfig(&config.Config{
 		GlobalConfig: config.GlobalConfig{ScrapeInterval: model.Duration(ruleBenchInterval)},

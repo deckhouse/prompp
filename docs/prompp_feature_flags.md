@@ -180,6 +180,9 @@ X-PromPP-Query-Split: query_range_split_parallelism=4,query_range_split_min_seri
 
 An empty header value selects the defaults. A header value that is not correct gives the `400 bad_data` response.
 Rules, alerts and instant queries are never split.
+When [`downsampling`](#downsampling) is enabled, a range query is not split if it reads data before
+the oldest raw block or its selection spans more than the time retention. This preserves the resolution
+of a request without the header.
 
 ### `select_func_optimization`
 
@@ -282,6 +285,7 @@ See also [`disable_commits_on_remote_write`](#disable_commits_on_remote_write).
 | [`enable_block_manager`](#enable_block_manager) | none | 0.8 |
 | [`disable_block_compaction`](#disable_block_compaction) | none | both |
 | [`enable_block_shard_labels`](#enable_block_shard_labels) | none | both |
+| [`downsampling`](#downsampling) | duration | next |
 | [`enable_madvise_random`](#enable_madvise_random) | none | both |
 | [`enable_madvise_cold`](#enable_madvise_cold) | duration, optional | next |
 
@@ -291,6 +295,15 @@ Prom++ in server mode has two engines for persisted blocks:
 - the **legacy TSDB engine**: the Prometheus TSDB code that does the same work.
 
 The head and the WAL are the same with the two engines.
+
+### `downsampling`
+
+- **Value:** a positive Prometheus duration, for example `5m`. It must be at least the global scrape interval.
+- **Default:** off. The server uses the standard fanout without an upsampler.
+- **Effect:** Prom++ writes downsampled blocks alongside raw blocks. With the block manager, queries can read
+  downsampled blocks when raw history does not cover the requested time range. The time retention limit
+  applies only to raw blocks; the size limit also applies to downsampled blocks.
+- **Versions:** next line only.
 
 ### `disable_block_manager`
 

@@ -14,23 +14,27 @@ type fanoutQueryable struct {
 	secondaries []Queryable
 }
 
-// NewFanoutQueryable init new [fanoutQueryable] as [Queryable].
+// NewFanoutQueryable merges rule batches with the other query sources, preserving fanout error policy.
 func NewFanoutQueryable(primary Queryable, secondaries ...Queryable) Queryable {
 	primaries := make([]Queryable, 0, 2)
 	primaries = append(primaries, primary)
 
 	sq := make([]Queryable, 0, len(secondaries))
 	for _, q := range secondaries {
-		if f, ok := q.(*fanout); ok {
+		switch f := q.(type) {
+		case *fanout:
 			primaries = append(primaries, f.primary)
 			for _, s := range f.secondaries {
 				sq = append(sq, s)
 			}
 
-			continue
+		case *fanoutWithQuerierWrapper:
+			// Its inner fanout already handles secondary failures. Keep it together
+			// for the wrapper and propagate its primary's errors to the rule.
+			primaries = append(primaries, f)
+		default:
+			sq = append(sq, q)
 		}
-
-		sq = append(sq, q)
 	}
 
 	return &fanoutQueryable{

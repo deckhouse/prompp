@@ -254,7 +254,7 @@ func newEngineBenchmarkAdapter(b *testing.B, registry *prometheus.Registry) *Ada
 		func(*ppstorage.Head) error { return nil },
 	)
 	b.Cleanup(func() { require.NoError(b, proxy.Close()) })
-	adapter := NewAdapter(clockwork.NewRealClock(), proxy, nil, nil, registry)
+	adapter := NewAdapter(clockwork.NewRealClock(), proxy, nil, &AdapterOptions{}, nil, registry)
 	b.Cleanup(func() { require.NoError(b, adapter.Close()) })
 	adapter.scrapeInterval.Store(engineBenchScrapeInterval.Milliseconds())
 

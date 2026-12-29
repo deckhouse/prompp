@@ -32,7 +32,7 @@ func BenchmarkHeadQueryHTTP(b *testing.B) {
 
 	router := route.New().WithPrefix("/api/v1")
 	api := v1.NewAPI(
-		engine, adapter, nil, nil, adapter,
+		engine, adapter, nil, nil, adapter, nil, 0,
 		nil, nil, nil, func() config.Config { return config.DefaultConfig }, nil,
 		v1.GlobalURLOptions{}, func(f http.HandlerFunc) http.HandlerFunc { return f },
 		nil, "", false, log.NewNopLogger(), nil,

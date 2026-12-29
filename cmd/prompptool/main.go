@@ -6,6 +6,7 @@ import (
 	"os/signal"
 	"path/filepath"
 
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promlog"
 	"github.com/prometheus/common/version"
 
@@ -47,7 +48,11 @@ func main() {
 	var persistHeadCmd cmdPersistHead
 	registerCmdPersistHead(&persistHeadCmd, persistHeadClause)
 
-	headLogClause := app.Command("head-log", "Print the heads of the prom++ head catalog (head.log). The file is opened read-only.")
+	blocksClause := app.Command("blocks", "List the TSDB blocks in the working directory.")
+	var blocksCmd cmdBlocks
+	registerCmdBlocks(&blocksCmd, blocksClause)
+
+	headLogClause := app.Command("head-log", "Print the heads of the Prom++ head catalog (head.log). Opened read-only.")
 	var headLogCmd cmdHeadLog
 	registerCmdHeadLog(&headLogCmd, headLogClause)
 
@@ -72,6 +77,11 @@ func main() {
 	case persistHeadClause.FullCommand():
 		if err := persistHeadCmd.Do(ctx, logger, nil); err != nil {
 			level.Error(logger).Log("msg", "fail to persist head", "error", err)
+			os.Exit(1)
+		}
+	case blocksClause.FullCommand():
+		if err := blocksCmd.Do(ctx, workingDir, logger, nil); err != nil {
+			level.Error(logger).Log("msg", "fail to list blocks", "error", err)
 			os.Exit(1)
 		}
 	case headLogClause.FullCommand():
@@ -124,6 +134,9 @@ func (noopFlagConfig) EnableQueryRangeSplit() {}
 
 // EnableRuleInstantSelectCache is a no-op FlagConfig method because prompptool does not evaluate rules.
 func (noopFlagConfig) EnableRuleInstantSelectCache() {}
+
+// SetDownsampling is a no-op FlagConfig method because prompptool does not configure downsampling.
+func (noopFlagConfig) SetDownsampling(model.Duration) {}
 
 // SetLabelReplaceCacheSize is a no-op FlagConfig method.
 func (noopFlagConfig) SetLabelReplaceCacheSize(int) {}
