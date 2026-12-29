@@ -501,6 +501,37 @@ func TestLabels_Compare(t *testing.T) {
 	}
 }
 
+func TestLabels_CompareVarint(t *testing.T) {
+	t.Parallel()
+
+	shortPrefix := strings.Repeat("x", 127)
+	longPrefix := strings.Repeat("x", 255)
+	tests := []struct {
+		name        string
+		left, right string
+	}{
+		{name: "same length with different last byte", left: shortPrefix + "a", right: shortPrefix + "b"},
+		{name: "different prefix widths", left: shortPrefix + "a", right: "z" + shortPrefix[1:]},
+		{name: "difference in second prefix byte", left: longPrefix + "a", right: "z" + shortPrefix},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Arrange
+			left := FromStrings("job", "node", "path", tt.left)
+			right := FromStrings("job", "node", "path", tt.right)
+
+			// Act
+			order := Compare(left, right)
+			reverse := Compare(right, left)
+
+			// Assert
+			require.Negative(t, order)
+			require.Positive(t, reverse)
+		})
+	}
+}
+
 func TestLabels_Has(t *testing.T) {
 	tests := []struct {
 		input    string
