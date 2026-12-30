@@ -355,11 +355,14 @@ func adjustBlockMetaTimeRange(blockMeta *tsdb.BlockMeta, mint, maxt int64) {
 
 // createTmpDir creates dir exclusively. The caller owns it only on success.
 func createTmpDir(dir string) error {
-	if err := os.MkdirAll(filepath.Dir(dir), tmpForCreationBlockDirPerm); err != nil {
+	if err := os.MkdirAll( //nolint:gosec // preserve permissions
+		filepath.Dir(dir),
+		tmpForCreationBlockDirPerm,
+	); err != nil {
 		return fmt.Errorf("create parent directory for %q: %w", dir, err)
 	}
 
-	if err := os.Mkdir(dir, tmpForCreationBlockDirPerm); err != nil {
+	if err := os.Mkdir(dir, tmpForCreationBlockDirPerm); err != nil { //nolint:gosec // preserve permissions
 		return fmt.Errorf("create temporary directory %q: %w", dir, err)
 	}
 
