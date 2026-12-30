@@ -89,9 +89,9 @@ func (ds *DataStorage) Encode(seriesID uint32, timestamp int64, value float64) {
 }
 
 // EncodeInnerSeriesSlice encodes relabeled samples and updates the cached time interval.
-// It reports whether at least one late buffer grew to a size beyond the size table.
+// It reports whether at least one late sample buffer crossed from table capacity to extended capacity.
 func (ds *DataStorage) EncodeInnerSeriesSlice(innerSeriesSlice []InnerSeries) bool {
-	needsMerge := seriesDataEncoderEncodeInnerSeriesSlice(ds.dataStorage, innerSeriesSlice)
+	crossedThreshold := seriesDataEncoderEncodeInnerSeriesSlice(ds.dataStorage, innerSeriesSlice)
 	runtime.KeepAlive(ds)
 
 	appended := NewInvalidTimeInterval()
@@ -103,7 +103,7 @@ func (ds *DataStorage) EncodeInnerSeriesSlice(innerSeriesSlice []InnerSeries) bo
 
 	ds.extendTimeInterval(appended)
 
-	return needsMerge
+	return crossedThreshold
 }
 
 // MergeOutOfOrderChunks merges out of order chunks in the data storage.

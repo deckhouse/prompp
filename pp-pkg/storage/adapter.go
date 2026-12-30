@@ -112,7 +112,6 @@ func (ar *Adapter) AppendHashdex(
 			h,
 			services.CFViaRangeByMask,
 			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-			ar.mergeOutOfOrderChunks,
 		).Append(
 			ctx,
 			&appender.IncomingData{Hashdex: hashdex},
@@ -170,7 +169,6 @@ func (ar *Adapter) AppendSnappyProtobuf(
 			h,
 			services.CFViaRangeByMask,
 			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-			ar.mergeOutOfOrderChunks,
 		).Append(
 			ctx,
 			&appender.IncomingData{Hashdex: hx},
@@ -213,7 +211,6 @@ func (ar *Adapter) AppendTimeSeries(
 			h,
 			services.CFViaRangeByMask,
 			appender.Stats{Lap: lap, Shards: ar.appendRecorders.Shards},
-			ar.mergeOutOfOrderChunks,
 		).Append(
 			ctx,
 			&appender.IncomingData{Hashdex: hx, Data: data},

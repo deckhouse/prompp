@@ -2769,24 +2769,28 @@ func seriesDataEncoderEncode(dataStorage uintptr, seriesID uint32, timestamp int
 	)
 }
 
+// seriesDataEncoderEncodeInnerSeriesSlice encodes relabeled samples into the native data storage.
+// It reports whether any out-of-order sample buffer grew past 8 KiB for the first time.
 func seriesDataEncoderEncodeInnerSeriesSlice(dataStorage uintptr, innerSeriesSlice []InnerSeries) bool {
 	args := struct {
 		dataStorage      uintptr
 		innerSeriesSlice []InnerSeries
-	}{dataStorage, innerSeriesSlice}
-	var needsMerge uint8
+		crossedThreshold bool
+	}{
+		dataStorage:      dataStorage,
+		innerSeriesSlice: innerSeriesSlice,
+	}
 
 	start := time.Now()
 	testGC()
-	fastcgo.UnsafeCall2(
+	fastcgo.UnsafeCall1(
 		C.prompp_series_data_encoder_encode_inner_series_slice,
 		uintptr(unsafe.Pointer(&args)),
-		uintptr(unsafe.Pointer(&needsMerge)),
 	)
 	headDataStorageEncodeInnerSeriesSliceSum.Add(float64(time.Since(start).Nanoseconds()))
 	headDataStorageEncodeInnerSeriesSliceCount.Inc()
 
-	return needsMerge != 0
+	return args.crossedThreshold
 }
 
 func seriesDataEncoderMergeOutOfOrderChunks(dataStorage uintptr) {

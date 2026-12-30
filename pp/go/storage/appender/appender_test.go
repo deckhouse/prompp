@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/logger"
 	"github.com/prometheus/prometheus/pp/go/model"
 	"github.com/prometheus/prometheus/pp/go/storage"
 	"github.com/prometheus/prometheus/pp/go/storage/appender"
@@ -74,12 +75,7 @@ func (s *AppenderSuite) SetupTest() {
 
 	s.walCommitCount = 0
 	s.walCommitMasks = nil
-	s.appender = appender.New(
-		s.head,
-		s.commitAndFlush,
-		appender.Stats{},
-		nil,
-	)
+	s.appender = appender.New(s.head, s.commitAndFlush, appender.Stats{})
 }
 
 func (s *AppenderSuite) commitAndFlush(h *storage.Head, mask []bool) error {
@@ -299,25 +295,28 @@ func protobufSeries(name string, timestamps ...int64) prompb.TimeSeries {
 	}
 }
 
-func (s *AppenderSuite) TestOutOfOrderMergeRequestedOnBufferGrowth() {
+func (s *AppenderSuite) TestOutOfOrderBufferGrowthWarning() {
 	// Arrange
 	const highTimestamp = 100_000
 
 	state := cppbridge.NewTransitionStateV2()
-	requests := 0
-	a := appender.New(
-		s.head,
-		s.commitAndFlush,
-		appender.Stats{},
-		func() { requests++ },
-	)
-	appendSeries := func(series prompb.TimeSeries) {
-		stats, err := a.Append(s.T().Context(), s.newProtobufIncomingData([]prompb.TimeSeries{series}), state, false)
+	var warnings int
+	originalWarnf := logger.Warnf
+	logger.Warnf = func(string, ...any) { warnings++ }
+	s.T().Cleanup(func() { logger.Warnf = originalWarnf })
+
+	appendSeries := func(series ...prompb.TimeSeries) {
+		var count uint32
+		for _, ts := range series {
+			count += uint32(len(ts.Samples))
+		}
+
+		stats, err := s.appender.Append(s.T().Context(), s.newProtobufIncomingData(series), state, false)
 		s.Require().NoError(err)
-		s.Require().Equal(uint32(len(series.Samples)), stats.SamplesAdded)
+		s.Require().Equal(count, stats.SamplesAdded)
 	}
-	appendLate := func(first, end int) {
-		series := protobufSeries(shard0Series)
+	lateSeries := func(name string, first, end int) prompb.TimeSeries {
+		series := protobufSeries(name)
 		series.Samples = make([]prompb.Sample, 0, end-first)
 
 		for i := first; i < end; i++ {
@@ -330,29 +329,26 @@ func (s *AppenderSuite) TestOutOfOrderMergeRequestedOnBufferGrowth() {
 			series.Samples = append(series.Samples, prompb.Sample{Timestamp: int64(i), Value: value})
 		}
 
-		appendSeries(series)
+		return series
 	}
-	appendSeries(protobufSeries(shard0Series, highTimestamp))
+	appendSeries(protobufSeries(shard0Series, highTimestamp), protobufSeries(shard1Series, highTimestamp))
 
-	// Act and assert: both sides of the threshold, then repeat growth before and after a merge.
-	appendLate(1, 801)
-	s.Zero(requests)
-	appendLate(801, 1301)
-	s.Equal(1, requests)
-	appendLate(1301, 1302)
-	s.Equal(1, requests)
-	appendLate(1302, 2201)
-	s.Equal(2, requests)
+	// Act and assert: one warning even if buffers on both shards cross the threshold in the same batch.
+	appendSeries(lateSeries(shard0Series, 1, 801), lateSeries(shard1Series, 1, 801))
+	s.Zero(warnings)
+	appendSeries(lateSeries(shard0Series, 801, 1301), lateSeries(shard1Series, 801, 1301))
+	s.Equal(1, warnings)
+
+	// Neither writing within the current capacity nor growing an already extended buffer emits another warning.
+	appendSeries(lateSeries(shard0Series, 1301, 1302))
+	s.Equal(1, warnings)
+	appendSeries(lateSeries(shard0Series, 1302, 2201))
+	s.Equal(1, warnings)
 
 	s.Require().NoError(services.MergeOutOfOrderChunksWithHead(s.head))
 
-	appendLate(2201, 3501)
-	s.Equal(3, requests)
-
-	// A buffer can grow even when the caller provides no merge callback.
-	s.Require().NoError(services.MergeOutOfOrderChunksWithHead(s.head))
-	a = s.appender
-	appendLate(3501, 4801)
+	appendSeries(lateSeries(shard0Series, 2201, 3501))
+	s.Equal(2, warnings)
 }
 
 func (s *AppenderSuite) TestTransitionKnownSeriesWithSeveralSamplesBeforeNewSeries() {
@@ -697,12 +693,7 @@ func (s *AppenderSuite) TestLimitExhaustedWalV1CommitsAllShards() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(
-		h,
-		s.commitAndFlush,
-		appender.Stats{},
-		nil,
-	).Append(
+	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, seriesWithSamples(shard0Series, int64(maxSegmentSize))),
 		state,
@@ -722,12 +713,7 @@ func (s *AppenderSuite) TestLimitExhaustedWalV2CommitsOnlyExhaustedShard() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(
-		h,
-		s.commitAndFlush,
-		appender.Stats{},
-		nil,
-	).Append(
+	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, seriesWithSamples(shard0Series, int64(maxSegmentSize))),
 		state,
@@ -747,12 +733,7 @@ func (s *AppenderSuite) TestLimitExhaustedWalV2CommitsEveryExhaustedShard() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(
-		h,
-		s.commitAndFlush,
-		appender.Stats{},
-		nil,
-	).Append(
+	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, append(
 			seriesWithSamples(shard0Series, int64(maxSegmentSize)),
@@ -775,12 +756,7 @@ func (s *AppenderSuite) TestLimitNotExhaustedWalV2DoesNotCommit() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(
-		h,
-		s.commitAndFlush,
-		appender.Stats{},
-		nil,
-	).Append(
+	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, seriesWithSamples(shard0Series, int64(maxSegmentSize)-1)),
 		state,
@@ -800,12 +776,7 @@ func (s *AppenderSuite) TestCommitToWalWalV2CommitsAllShards() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(
-		h,
-		s.commitAndFlush,
-		appender.Stats{},
-		nil,
-	).Append(
+	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, seriesWithSamples(shard0Series, 1)),
 		state,

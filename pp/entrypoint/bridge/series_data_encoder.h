@@ -20,10 +20,10 @@ void prompp_series_data_encoder_encode(void* args);
  * @param args {
  *     data_storage uintptr // pointer to constructed data storage
  *     innerSeriesSlice []*InnerSeries // pointer to inner series slice.
+ *     crossedThreshold bool // output: true when a late sample buffer first grew beyond the size table.
  * }
- * @param res uint8 // nonzero when a late buffer's allocation grew beyond the size table
  */
-void prompp_series_data_encoder_encode_inner_series_slice(void* args, void* res);
+void prompp_series_data_encoder_encode_inner_series_slice(void* args);
 
 /**
  * @brief merge outdated chunks

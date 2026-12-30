@@ -31,13 +31,13 @@ func (ds *DataStorage) AllocatedMemory() uint64 {
 	return am
 }
 
-// AppendInnerSeriesSlice stores relabeled samples and reports whether they triggered a merge request.
+// AppendInnerSeriesSlice reports whether a late sample buffer first crossed the allocation threshold.
 func (ds *DataStorage) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool {
 	ds.locker.Lock()
-	needsMerge := ds.dataStorage.EncodeInnerSeriesSlice(innerSeriesSlice)
+	crossedThreshold := ds.dataStorage.EncodeInnerSeriesSlice(innerSeriesSlice)
 	ds.locker.Unlock()
 
-	return needsMerge
+	return crossedThreshold
 }
 
 // DecodeSegment decode segment data from decoder [cppbridge.HeadWalDecoder]

@@ -29,7 +29,6 @@ func (s *AppenderSuite) appendWithStats(
 		s.head,
 		services.CFViaRangeByMask[*shard.Shard, *storage.Head],
 		appender.Stats{Lap: recorders.Stages.Start(), Shards: recorders.Shards},
-		nil,
 	).Append(ctx, storagetest.NewIncomingData(s.Require().NoError, timeSeries), state, commitToWal)
 
 	return err

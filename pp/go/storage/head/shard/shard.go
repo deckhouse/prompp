@@ -77,7 +77,7 @@ func NewShard(
 	}
 }
 
-// AppendInnerSeriesSlice stores relabeled samples and reports whether they triggered a merge request.
+// AppendInnerSeriesSlice reports whether a late sample buffer first crossed the allocation threshold.
 func (s *Shard) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool {
 	return s.dataStorage.AppendInnerSeriesSlice(innerSeriesSlice)
 }

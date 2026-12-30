@@ -22,7 +22,7 @@ class Encoder {
   explicit Encoder(DataStorage& storage) : storage_(storage) {}
 
   DataStorage& storage() noexcept { return storage_; }
-  [[nodiscard]] bool needs_out_of_order_merge() const noexcept { return needs_out_of_order_merge_; }
+  [[nodiscard]] bool crossed_out_of_order_buffer_threshold() const noexcept { return crossed_out_of_order_buffer_threshold_; }
 
   PROMPP(inline) void encode(uint32_t ls_id, int64_t timestamp, double value) {
     if (storage_.open_chunks.size() <= ls_id) [[unlikely]] {
@@ -40,7 +40,7 @@ class Encoder {
 
  private:
   DataStorage& storage_;
-  bool needs_out_of_order_merge_{};
+  bool crossed_out_of_order_buffer_threshold_{};
 
   void encode_impl(uint32_t ls_id, int64_t timestamp, double value, chunk::DataChunk& chunk) {
     if (should_skip_stalenan(value, chunk)) [[unlikely]] {
@@ -91,9 +91,9 @@ class Encoder {
 
       if (const auto it = storage_.outdated_chunks.try_emplace(ls_id, timestamp, value); !it.second) {
         auto& chunk = it.first->second;
-        const auto old_extended_size = chunk.stream().has_extended_capacity() ? chunk.allocated_memory() : 0;
+        const auto was_extended = chunk.stream().has_extended_capacity();
         chunk.encode(timestamp, value);
-        needs_out_of_order_merge_ |= chunk.stream().has_extended_capacity() && chunk.allocated_memory() > old_extended_size;
+        crossed_out_of_order_buffer_threshold_ |= !was_extended && chunk.stream().has_extended_capacity();
       } else {
         storage_.metrics->outdated_chunks().inc();
       }

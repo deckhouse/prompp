@@ -45,7 +45,7 @@ type Task interface {
 
 // Shard the minimum required head [Shard] implementation.
 type Shard interface {
-	// AppendInnerSeriesSlice stores relabeled samples and reports whether they triggered a merge request.
+	// AppendInnerSeriesSlice reports whether a late sample buffer first crossed the allocation threshold.
 	AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool
 
 	// LSSWithLock calls fn on raws [cppbridge.LabelSetStorage] with write lock.
@@ -126,16 +126,14 @@ type Appender[
 	TGShard GoroutineShard,
 	THead Head[TTask, TShard, TGShard],
 ] struct {
-	head                   THead
-	poolProvider           *poolprovider.HeadPool[TGShard]
-	commitAndFlush         func(h THead, mask []bool) error
-	stats                  Stats
-	requestOutOfOrderMerge func()
+	head           THead
+	poolProvider   *poolprovider.HeadPool[TGShard]
+	commitAndFlush func(h THead, mask []bool) error
+	stats          Stats
 }
 
 // New creates an [Appender] for the head.
 // commitAndFlush commits the WALs of the shards selected by mask indexed by shard ID, all shards if mask is nil.
-// requestOutOfOrderMerge must be nonblocking; nil disables merge requests.
 func New[
 	TTask Task,
 	TShard Shard,
@@ -145,18 +143,12 @@ func New[
 	head THead,
 	commitAndFlush func(h THead, mask []bool) error,
 	stats Stats,
-	requestOutOfOrderMerge func(),
 ) Appender[TTask, TShard, TGShard, THead] {
-	if requestOutOfOrderMerge == nil {
-		requestOutOfOrderMerge = func() {}
-	}
-
 	return Appender[TTask, TShard, TGShard, THead]{
-		head:                   head,
-		poolProvider:           head.PoolProvider(),
-		commitAndFlush:         commitAndFlush,
-		stats:                  stats,
-		requestOutOfOrderMerge: requestOutOfOrderMerge,
+		head:           head,
+		poolProvider:   head.PoolProvider(),
+		commitAndFlush: commitAndFlush,
+		stats:          stats,
 	}
 }
 
@@ -475,7 +467,7 @@ func (a *Appender[TTask, TShard, TGShard, THead]) appendInnerSeriesAndWriteToWal
 	slots stagestats.ShardSlots,
 	shardsToCommit []bool,
 ) (bool, error) {
-	var needsMerge atomic.Bool
+	var crossedOutOfOrderBufferThreshold atomic.Bool
 
 	tAppend := a.head.CreateTask(
 		dsAppendInnerSeries,
@@ -483,7 +475,7 @@ func (a *Appender[TTask, TShard, TGShard, THead]) appendInnerSeriesAndWriteToWal
 			shardID := shard.ShardID()
 			start := slots.Start()
 			if shard.AppendInnerSeriesSlice(shardedInnerSeries.DataByShard(shardID)) {
-				needsMerge.Store(true)
+				crossedOutOfOrderBufferThreshold.Store(true)
 			}
 
 			slots.Since(shardID, slotDataStorageAppend, start)
@@ -526,8 +518,8 @@ func (a *Appender[TTask, TShard, TGShard, THead]) appendInnerSeriesAndWriteToWal
 	err := tAppend.Wait()
 	err = errors.Join(err, tWalWrite.Wait())
 
-	if needsMerge.Load() {
-		a.requestOutOfOrderMerge()
+	if crossedOutOfOrderBufferThreshold.Load() {
+		logger.Warnf("out-of-order sample buffer grew past 8 KiB")
 	}
 
 	return commitAll.Load(), err
