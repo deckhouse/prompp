@@ -173,6 +173,10 @@ func (writer *blockWriter) recodeAndWriteChunksBatch() error {
 }
 
 func (writer *blockWriter) writeChunk(chunk Chunk) (ChunkMetadata, error) {
+	if maxT := chunk.MaxT(); maxT == math.MaxInt64 {
+		return ChunkMetadata{}, fmt.Errorf("sample timestamp %d has no representable exclusive block end", maxT)
+	}
+
 	if err := writer.open(); err != nil {
 		return ChunkMetadata{}, err
 	}

@@ -1,6 +1,7 @@
 package block
 
 import (
+	"math"
 	"strconv"
 	"time"
 
@@ -160,7 +161,7 @@ func (w *Writer[TShard]) createWriters(sd TShard, numberOfShards uint16) blockWr
 
 	var skippedFutureQuants []int64
 	for _, quantStart := range quantStarts {
-		minT, maxT := quantStart, quantStart+w.blockDurationMs-1
+		minT, maxT := quantStart, quantEndMs(quantStart, w.blockDurationMs)
 
 		if applyFuture && minT > futureCutoffMs {
 			skippedFutureQuants = append(skippedFutureQuants, minT)
@@ -237,16 +238,6 @@ func (w *Writer[TShard]) futureCutoffMs() (cutoffMs int64, apply bool) {
 	return quantStartMs(w.clock.Now().Add(w.futurePeriod).UnixMilli(), w.blockDurationMs), true
 }
 
-// quantStartMs returns the start of the quantDurationMs-aligned quant that holds timestampMs.
-func quantStartMs(timestampMs, quantDurationMs int64) int64 {
-	start := timestampMs - timestampMs%quantDurationMs
-	if start > timestampMs {
-		start -= quantDurationMs
-	}
-
-	return start
-}
-
 // recodeAndWriteChunks recodes and writes chunks for the shard.
 func (*Writer[TShard]) recodeAndWriteChunks(sd TShard, writers blockWriters) error {
 	var loader *cppbridge.UnloadedDataRevertableLoader
@@ -310,4 +301,36 @@ func shardLabelsCtorFunc(numberOfShards, shardID uint16) map[string]string {
 // noopShardLabelsCtorFunc constructs the shard labels.
 func noopShardLabelsCtorFunc(_, _ uint16) map[string]string {
 	return nil
+}
+
+// quantEndMs returns the inclusive end of the quant starting at startMs.
+func quantEndMs(startMs, durationMs int64) int64 {
+	if startMs == math.MinInt64 {
+		// If alignment clipped the start, the first window ends before the first full window.
+		if remainder := startMs % durationMs; remainder != 0 {
+			return startMs - remainder - 1
+		}
+	}
+
+	lastOffset := durationMs - 1
+	if startMs > math.MaxInt64-lastOffset {
+		return math.MaxInt64
+	}
+
+	return startMs + lastOffset
+}
+
+// quantStartMs returns the start of the aligned quant, clipped to the int64 range.
+func quantStartMs(timestampMs, durationMs int64) int64 {
+	remainder := timestampMs % durationMs
+	if remainder >= 0 {
+		return timestampMs - remainder
+	}
+
+	distance := durationMs + remainder
+	if timestampMs < math.MinInt64+distance {
+		return math.MinInt64
+	}
+
+	return timestampMs - distance
 }
