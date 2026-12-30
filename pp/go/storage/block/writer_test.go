@@ -2,6 +2,7 @@ package block_test
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -272,6 +273,62 @@ func (s *WriterSuite) TestWrite() {
 	s.assertWrittenBlocks(blocks, err)
 }
 
+func (s *WriterSuite) TestWriteAtTimestampLimits() {
+	// Arrange
+	storagetest.MustAppendTimeSeries(s.T().Context(), s.Require().NoError, s.head, []storagetest.TimeSeries{
+		{
+			Labels: labels.FromStrings("__name__", "early"),
+			Samples: []cppbridge.Sample{
+				{Timestamp: math.MinInt64 + 7, Value: 1},
+				{Timestamp: math.MinInt64 + 8, Value: 2},
+				{Timestamp: math.MinInt64 + 9, Value: 3},
+			},
+		},
+		{
+			Labels:  labels.FromStrings("__name__", "late"),
+			Samples: []cppbridge.Sample{{Timestamp: math.MaxInt64 - 1, Value: 1}},
+		},
+	})
+	writer := s.writerWithShortWindows()
+
+	// Act
+	blocks, err := writer.Write(s.shard(), s.head.NumberOfShards())
+
+	// Assert
+	s.Require().NoError(err)
+	s.Require().Len(blocks, 3)
+	for i, want := range []struct {
+		minTime, maxTime int64
+		samples          uint64
+	}{
+		{minTime: math.MinInt64 + 7, maxTime: math.MinInt64 + 8, samples: 1},
+		{minTime: math.MinInt64 + 8, maxTime: math.MinInt64 + 10, samples: 2},
+		{minTime: math.MaxInt64 - 1, maxTime: math.MaxInt64, samples: 1},
+	} {
+		meta := s.mustReadBlockMeta(blocks[i].MetaFilename())
+		s.Equal(want.minTime, meta.MinTime)
+		s.Equal(want.maxTime, meta.MaxTime)
+		s.Equal(want.samples, meta.Stats.NumSamples)
+	}
+}
+
+func (s *WriterSuite) TestWriteRejectsSampleAtMaxTimestamp() {
+	// Arrange
+	storagetest.MustAppendTimeSeries(s.T().Context(), s.Require().NoError, s.head, []storagetest.TimeSeries{
+		{
+			Labels:  labels.FromStrings("__name__", "late"),
+			Samples: []cppbridge.Sample{{Timestamp: math.MaxInt64, Value: 1}},
+		},
+	})
+	writer := s.writerWithShortWindows()
+
+	// Act
+	_, err := writer.Write(s.shard(), s.head.NumberOfShards())
+
+	// Assert
+	s.Require().ErrorContains(err, "no representable exclusive block end")
+}
+
 func (s *WriterSuite) TestWriteInBatches() {
 	// Arrange
 	s.fillHead()
@@ -498,4 +555,16 @@ func (s *WriterSuite) TestSkipFutureBlocks() {
 # TYPE prompp_block_writer_dropped_future_blocks_total counter
 prompp_block_writer_dropped_future_blocks_total{shard_id="0"} 1
 `), "prompp_block_writer_dropped_future_blocks_total"))
+}
+
+func (s *WriterSuite) writerWithShortWindows() *block.Writer[*shard.Shard] {
+	return block.NewWriter[*shard.Shard](
+		s.dataDir,
+		block.DefaultChunkSegmentSize,
+		10*time.Millisecond,
+		0,
+		0,
+		nil,
+		prometheus.NewRegistry(),
+	)
 }

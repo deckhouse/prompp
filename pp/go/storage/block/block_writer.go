@@ -20,6 +20,9 @@ import (
 
 const (
 	tmpForCreationBlockDirSuffix = ".tmp-for-creation"
+
+	// tmpForCreationBlockDirPerm is the requested directory mode before the umask is applied.
+	tmpForCreationBlockDirPerm os.FileMode = 0o777
 )
 
 // WrittenBlock represents a written block.
@@ -97,24 +100,29 @@ func newBlockWriter(
 }
 
 // open creates the temporary block dir, its writers and the [IndexWriter], if not created yet.
-func (writer *blockWriter) open() error {
+func (writer *blockWriter) open() (err error) {
 	if writer.opened {
 		return nil
 	}
 
 	uid := ulid.MustNew(ulid.Now(), rand.Reader)
 	writer.Dir = filepath.Join(writer.dataDir, uid.String()) + tmpForCreationBlockDirSuffix
+	if err = createTmpDir(writer.Dir); err != nil {
+		return err
+	}
+
+	defer func() {
+		if !writer.opened {
+			err = errors.Join(err, writer.Flush(), os.RemoveAll(writer.Dir))
+		}
+	}()
+
+	if err := writer.createWriters(); err != nil {
+		return err
+	}
+
 	writer.Meta.ULID = uid
 	writer.Meta.Compaction.Sources = []ulid.ULID{uid}
-
-	if err := createTmpDir(writer.Dir); err != nil {
-		return errors.Join(err, os.RemoveAll(writer.Dir))
-	}
-
-	if err := writer.createWriters(writer.maxBlockChunkSegmentSize); err != nil {
-		return errors.Join(err, os.RemoveAll(writer.Dir))
-	}
-
 	writer.indexWriter = NewIndexWriter(writer.lss)
 	writer.opened = true
 	return nil
@@ -125,19 +133,18 @@ func (writer *blockWriter) isEmpty() bool {
 	return !writer.opened || writer.indexWriter.isEmpty()
 }
 
-func (writer *blockWriter) createWriters(maxBlockChunkSegmentSize int64) error {
-	chunkWriter, err := NewChunkWriter(writer.ChunkDir(), maxBlockChunkSegmentSize)
+func (writer *blockWriter) createWriters() error {
+	chunkWriter, err := NewChunkWriter(writer.ChunkDir(), writer.maxBlockChunkSegmentSize)
 	if err != nil {
 		return fmt.Errorf("failed to create chunk writer: %w", err)
 	}
+	writer.chunkWriter = chunkWriter
 
 	indexFileWriter, err := NewFileWriter(writer.IndexFilename())
 	if err != nil {
-		_ = chunkWriter.Close()
 		return fmt.Errorf("failed to create index file writer: %w", err)
 	}
 
-	writer.chunkWriter = chunkWriter
 	writer.indexFileWriter = indexFileWriter
 	return nil
 }
@@ -173,6 +180,10 @@ func (writer *blockWriter) recodeAndWriteChunksBatch() error {
 }
 
 func (writer *blockWriter) writeChunk(chunk Chunk) (ChunkMetadata, error) {
+	if maxT := chunk.MaxT(); maxT == math.MaxInt64 {
+		return ChunkMetadata{}, fmt.Errorf("sample timestamp %d has no representable exclusive block end", maxT)
+	}
+
 	if err := writer.open(); err != nil {
 		return ChunkMetadata{}, err
 	}
@@ -224,12 +235,6 @@ func (writer *blockWriter) moveTmpDirToDir() error {
 }
 
 type blockWriters []blockWriter
-
-// append appends a writer to the block writers.
-
-func (bw *blockWriters) append(writer blockWriter) {
-	*bw = append(*bw, writer)
-}
 
 // Close closes the block writers.
 func (bw *blockWriters) Close() (err error) {
@@ -342,15 +347,20 @@ func adjustBlockMetaTimeRange(blockMeta *tsdb.BlockMeta, mint, maxt int64) {
 	}
 }
 
+// createTmpDir creates dir exclusively. The caller owns it only on success.
 func createTmpDir(dir string) error {
-	if err := os.RemoveAll(dir); err != nil {
-		return err
+	if err := os.MkdirAll( // #nosec G301 // this is meant to be that way
+		filepath.Dir(dir),
+		tmpForCreationBlockDirPerm,
+	); err != nil {
+		return fmt.Errorf("create parent directory for %q: %w", dir, err)
 	}
 
-	return os.MkdirAll( //nolint:gosec // need this permissions
-		dir,
-		0o777, //revive:disable-line:add-constant // file permissions simple readable as octa-number
-	)
+	if err := os.Mkdir(dir, tmpForCreationBlockDirPerm); err != nil { // #nosec G301 // this is meant to be that way
+		return fmt.Errorf("create temporary directory %q: %w", dir, err)
+	}
+
+	return nil
 }
 
 func syncDir(dir string) error {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 
 #include "bare_bones/compiler.h"
 #include "bare_bones/vector.h"
@@ -14,8 +15,14 @@ namespace head {
 template <class DataStorage>
 [[nodiscard]] BareBones::Vector<int64_t> get_non_empty_quants(const DataStorage& storage, int64_t quant_duration) {
   const auto quant_start = [quant_duration](int64_t timestamp) PROMPP(lambda_inline) {
-    const auto quant = timestamp / quant_duration - (timestamp % quant_duration < 0 ? 1 : 0);
-    return quant * quant_duration;
+    const auto remainder = timestamp % quant_duration;
+    if (remainder >= 0) {
+      return timestamp - remainder;
+    }
+
+    const auto distance = quant_duration + remainder;
+    constexpr auto min_time = std::numeric_limits<int64_t>::min();
+    return timestamp < min_time + distance ? min_time : timestamp - distance;
   };
 
   BareBones::Vector<int64_t> quants;
