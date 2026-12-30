@@ -148,15 +148,23 @@ func (ls Labels) BytesWithLabels(buf []byte, names ...string) []byte {
 // BytesWithoutLabels is just as Bytes(), but only for labels not matching names.
 // 'names' have to be sorted in ascending order.
 func (ls Labels) BytesWithoutLabels(buf []byte, names ...string) []byte {
+	if len(names) == 0 {
+		return ls.Bytes(buf)
+	}
+
 	b := buf[:0]
 	j := 0
 	for pos := 0; pos < len(ls.data); {
 		lName, newPos := decodeString(ls.data, pos)
-		_, newPos = decodeString(ls.data, newPos)
 		for j < len(names) && names[j] < lName {
 			j++
 		}
-		if j == len(names) || lName != names[j] {
+		if j == len(names) {
+			return append(b, ls.data[pos:]...)
+		}
+
+		_, newPos = decodeString(ls.data, newPos)
+		if lName != names[j] {
 			b = append(b, ls.data[pos:newPos]...)
 		}
 		pos = newPos
