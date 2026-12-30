@@ -138,6 +138,8 @@ func (w *Writer[TShard]) Write(sd TShard, numberOfShards uint16) (writtenBlocks 
 }
 
 // createWriters creates writers for the shard.
+//
+//revive:disable-next-line:function-length // this is a complex algorithm.
 func (w *Writer[TShard]) createWriters(sd TShard, numberOfShards uint16) blockWriters {
 	var writers blockWriters
 
@@ -174,7 +176,15 @@ func (w *Writer[TShard]) createWriters(sd TShard, numberOfShards uint16) blockWr
 			continue
 		}
 
-		writers.append(w.createWriter(w.dataDir, sd, sd.LSS().Target(), minT, maxT, cppbridge.NoDownsampling, tLabels))
+		writers = append(writers, w.createWriter(
+			w.dataDir,
+			sd,
+			sd.LSS().Target(),
+			minT,
+			maxT,
+			cppbridge.NoDownsampling,
+			tLabels,
+		))
 	}
 
 	if len(skippedFutureQuants) > 0 {

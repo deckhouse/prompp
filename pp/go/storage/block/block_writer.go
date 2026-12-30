@@ -107,7 +107,7 @@ func (writer *blockWriter) open() (err error) {
 
 	uid := ulid.MustNew(ulid.Now(), rand.Reader)
 	writer.Dir = filepath.Join(writer.dataDir, uid.String()) + tmpForCreationBlockDirSuffix
-	if err := createTmpDir(writer.Dir); err != nil {
+	if err = createTmpDir(writer.Dir); err != nil {
 		return err
 	}
 
@@ -235,12 +235,6 @@ func (writer *blockWriter) moveTmpDirToDir() error {
 }
 
 type blockWriters []blockWriter
-
-// append appends a writer to the block writers.
-
-func (bw *blockWriters) append(writer blockWriter) {
-	*bw = append(*bw, writer)
-}
 
 // Close closes the block writers.
 func (bw *blockWriters) Close() (err error) {
