@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <csignal>
 #include <random>
 
 #include <gtest/gtest.h>
@@ -195,6 +196,123 @@ class CompactBitSequenceFixture : public testing::Test {
  protected:
   CompactBitSequence<kAllocationSizesTable> stream_;
 };
+
+static_assert(sizeof(CompactBitSequence<kAllocationSizesTable>) == sizeof(void*) + sizeof(uint32_t) + sizeof(uint8_t));
+
+TEST_F(CompactBitSequenceFixture, LastAllocationAccommodatesFullWidthWrite) {
+  // Arrange
+  constexpr auto kDataBits = kAllocationSizesTable.back().bits - decltype(stream_)::reserved_size_in_bits();
+  stream_.push_back_single_zero_bit(kDataBits);
+
+  // Act
+  stream_.push_back_u64(42);
+
+  // Assert
+  EXPECT_EQ(kAllocationSizesTable.size() - 1, stream_.allocation_size_index());
+  auto reader = stream_.reader();
+  reader.ff(kDataBits);
+  EXPECT_EQ(42U, reader.consume_u64());
+}
+
+TEST_F(CompactBitSequenceFixture, RejectsWritePastLastAllocation) {
+  // Arrange
+  stream_.push_back_single_zero_bit(kAllocationSizesTable.back().bits - decltype(stream_)::reserved_size_in_bits());
+  stream_.push_back_single_one_bit();
+
+  // Act & Assert
+  EXPECT_EXIT(stream_.push_back_single_one_bit(), testing::KilledBySignal(SIGABRT), "");
+}
+
+TEST_F(CompactBitSequenceFixture, RejectsBulkWritePastLastAllocation) {
+  // Arrange
+  constexpr auto kDataBits = kAllocationSizesTable.back().bits - decltype(stream_)::reserved_size_in_bits();
+
+  // Act & Assert
+  EXPECT_EXIT(stream_.push_back_single_zero_bit(kDataBits + 1), testing::KilledBySignal(SIGABRT), "");
+}
+
+struct ExactReallocator : BareBones::DefaultReallocator {
+  static size_t allocation_size(size_t size) noexcept { return size; }
+};
+
+struct RoundedReallocator : BareBones::DefaultReallocator {
+  static size_t allocation_size(size_t size) noexcept { return (size + 2047) / 2048 * 2048; }
+};
+
+template <size_t kSize>
+struct InvalidReallocator : BareBones::DefaultReallocator {
+  static size_t allocation_size(size_t) noexcept { return kSize; }
+};
+
+constexpr auto kGrowthTable = prepare_allocation_sizes_table(std::array{AllocationSize{0}, AllocationSize{8192}});
+
+template <class Reallocator>
+using GrowingStream = CompactBitSequence<kGrowthTable, Reallocator, 1024>;
+
+constexpr auto kLastDataBits = kGrowthTable.back().bits - GrowingStream<ExactReallocator>::reserved_size_in_bits();
+
+TEST(CompactBitSequenceGrowth, RejectsOverflowBeforeAllocation) {
+  // Arrange
+  GrowingStream<ExactReallocator> stream;
+  stream.push_back_single_one_bit();
+
+  // Act & Assert
+  EXPECT_EXIT(stream.push_back_single_zero_bit(std::numeric_limits<uint32_t>::max()), testing::KilledBySignal(SIGABRT), "");
+}
+
+TEST(CompactBitSequenceGrowth, RejectsInvalidAllocatorSizes) {
+  // Arrange
+  GrowingStream<InvalidReallocator<8192>> too_small;
+  GrowingStream<InvalidReallocator<std::numeric_limits<size_t>::max()>> too_large;
+
+  // Act & Assert
+  EXPECT_EXIT(too_small.push_back_single_zero_bit(kLastDataBits + 1), testing::KilledBySignal(SIGABRT), "");
+  EXPECT_EXIT(too_large.push_back_single_zero_bit(kLastDataBits + 1), testing::KilledBySignal(SIGABRT), "");
+}
+
+TEST(CompactBitSequenceGrowth, GrowsByOneKiBOrFullRequestIncludingHeader) {
+  // Arrange
+  GrowingStream<ExactReallocator> stream;
+  stream.push_back_single_zero_bit(kLastDataBits);
+
+  // Act
+  stream.push_back_single_zero_bit(1);
+  const auto first_size = stream.allocated_memory();
+  stream.push_back_single_zero_bit(BareBones::Bit::to_bits(3072U));
+
+  // Assert
+  EXPECT_EQ(9U * 1024, first_size);
+  EXPECT_EQ(11U * 1024 + 1, stream.allocated_memory());
+}
+
+TEST(CompactBitSequenceGrowth, PreservesDataAcrossAllocatorClasses) {
+  // Arrange
+  GrowingStream<RoundedReallocator> stream;
+  stream.push_back_u64(123);
+  stream.push_back_single_zero_bit(kLastDataBits - 64);
+  ASSERT_EQ(8192U, stream.allocated_memory());
+
+  // Act
+  stream.push_back_u64(456);
+  stream.push_back_single_one_bit();
+  const auto first_size = stream.allocated_memory();
+  stream.push_back_single_zero_bit(BareBones::Bit::to_bits(2048U) - 65);
+  const auto filled_size = stream.allocated_memory();
+  stream.push_back_single_zero_bit(1);
+  stream.push_back_u64(789);
+
+  // Assert
+  EXPECT_EQ(10240U, first_size);
+  EXPECT_EQ(first_size, filled_size);
+  EXPECT_EQ(12288U, stream.allocated_memory());
+  auto reader = stream.reader();
+  EXPECT_EQ(123U, reader.consume_u64());
+  reader.ff(kLastDataBits - 64);
+  EXPECT_EQ(456U, reader.consume_u64());
+  EXPECT_EQ(1U, reader.consume_bits_u32(1));
+  reader.ff(BareBones::Bit::to_bits(2048U) - 64);
+  EXPECT_EQ(789U, reader.consume_u64());
+}
 
 TEST_F(CompactBitSequenceFixture, CopyConstructor) {
   // Arrange

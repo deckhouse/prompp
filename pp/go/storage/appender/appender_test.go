@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
+	"github.com/prometheus/prometheus/pp/go/logger"
 	"github.com/prometheus/prometheus/pp/go/model"
 	"github.com/prometheus/prometheus/pp/go/storage"
 	"github.com/prometheus/prometheus/pp/go/storage/appender"
@@ -292,6 +293,62 @@ func protobufSeries(name string, timestamps ...int64) prompb.TimeSeries {
 		Labels:  []prompb.Label{{Name: "__name__", Value: name}},
 		Samples: samples,
 	}
+}
+
+func (s *AppenderSuite) TestOutOfOrderBufferGrowthWarning() {
+	// Arrange
+	const highTimestamp = 100_000
+
+	state := cppbridge.NewTransitionStateV2()
+	var warnings int
+	originalWarnf := logger.Warnf
+	logger.Warnf = func(string, ...any) { warnings++ }
+	s.T().Cleanup(func() { logger.Warnf = originalWarnf })
+
+	appendSeries := func(series ...prompb.TimeSeries) {
+		var count uint32
+		for _, ts := range series {
+			count += uint32(len(ts.Samples))
+		}
+
+		stats, err := s.appender.Append(s.T().Context(), s.newProtobufIncomingData(series), state, false)
+		s.Require().NoError(err)
+		s.Require().Equal(count, stats.SamplesAdded)
+	}
+	lateSeries := func(name string, first, end int) prompb.TimeSeries {
+		series := protobufSeries(name)
+		series.Samples = make([]prompb.Sample, 0, end-first)
+
+		for i := first; i < end; i++ {
+			// Different high and low bits force a wide XOR in the value encoder.
+			value := 1.0
+			if i%2 == 0 {
+				value = math.Float64frombits(0xc000000000000001)
+			}
+
+			series.Samples = append(series.Samples, prompb.Sample{Timestamp: int64(i), Value: value})
+		}
+
+		return series
+	}
+	appendSeries(protobufSeries(shard0Series, highTimestamp), protobufSeries(shard1Series, highTimestamp))
+
+	// Act and assert: one warning even if buffers on both shards cross the threshold in the same batch.
+	appendSeries(lateSeries(shard0Series, 1, 801), lateSeries(shard1Series, 1, 801))
+	s.Zero(warnings)
+	appendSeries(lateSeries(shard0Series, 801, 1301), lateSeries(shard1Series, 801, 1301))
+	s.Equal(1, warnings)
+
+	// Neither writing within the current capacity nor growing an already extended buffer emits another warning.
+	appendSeries(lateSeries(shard0Series, 1301, 1302))
+	s.Equal(1, warnings)
+	appendSeries(lateSeries(shard0Series, 1302, 2201))
+	s.Equal(1, warnings)
+
+	s.Require().NoError(services.MergeOutOfOrderChunksWithHead(s.head))
+
+	appendSeries(lateSeries(shard0Series, 2201, 3501))
+	s.Equal(2, warnings)
 }
 
 func (s *AppenderSuite) TestTransitionKnownSeriesWithSeveralSamplesBeforeNewSeries() {

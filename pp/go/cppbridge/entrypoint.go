@@ -2769,11 +2769,18 @@ func seriesDataEncoderEncode(dataStorage uintptr, seriesID uint32, timestamp int
 	)
 }
 
-func seriesDataEncoderEncodeInnerSeriesSlice(dataStorage uintptr, innerSeriesSlice []InnerSeries) {
+// seriesDataEncoderEncodeInnerSeriesSlice encodes relabeled samples into the native data storage.
+// It reports whether any out-of-order sample buffer grew past 8 KiB for the first time.
+func seriesDataEncoderEncodeInnerSeriesSlice(dataStorage uintptr, innerSeriesSlice []InnerSeries) bool {
 	args := struct {
 		dataStorage      uintptr
 		innerSeriesSlice []InnerSeries
-	}{dataStorage, innerSeriesSlice}
+		crossedThreshold bool
+	}{
+		dataStorage:      dataStorage,
+		innerSeriesSlice: innerSeriesSlice,
+	}
+
 	start := time.Now()
 	testGC()
 	fastcgo.UnsafeCall1(
@@ -2782,6 +2789,8 @@ func seriesDataEncoderEncodeInnerSeriesSlice(dataStorage uintptr, innerSeriesSli
 	)
 	headDataStorageEncodeInnerSeriesSliceSum.Add(float64(time.Since(start).Nanoseconds()))
 	headDataStorageEncodeInnerSeriesSliceCount.Inc()
+
+	return args.crossedThreshold
 }
 
 func seriesDataEncoderMergeOutOfOrderChunks(dataStorage uintptr) {

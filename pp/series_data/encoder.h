@@ -22,6 +22,7 @@ class Encoder {
   explicit Encoder(DataStorage& storage) : storage_(storage) {}
 
   DataStorage& storage() noexcept { return storage_; }
+  [[nodiscard]] bool crossed_out_of_order_buffer_threshold() const noexcept { return crossed_out_of_order_buffer_threshold_; }
 
   PROMPP(inline) void encode(uint32_t ls_id, int64_t timestamp, double value) {
     if (storage_.open_chunks.size() <= ls_id) [[unlikely]] {
@@ -39,6 +40,7 @@ class Encoder {
 
  private:
   DataStorage& storage_;
+  bool crossed_out_of_order_buffer_threshold_{};
 
   void encode_impl(uint32_t ls_id, int64_t timestamp, double value, chunk::DataChunk& chunk) {
     if (should_skip_stalenan(value, chunk)) [[unlikely]] {
@@ -80,7 +82,7 @@ class Encoder {
     return false;
   }
 
-  PROMPP(inline) void handle_outdated_sample(uint32_t ls_id, int64_t timestamp, double value, int64_t last_timestamp) const {
+  PROMPP(inline) void handle_outdated_sample(uint32_t ls_id, int64_t timestamp, double value, int64_t last_timestamp) {
     if (BareBones::Encoding::Gorilla::isstalenan(value)) [[unlikely]] {
       return;
     }
@@ -88,7 +90,10 @@ class Encoder {
       storage_.metrics->outdated_samples().inc();
 
       if (const auto it = storage_.outdated_chunks.try_emplace(ls_id, timestamp, value); !it.second) {
-        it.first->second.encode(timestamp, value);
+        auto& chunk = it.first->second;
+        const auto was_extended = chunk.stream().has_extended_capacity();
+        chunk.encode(timestamp, value);
+        crossed_out_of_order_buffer_threshold_ |= !was_extended && chunk.stream().has_extended_capacity();
       } else {
         storage_.metrics->outdated_chunks().inc();
       }

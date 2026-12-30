@@ -77,9 +77,9 @@ func NewShard(
 	}
 }
 
-// AppendInnerSeriesSlice add InnerSeries to [DataStorage].
-func (s *Shard) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) {
-	s.dataStorage.AppendInnerSeriesSlice(innerSeriesSlice)
+// AppendInnerSeriesSlice reports whether a late sample buffer first crossed the allocation threshold.
+func (s *Shard) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool {
+	return s.dataStorage.AppendInnerSeriesSlice(innerSeriesSlice)
 }
 
 // Close closes the wal segmentWriter.

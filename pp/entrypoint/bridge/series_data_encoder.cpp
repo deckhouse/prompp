@@ -26,15 +26,16 @@ extern "C" void prompp_series_data_encoder_encode_inner_series_slice(void* args)
   struct Arguments {
     entrypoint::types::DataStoragePtr data_storage;
     PromPP::Primitives::Go::SliceView<PromPP::Prometheus::Relabel::InnerSeries> inner_series_slice;
+    bool crossed_threshold;
   };
 
-  auto* in = static_cast<Arguments*>(args);
-  std::visit(
-      [in](auto& storage) {
+  auto* inout = static_cast<Arguments*>(args);
+  inout->crossed_threshold = std::visit(
+      [inout](auto& storage) {
         [[maybe_unused]] const auto arena_guard = storage.thread_arena_guard();
         series_data::Encoder encoder{storage};
 
-        std::ranges::for_each(in->inner_series_slice, [&](const PromPP::Prometheus::Relabel::InnerSeries& inner_series) {
+        std::ranges::for_each(inout->inner_series_slice, [&](const PromPP::Prometheus::Relabel::InnerSeries& inner_series) {
           if (inner_series.size() == 0) {
             return;
           }
@@ -43,8 +44,9 @@ extern "C" void prompp_series_data_encoder_encode_inner_series_slice(void* args)
             encoder.encode(inner_serie.ls_id, inner_serie.sample.timestamp(), inner_serie.sample.value());
           });
         });
+        return encoder.crossed_out_of_order_buffer_threshold();
       },
-      *in->data_storage);
+      *inout->data_storage);
 }
 
 extern "C" void prompp_series_data_encoder_merge_out_of_order_chunks(void* args) {

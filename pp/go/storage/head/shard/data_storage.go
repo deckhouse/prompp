@@ -31,11 +31,13 @@ func (ds *DataStorage) AllocatedMemory() uint64 {
 	return am
 }
 
-// AppendInnerSeriesSlice add InnerSeries to storage.
-func (ds *DataStorage) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) {
+// AppendInnerSeriesSlice reports whether a late sample buffer first crossed the allocation threshold.
+func (ds *DataStorage) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool {
 	ds.locker.Lock()
-	ds.dataStorage.EncodeInnerSeriesSlice(innerSeriesSlice)
+	crossedThreshold := ds.dataStorage.EncodeInnerSeriesSlice(innerSeriesSlice)
 	ds.locker.Unlock()
+
+	return crossedThreshold
 }
 
 // DecodeSegment decode segment data from decoder [cppbridge.HeadWalDecoder]

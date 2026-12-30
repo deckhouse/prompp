@@ -45,8 +45,8 @@ type Task interface {
 
 // Shard the minimum required head [Shard] implementation.
 type Shard interface {
-	// AppendInnerSeriesSlice add InnerSeries to [DataStorage].
-	AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries)
+	// AppendInnerSeriesSlice reports whether a late sample buffer first crossed the allocation threshold.
+	AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool
 
 	// LSSWithLock calls fn on raws [cppbridge.LabelSetStorage] with write lock.
 	LSSWithLock(fn func(target, input *cppbridge.LabelSetStorage) error) error
@@ -132,7 +132,7 @@ type Appender[
 	stats          Stats
 }
 
-// New init new [Appender].
+// New creates an [Appender] for the head.
 // commitAndFlush commits the WALs of the shards selected by mask indexed by shard ID, all shards if mask is nil.
 func New[
 	TTask Task,
@@ -467,12 +467,17 @@ func (a *Appender[TTask, TShard, TGShard, THead]) appendInnerSeriesAndWriteToWal
 	slots stagestats.ShardSlots,
 	shardsToCommit []bool,
 ) (bool, error) {
+	var crossedOutOfOrderBufferThreshold atomic.Bool
+
 	tAppend := a.head.CreateTask(
 		dsAppendInnerSeries,
 		func(shard TGShard) error {
 			shardID := shard.ShardID()
 			start := slots.Start()
-			shard.AppendInnerSeriesSlice(shardedInnerSeries.DataByShard(shardID))
+			if shard.AppendInnerSeriesSlice(shardedInnerSeries.DataByShard(shardID)) {
+				crossedOutOfOrderBufferThreshold.Store(true)
+			}
+
 			slots.Since(shardID, slotDataStorageAppend, start)
 
 			return nil
@@ -512,6 +517,10 @@ func (a *Appender[TTask, TShard, TGShard, THead]) appendInnerSeriesAndWriteToWal
 
 	err := tAppend.Wait()
 	err = errors.Join(err, tWalWrite.Wait())
+
+	if crossedOutOfOrderBufferThreshold.Load() {
+		logger.Warnf("out-of-order sample buffer grew past 8 KiB")
+	}
 
 	return commitAll.Load(), err
 }

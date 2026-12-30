@@ -53,6 +53,93 @@ class OutdatedChunkMergerTrait {
   PROMPP(inline) void encode_outdated(std::initializer_list<EncodeSample> samples) { encode(samples); }
 };
 
+class OutdatedBufferGrowthFixture : public OutdatedChunkMergerTrait<series_data::kSamplesPerChunkDefault>, public testing::Test {
+ protected:
+  static double value(int64_t timestamp) {
+    // Alternate the sign and the lowest mantissa bit so every XOR spans 64 bits.
+    return timestamp % 2 == 0 ? 1.0 : -0x1.0000000000001p+0;
+  }
+
+  static void append(Encoder<DataStorage>& encoder, int64_t first, int64_t last) {
+    for (auto timestamp = first; timestamp >= last; --timestamp) {
+      encoder.encode(0, timestamp, value(timestamp));
+    }
+  }
+
+  static auto samples(int64_t first, int64_t last) {
+    return std::views::iota(first, last + 1) |
+           std::views::transform([](int64_t timestamp) { return Sample{.timestamp = timestamp, .value = value(timestamp)}; });
+  }
+
+  SampleList decode_series() const {
+    SampleList result;
+    Decoder::decode_series(storage_, 0, [&result](const Sample& sample) { result.emplace_back(sample); });
+    return result;
+  }
+};
+
+TEST_F(OutdatedBufferGrowthFixture, PreservesBothBatchesThroughMerge) {
+  // Arrange
+  encoder_.encode(0, 2049, value(2049));
+  append(encoder_, 2048, 1089);
+  ASSERT_EQ(8192U, storage_.outdated_chunks.at(0).allocated_memory());
+  ASSERT_FALSE(encoder_.crossed_out_of_order_buffer_threshold());
+
+  // Act
+  append(encoder_, 1088, 1025);
+  const auto first_size = storage_.outdated_chunks.at(0).allocated_memory();
+  Encoder<DataStorage> no_growth_batch{storage_};
+  append(no_growth_batch, 1024, 1024);
+  const auto unchanged_size = storage_.outdated_chunks.at(0).allocated_memory();
+  Encoder<DataStorage> second_batch{storage_};
+  append(second_batch, 1023, 1);
+  const auto& outdated = storage_.outdated_chunks.at(0);
+  const auto second_size = outdated.allocated_memory();
+  const auto decoded = Decoder::decode_outdated_chunk(outdated);
+  merger_.merge();
+
+  // Assert
+  EXPECT_GT(first_size, 8192U);
+  EXPECT_EQ(first_size, unchanged_size);
+  EXPECT_GT(second_size, first_size);
+  EXPECT_TRUE(encoder_.crossed_out_of_order_buffer_threshold());
+  EXPECT_FALSE(no_growth_batch.crossed_out_of_order_buffer_threshold());
+  EXPECT_FALSE(second_batch.crossed_out_of_order_buffer_threshold());
+  EXPECT_TRUE(std::ranges::equal(samples(1, 2048) | std::views::reverse, decoded));
+  EXPECT_TRUE(storage_.outdated_chunks.empty());
+  EXPECT_TRUE(std::ranges::equal(samples(1, 2049), decode_series()));
+}
+
+TEST_F(OutdatedBufferGrowthFixture, NewBufferCrossesThresholdAgainAfterMerge) {
+  // Arrange
+  encoder_.encode(0, 2049, value(2049));
+  append(encoder_, 2048, 1025);
+  ASSERT_TRUE(encoder_.crossed_out_of_order_buffer_threshold());
+  merger_.merge();
+
+  // Act
+  Encoder<DataStorage> next_batch{storage_};
+  append(next_batch, 1024, 1);
+
+  // Assert
+  EXPECT_TRUE(next_batch.crossed_out_of_order_buffer_threshold());
+}
+
+TEST_F(OutdatedBufferGrowthFixture, InOrderChunksDoNotCrossOutOfOrderBufferThreshold) {
+  // Arrange
+  const auto expected = samples(1, series_data::kSamplesPerChunkDefault + 1);
+
+  // Act
+  for (const auto& sample : expected) {
+    encoder_.encode(0, sample.timestamp, sample.value);
+  }
+
+  // Assert
+  EXPECT_FALSE(encoder_.crossed_out_of_order_buffer_threshold());
+  EXPECT_EQ(1U, storage_.chunks().finalized_chunk_count());
+  EXPECT_TRUE(std::ranges::equal(expected, decode_series()));
+}
+
 class OutdatedChunkMergerInOpenConstantChunkFixture : public OutdatedChunkMergerTrait<series_data::kSamplesPerChunkDefault>,
                                                       public testing::TestWithParam<double> {};
 

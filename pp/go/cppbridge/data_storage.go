@@ -88,10 +88,10 @@ func (ds *DataStorage) Encode(seriesID uint32, timestamp int64, value float64) {
 	runtime.KeepAlive(ds)
 }
 
-// EncodeInnerSeriesSlice encodes InnerSeries slice produced by relabeler into the data storage
-// and keeps the cached time interval in sync with the appended samples.
-func (ds *DataStorage) EncodeInnerSeriesSlice(innerSeriesSlice []InnerSeries) {
-	seriesDataEncoderEncodeInnerSeriesSlice(ds.dataStorage, innerSeriesSlice)
+// EncodeInnerSeriesSlice encodes relabeled samples and updates the cached time interval.
+// It reports whether at least one late sample buffer crossed from table capacity to extended capacity.
+func (ds *DataStorage) EncodeInnerSeriesSlice(innerSeriesSlice []InnerSeries) bool {
+	crossedThreshold := seriesDataEncoderEncodeInnerSeriesSlice(ds.dataStorage, innerSeriesSlice)
 	runtime.KeepAlive(ds)
 
 	appended := NewInvalidTimeInterval()
@@ -102,6 +102,8 @@ func (ds *DataStorage) EncodeInnerSeriesSlice(innerSeriesSlice []InnerSeries) {
 	}
 
 	ds.extendTimeInterval(appended)
+
+	return crossedThreshold
 }
 
 // MergeOutOfOrderChunks merges out of order chunks in the data storage.

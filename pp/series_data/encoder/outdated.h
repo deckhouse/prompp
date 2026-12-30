@@ -8,6 +8,8 @@ namespace series_data::encoder {
 template <BareBones::ReallocatorInterface Reallocator>
 class PROMPP(packed) OutdatedEncoder {
  public:
+  using Stream = BareBones::CompactBitSequence<kAllocationSizesTable, Reallocator, 1024>;
+
   PROMPP(inline) OutdatedEncoder(int64_t timestamp, double value) : count_{1} {
     timestamp_encoder_.encode(timestamp, stream_);
     values_encoder_.encode_first(value, stream_);
@@ -29,7 +31,7 @@ class PROMPP(packed) OutdatedEncoder {
   }
 
   [[nodiscard]] PROMPP(inline) size_t allocated_memory() const noexcept { return stream_.allocated_memory(); }
-  [[nodiscard]] PROMPP(inline) const CompactBitSequence<Reallocator>& stream() const noexcept { return stream_; }
+  [[nodiscard]] PROMPP(inline) const Stream& stream() const noexcept { return stream_; }
 
  private:
   using TimestampEncoder = BareBones::Encoding::Gorilla::ZigZagTimestampEncoder<>;
@@ -37,7 +39,7 @@ class PROMPP(packed) OutdatedEncoder {
 
   TimestampEncoder timestamp_encoder_;
   ValuesEncoder values_encoder_;
-  CompactBitSequence<Reallocator> stream_;
+  Stream stream_;
   uint32_t count_{};
 };
 
