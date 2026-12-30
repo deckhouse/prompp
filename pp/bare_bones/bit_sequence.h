@@ -183,9 +183,7 @@ class CompactBitSequenceBase {
     std::memcpy(memory_.get(), other.memory_.get(), other.stream_allocated_memory());
   }
   PROMPP(inline) CompactBitSequenceBase(CompactBitSequenceBase&& other) noexcept
-      : memory_(std::move(other.memory_)),
-        size_in_bits_(std::exchange(other.size_in_bits_, 0)),
-        allocation_(std::exchange(other.allocation_, {})) {}
+      : memory_(std::move(other.memory_)), size_in_bits_(std::exchange(other.size_in_bits_, 0)), allocation_(std::exchange(other.allocation_, {})) {}
 
   PROMPP(inline) CompactBitSequenceBase& operator=(const CompactBitSequenceBase& other) {
     if (this != &other) [[likely]] {
