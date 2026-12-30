@@ -309,27 +309,26 @@ func FromStrings(ss ...string) Labels {
 // The result will be 0 if a==b, <0 if a < b, and >0 if a > b.
 func Compare(a, b Labels) int {
 	// Find the first byte in the string where a and b differ.
-	shorter, longer := a.data, b.data
-	if len(b.data) < len(a.data) {
-		shorter, longer = b.data, a.data
-	}
+	commonLen := min(len(a.data), len(b.data))
+	left, right := a.data[:commonLen], b.data[:commonLen]
 	i := 0
+
 	// First, go 8 bytes at a time. A label set can start at any byte of a packed batch,
 	// so the loads can be unaligned; the supported platforms (amd64, arm64) allow that.
-	sp := unsafe.Pointer(unsafe.StringData(shorter))
-	lp := unsafe.Pointer(unsafe.StringData(longer))
-	for ; i < len(shorter)-8; i += 8 {
-		if *(*uint64)(unsafe.Add(sp, i)) != *(*uint64)(unsafe.Add(lp, i)) {
+	ap := unsafe.Pointer(unsafe.StringData(left))
+	bp := unsafe.Pointer(unsafe.StringData(right))
+	for end := commonLen - 8; i <= end; i += 8 {
+		if *(*uint64)(unsafe.Add(ap, i)) != *(*uint64)(unsafe.Add(bp, i)) {
 			break
 		}
 	}
 	// Now go 1 byte at a time.
-	for ; i < len(shorter); i++ {
-		if shorter[i] != longer[i] {
+	for ; i < commonLen; i++ {
+		if left[i] != right[i] {
 			break
 		}
 	}
-	if i == len(shorter) {
+	if i == commonLen {
 		// One Labels was a prefix of the other; the set with fewer labels compares lower.
 		return len(a.data) - len(b.data)
 	}
@@ -342,13 +341,18 @@ func Compare(a, b Labels) int {
 		i = nextI + size
 		size, nextI = decodeSize(a.data, i)
 	}
-	// Difference is inside this entry.
-	aStr, _ := decodeString(a.data, i)
-	bStr, _ := decodeString(b.data, i)
-	if aStr < bStr {
-		return -1
+	if firstCharDifferent >= nextI {
+		// If the length prefixes match, the first differing byte determines string order.
+		if left[firstCharDifferent] < right[firstCharDifferent] {
+			return -1
+		}
+
+		return 1
 	}
-	return +1
+
+	bStr, _ := decodeString(b.data, i)
+
+	return strings.Compare(a.data[nextI:nextI+size], bStr)
 }
 
 // CopyFrom copy labels from b on top of whatever was in ls previously, reusing memory or expanding if needed.
