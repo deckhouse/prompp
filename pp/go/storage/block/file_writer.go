@@ -2,6 +2,7 @@ package block
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,19 +51,25 @@ func NewFileWriter(fileName string) (*FileWriter, error) {
 	}, nil
 }
 
-// Close flush buffer to file and sync and closes file.
-func (w *FileWriter) Close() error {
+// Close flushes buffered data, syncs the file, and closes it even if either operation fails.
+func (w *FileWriter) Close() (err error) {
+	defer func() {
+		if closeErr := w.file.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close index file: %w", closeErr))
+		}
+	}()
+
 	if w.writeBuffer != nil {
-		if err := w.writeBuffer.Flush(); err != nil {
-			return fmt.Errorf("failed to flush write buffer: %w", err)
+		if flushErr := w.writeBuffer.Flush(); flushErr != nil {
+			return fmt.Errorf("flush index buffer: %w", flushErr)
 		}
 	}
 
-	if err := w.file.Sync(); err != nil {
-		return fmt.Errorf("failed to sync index file: %w", err)
+	if syncErr := w.file.Sync(); syncErr != nil {
+		return fmt.Errorf("sync index file: %w", syncErr)
 	}
 
-	return w.file.Close()
+	return nil
 }
 
 // Write writes the contents of p into the buffer.
