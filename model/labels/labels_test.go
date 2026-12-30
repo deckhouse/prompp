@@ -815,6 +815,55 @@ func TestBuilder(t *testing.T) {
 	})
 }
 
+func TestBuilderPackedTail(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	longValue := strings.Repeat("x", 128)
+	base := FromStrings("b", "keep", "d", "", "e", "old", "z", longValue)
+	tests := []struct {
+		name   string
+		delete string
+		set    Label
+		want   Labels
+	}{
+		{
+			name: "insert before stored empty value",
+			set:  Label{Name: "a", Value: "new"},
+			want: FromStrings("a", "new", "b", "keep", "e", "old", "z", longValue),
+		},
+		{
+			name: "replace after stored empty value",
+			set:  Label{Name: "e", Value: "new"},
+			want: FromStrings("b", "keep", "e", "new", "z", longValue),
+		},
+		{
+			name:   "restore a deleted base label",
+			delete: "b",
+			set:    Label{Name: "b", Value: "restored"},
+			want:   FromStrings("b", "restored", "e", "old", "z", longValue),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Arrange
+			builder := NewBuilder(base)
+			if tt.delete != "" {
+				builder.Del(tt.delete)
+			}
+
+			builder.Set(tt.set.Name, tt.set.Value)
+
+			// Act
+			got := builder.Labels()
+
+			// Assert
+			require.Equal(t, tt.want.Bytes(nil), got.Bytes(nil))
+		})
+	}
+}
+
 func TestScratchBuilder(t *testing.T) {
 	for i, tcase := range []struct {
 		add  []Label
