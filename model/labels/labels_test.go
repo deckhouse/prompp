@@ -699,6 +699,52 @@ func TestLabels_BytesWithoutLabels(t *testing.T) {
 	require.Equal(t, FromStrings("aaa", "111").Bytes(nil), FromStrings(MetricName, "333", "aaa", "111", "bbb", "222").BytesWithoutLabels(nil, MetricName, "bbb"))
 }
 
+func TestLabels_BytesWithoutLabelsTail(t *testing.T) {
+	t.Parallel()
+
+	// Arrange
+	longValue := strings.Repeat("x", 128)
+	base := FromStrings(MetricName, "up", "instance", "host-a", "job", "api", "zone", longValue)
+	tests := []struct {
+		name    string
+		exclude []string
+		want    Labels
+	}{
+		{
+			name: "no exclusions",
+			want: base,
+		},
+		{
+			name:    "remaining labels after excluding the first",
+			exclude: []string{MetricName},
+			want:    FromStrings("instance", "host-a", "job", "api", "zone", longValue),
+		},
+		{
+			name:    "preserved prefix and tail around an exclusion",
+			exclude: []string{"job"},
+			want:    FromStrings(MetricName, "up", "instance", "host-a", "zone", longValue),
+		},
+		{
+			name:    "exhausted exclusions that did not match",
+			exclude: []string{"host", "missing"},
+			want:    base,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Arrange
+			buf := base.Bytes(nil)
+
+			// Act
+			got := base.BytesWithoutLabels(buf, tt.exclude...)
+
+			// Assert
+			require.Equal(t, tt.want.Bytes(nil), got)
+		})
+	}
+}
+
 func TestBuilder(t *testing.T) {
 	reuseBuilder := NewBuilderWithSymbolTable(NewSymbolTable())
 	for i, tcase := range []struct {
