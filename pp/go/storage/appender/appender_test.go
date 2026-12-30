@@ -74,7 +74,12 @@ func (s *AppenderSuite) SetupTest() {
 
 	s.walCommitCount = 0
 	s.walCommitMasks = nil
-	s.appender = appender.New(s.head, s.commitAndFlush, appender.Stats{})
+	s.appender = appender.New(
+		s.head,
+		s.commitAndFlush,
+		appender.Stats{},
+		nil,
+	)
 }
 
 func (s *AppenderSuite) commitAndFlush(h *storage.Head, mask []bool) error {
@@ -292,6 +297,62 @@ func protobufSeries(name string, timestamps ...int64) prompb.TimeSeries {
 		Labels:  []prompb.Label{{Name: "__name__", Value: name}},
 		Samples: samples,
 	}
+}
+
+func (s *AppenderSuite) TestOutOfOrderMergeRequestedOnBufferGrowth() {
+	// Arrange
+	const highTimestamp = 100_000
+
+	state := cppbridge.NewTransitionStateV2()
+	requests := 0
+	a := appender.New(
+		s.head,
+		s.commitAndFlush,
+		appender.Stats{},
+		func() { requests++ },
+	)
+	appendSeries := func(series prompb.TimeSeries) {
+		stats, err := a.Append(s.T().Context(), s.newProtobufIncomingData([]prompb.TimeSeries{series}), state, false)
+		s.Require().NoError(err)
+		s.Require().Equal(uint32(len(series.Samples)), stats.SamplesAdded)
+	}
+	appendLate := func(first, end int) {
+		series := protobufSeries(shard0Series)
+		series.Samples = make([]prompb.Sample, 0, end-first)
+
+		for i := first; i < end; i++ {
+			// Different high and low bits force a wide XOR in the value encoder.
+			value := 1.0
+			if i%2 == 0 {
+				value = math.Float64frombits(0xc000000000000001)
+			}
+
+			series.Samples = append(series.Samples, prompb.Sample{Timestamp: int64(i), Value: value})
+		}
+
+		appendSeries(series)
+	}
+	appendSeries(protobufSeries(shard0Series, highTimestamp))
+
+	// Act and assert: both sides of the threshold, then repeat growth before and after a merge.
+	appendLate(1, 801)
+	s.Zero(requests)
+	appendLate(801, 1301)
+	s.Equal(1, requests)
+	appendLate(1301, 1302)
+	s.Equal(1, requests)
+	appendLate(1302, 2201)
+	s.Equal(2, requests)
+
+	s.Require().NoError(services.MergeOutOfOrderChunksWithHead(s.head))
+
+	appendLate(2201, 3501)
+	s.Equal(3, requests)
+
+	// A buffer can grow even when the caller provides no merge callback.
+	s.Require().NoError(services.MergeOutOfOrderChunksWithHead(s.head))
+	a = s.appender
+	appendLate(3501, 4801)
 }
 
 func (s *AppenderSuite) TestTransitionKnownSeriesWithSeveralSamplesBeforeNewSeries() {
@@ -636,7 +697,12 @@ func (s *AppenderSuite) TestLimitExhaustedWalV1CommitsAllShards() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
+	_, err := appender.New(
+		h,
+		s.commitAndFlush,
+		appender.Stats{},
+		nil,
+	).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, seriesWithSamples(shard0Series, int64(maxSegmentSize))),
 		state,
@@ -656,7 +722,12 @@ func (s *AppenderSuite) TestLimitExhaustedWalV2CommitsOnlyExhaustedShard() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
+	_, err := appender.New(
+		h,
+		s.commitAndFlush,
+		appender.Stats{},
+		nil,
+	).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, seriesWithSamples(shard0Series, int64(maxSegmentSize))),
 		state,
@@ -676,7 +747,12 @@ func (s *AppenderSuite) TestLimitExhaustedWalV2CommitsEveryExhaustedShard() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
+	_, err := appender.New(
+		h,
+		s.commitAndFlush,
+		appender.Stats{},
+		nil,
+	).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, append(
 			seriesWithSamples(shard0Series, int64(maxSegmentSize)),
@@ -699,7 +775,12 @@ func (s *AppenderSuite) TestLimitNotExhaustedWalV2DoesNotCommit() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
+	_, err := appender.New(
+		h,
+		s.commitAndFlush,
+		appender.Stats{},
+		nil,
+	).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, seriesWithSamples(shard0Series, int64(maxSegmentSize)-1)),
 		state,
@@ -719,7 +800,12 @@ func (s *AppenderSuite) TestCommitToWalWalV2CommitsAllShards() {
 	state := s.createState([]*cppbridge.RelabelConfig{})
 
 	// Act
-	_, err := appender.New(h, s.commitAndFlush, appender.Stats{}).Append(
+	_, err := appender.New(
+		h,
+		s.commitAndFlush,
+		appender.Stats{},
+		nil,
+	).Append(
 		s.T().Context(),
 		storagetest.NewIncomingData(s.Require().NoError, seriesWithSamples(shard0Series, 1)),
 		state,

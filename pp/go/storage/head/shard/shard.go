@@ -77,9 +77,9 @@ func NewShard(
 	}
 }
 
-// AppendInnerSeriesSlice add InnerSeries to [DataStorage].
-func (s *Shard) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) {
-	s.dataStorage.AppendInnerSeriesSlice(innerSeriesSlice)
+// AppendInnerSeriesSlice stores relabeled samples and reports whether they triggered a merge request.
+func (s *Shard) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool {
+	return s.dataStorage.AppendInnerSeriesSlice(innerSeriesSlice)
 }
 
 // Close closes the wal segmentWriter.

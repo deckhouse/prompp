@@ -45,8 +45,8 @@ type Task interface {
 
 // Shard the minimum required head [Shard] implementation.
 type Shard interface {
-	// AppendInnerSeriesSlice add InnerSeries to [DataStorage].
-	AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries)
+	// AppendInnerSeriesSlice stores relabeled samples and reports whether they triggered a merge request.
+	AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool
 
 	// LSSWithLock calls fn on raws [cppbridge.LabelSetStorage] with write lock.
 	LSSWithLock(fn func(target, input *cppbridge.LabelSetStorage) error) error
@@ -126,14 +126,16 @@ type Appender[
 	TGShard GoroutineShard,
 	THead Head[TTask, TShard, TGShard],
 ] struct {
-	head           THead
-	poolProvider   *poolprovider.HeadPool[TGShard]
-	commitAndFlush func(h THead, mask []bool) error
-	stats          Stats
+	head                   THead
+	poolProvider           *poolprovider.HeadPool[TGShard]
+	commitAndFlush         func(h THead, mask []bool) error
+	stats                  Stats
+	requestOutOfOrderMerge func()
 }
 
-// New init new [Appender].
+// New creates an [Appender] for the head.
 // commitAndFlush commits the WALs of the shards selected by mask indexed by shard ID, all shards if mask is nil.
+// requestOutOfOrderMerge must be nonblocking; nil disables merge requests.
 func New[
 	TTask Task,
 	TShard Shard,
@@ -143,12 +145,18 @@ func New[
 	head THead,
 	commitAndFlush func(h THead, mask []bool) error,
 	stats Stats,
+	requestOutOfOrderMerge func(),
 ) Appender[TTask, TShard, TGShard, THead] {
+	if requestOutOfOrderMerge == nil {
+		requestOutOfOrderMerge = func() {}
+	}
+
 	return Appender[TTask, TShard, TGShard, THead]{
-		head:           head,
-		poolProvider:   head.PoolProvider(),
-		commitAndFlush: commitAndFlush,
-		stats:          stats,
+		head:                   head,
+		poolProvider:           head.PoolProvider(),
+		commitAndFlush:         commitAndFlush,
+		stats:                  stats,
+		requestOutOfOrderMerge: requestOutOfOrderMerge,
 	}
 }
 
@@ -467,12 +475,17 @@ func (a *Appender[TTask, TShard, TGShard, THead]) appendInnerSeriesAndWriteToWal
 	slots stagestats.ShardSlots,
 	shardsToCommit []bool,
 ) (bool, error) {
+	var needsMerge atomic.Bool
+
 	tAppend := a.head.CreateTask(
 		dsAppendInnerSeries,
 		func(shard TGShard) error {
 			shardID := shard.ShardID()
 			start := slots.Start()
-			shard.AppendInnerSeriesSlice(shardedInnerSeries.DataByShard(shardID))
+			if shard.AppendInnerSeriesSlice(shardedInnerSeries.DataByShard(shardID)) {
+				needsMerge.Store(true)
+			}
+
 			slots.Since(shardID, slotDataStorageAppend, start)
 
 			return nil
@@ -512,6 +525,10 @@ func (a *Appender[TTask, TShard, TGShard, THead]) appendInnerSeriesAndWriteToWal
 
 	err := tAppend.Wait()
 	err = errors.Join(err, tWalWrite.Wait())
+
+	if needsMerge.Load() {
+		a.requestOutOfOrderMerge()
+	}
 
 	return commitAll.Load(), err
 }

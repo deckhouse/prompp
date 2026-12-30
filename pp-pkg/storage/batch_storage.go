@@ -58,7 +58,12 @@ func (bs *BatchStorage) AppendTimeSeries(
 		return stats, err
 	}
 
-	stats, err = appender.New(bs.transactionHead, services.CFViaRangeByMask, appender.Stats{}).Append(
+	stats, err = appender.New(
+		bs.transactionHead,
+		services.CFViaRangeByMask,
+		appender.Stats{},
+		nil,
+	).Append(
 		ctx,
 		&appender.IncomingData{Hashdex: hx, Data: data},
 		state,

@@ -129,7 +129,12 @@ func benchmarkAppenderAppend(b *testing.B, metrics []byte, newStats func() appen
 	// 3. Create Appender and perform initial Append
 	ts := time.Now().UnixMilli()
 	state.SetDefTimestamp(ts)
-	_, err = appender.New(h, commitAndFlush, newStats()).Append(ctx, incomingData, state, false)
+	_, err = appender.New(
+		h,
+		commitAndFlush,
+		newStats(),
+		nil,
+	).Append(ctx, incomingData, state, false)
 	if err != nil {
 		b.Fatalf("initial append failed: %v", err)
 	}
@@ -141,7 +146,12 @@ func benchmarkAppenderAppend(b *testing.B, metrics []byte, newStats func() appen
 	for i := 0; i < b.N; i++ {
 		incomingData.Hashdex = hashdex
 		state.SetDefTimestamp(ts + int64(i+15000))
-		_, err = appender.New(h, commitAndFlush, newStats()).Append(ctx, incomingData, state, false)
+		_, err = appender.New(
+			h,
+			commitAndFlush,
+			newStats(),
+			nil,
+		).Append(ctx, incomingData, state, false)
 		if err != nil {
 			b.Fatalf("append failed: %v", err)
 		}

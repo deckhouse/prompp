@@ -77,7 +77,12 @@ type NoErrorFunc func(err error, msgAndArgs ...any)
 
 // MustAppendTimeSeries add time series to head.
 func MustAppendTimeSeries(ctx context.Context, noErrorFunc NoErrorFunc, head *storage.Head, timeSeries []TimeSeries) {
-	headAppender := appender.New(head, services.CFViaRangeByMask, appender.Stats{})
+	headAppender := appender.New(
+		head,
+		services.CFViaRangeByMask,
+		appender.Stats{},
+		nil,
+	)
 
 	statelessRelabeler, err := cppbridge.NewStatelessRelabeler([]*cppbridge.RelabelConfig{})
 	noErrorFunc(err)
@@ -148,7 +153,12 @@ func MustAppendTimeSeriesToLSSAndDataStorage(lss *shard.LSS, ds *shard.DataStora
 		*shard.Shard,
 		*shard.PerGoroutineShard,
 		*storage.TransactionHead,
-	](th, func(*storage.TransactionHead, []bool) error { return nil }, appender.Stats{})
+	](
+		th,
+		func(*storage.TransactionHead, []bool) error { return nil },
+		appender.Stats{},
+		nil,
+	)
 
 	if _, err = app.Append(
 		context.Background(),

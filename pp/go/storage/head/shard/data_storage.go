@@ -31,11 +31,13 @@ func (ds *DataStorage) AllocatedMemory() uint64 {
 	return am
 }
 
-// AppendInnerSeriesSlice add InnerSeries to storage.
-func (ds *DataStorage) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) {
+// AppendInnerSeriesSlice stores relabeled samples and reports whether they triggered a merge request.
+func (ds *DataStorage) AppendInnerSeriesSlice(innerSeriesSlice []cppbridge.InnerSeries) bool {
 	ds.locker.Lock()
-	ds.dataStorage.EncodeInnerSeriesSlice(innerSeriesSlice)
+	needsMerge := ds.dataStorage.EncodeInnerSeriesSlice(innerSeriesSlice)
 	ds.locker.Unlock()
+
+	return needsMerge
 }
 
 // DecodeSegment decode segment data from decoder [cppbridge.HeadWalDecoder]

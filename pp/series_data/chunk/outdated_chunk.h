@@ -12,7 +12,7 @@ class PROMPP(packed) OutdatedChunk {
 
   PROMPP(inline) void encode(int64_t timestamp, double value) { encoder_.encode(timestamp, value); }
 
-  [[nodiscard]] PROMPP(inline) const encoder::CompactBitSequence<Reallocator>& stream() const noexcept { return encoder_.stream(); }
+  [[nodiscard]] PROMPP(inline) const auto& stream() const noexcept { return encoder_.stream(); }
   [[nodiscard]] PROMPP(inline) size_t allocated_memory() const noexcept { return encoder_.allocated_memory(); }
   [[nodiscard]] PROMPP(inline) uint32_t samples_count() const noexcept { return encoder_.samples_count(); }
 

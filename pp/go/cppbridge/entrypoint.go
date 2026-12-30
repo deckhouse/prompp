@@ -2769,19 +2769,24 @@ func seriesDataEncoderEncode(dataStorage uintptr, seriesID uint32, timestamp int
 	)
 }
 
-func seriesDataEncoderEncodeInnerSeriesSlice(dataStorage uintptr, innerSeriesSlice []InnerSeries) {
+func seriesDataEncoderEncodeInnerSeriesSlice(dataStorage uintptr, innerSeriesSlice []InnerSeries) bool {
 	args := struct {
 		dataStorage      uintptr
 		innerSeriesSlice []InnerSeries
 	}{dataStorage, innerSeriesSlice}
+	var needsMerge uint8
+
 	start := time.Now()
 	testGC()
-	fastcgo.UnsafeCall1(
+	fastcgo.UnsafeCall2(
 		C.prompp_series_data_encoder_encode_inner_series_slice,
 		uintptr(unsafe.Pointer(&args)),
+		uintptr(unsafe.Pointer(&needsMerge)),
 	)
 	headDataStorageEncodeInnerSeriesSliceSum.Add(float64(time.Since(start).Nanoseconds()))
 	headDataStorageEncodeInnerSeriesSliceCount.Inc()
+
+	return needsMerge != 0
 }
 
 func seriesDataEncoderMergeOutOfOrderChunks(dataStorage uintptr) {

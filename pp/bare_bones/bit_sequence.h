@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <fstream>
 
 #include <experimental/scope>
@@ -166,7 +168,7 @@ class BitSequenceReader {
 
 #pragma pack(push, 1)
 
-template <std::array kAllocationSizesTable, uint32_t kReservedSizeBits, ReallocatorInterface Reallocator = DefaultReallocator>
+template <std::array kAllocationSizesTable, uint32_t kReservedSizeBits, ReallocatorInterface Reallocator = DefaultReallocator, uint32_t kGrowthStepBytes = 0>
   requires std::is_same_v<typename decltype(kAllocationSizesTable)::value_type, AllocationSize>
 class CompactBitSequenceBase {
  public:
@@ -177,15 +179,13 @@ class CompactBitSequenceBase {
 
   CompactBitSequenceBase() = default;
   PROMPP(inline) CompactBitSequenceBase(const CompactBitSequenceBase& other)
-      : memory_(other.stream_allocated_memory(), 0), size_in_bits_(other.size_in_bits_), allocation_size_index_(other.allocation_size_index_) {
+      : memory_(other.stream_allocated_memory(), 0), size_in_bits_(other.size_in_bits_), allocation_(other.allocation_) {
     std::memcpy(memory_.get(), other.memory_.get(), other.stream_allocated_memory());
   }
   PROMPP(inline) CompactBitSequenceBase(CompactBitSequenceBase&& other) noexcept
       : memory_(std::move(other.memory_)),
         size_in_bits_(std::exchange(other.size_in_bits_, 0)),
-        allocation_size_index_(std::exchange(other.allocation_size_index_, 0)) {
-    other.size_in_bits_ = 0;
-  }
+        allocation_(std::exchange(other.allocation_, {})) {}
 
   PROMPP(inline) CompactBitSequenceBase& operator=(const CompactBitSequenceBase& other) {
     if (this != &other) [[likely]] {
@@ -194,7 +194,7 @@ class CompactBitSequenceBase {
       std::memcpy(memory_.get(), other.memory_.get(), size);
 
       size_in_bits_ = other.size_in_bits_;
-      allocation_size_index_ = other.allocation_size_index_;
+      allocation_ = other.allocation_;
     }
 
     return *this;
@@ -204,7 +204,7 @@ class CompactBitSequenceBase {
     if (this != &other) [[likely]] {
       memory_ = std::move(other.memory_);
       size_in_bits_ = std::exchange(other.size_in_bits_, 0);
-      allocation_size_index_ = std::exchange(other.allocation_size_index_, 0);
+      allocation_ = std::exchange(other.allocation_, {});
     }
 
     return *this;
@@ -217,7 +217,7 @@ class CompactBitSequenceBase {
   PROMPP(inline) void clear() noexcept {
     memory_.clear();
     size_in_bits_ = 0;
-    allocation_size_index_ = 0;
+    allocation_ = {};
   }
 
   [[nodiscard]] static consteval uint32_t reserved_size_in_bits() noexcept { return kReservedSizeBits; }
@@ -228,12 +228,13 @@ class CompactBitSequenceBase {
   }
 
   [[nodiscard]] PROMPP(inline) uint32_t size_in_bits() const noexcept { return size_in_bits_; }
-  [[nodiscard]] PROMPP(inline) uint32_t size_in_bytes() const noexcept { return Bit::to_ceil_bytes(size_in_bits()); }
+  [[nodiscard]] PROMPP(inline) uint32_t size_in_bytes() const noexcept { return Bit::to_ceil_bytes(uint64_t{size_in_bits()}); }
   [[nodiscard]] PROMPP(inline) uint32_t allocated_memory() const noexcept {
     return stream_allocated_memory() + (memory_.get() != nullptr ? SharedPtr::kControlBlockSize : 0);
   }
-  [[nodiscard]] PROMPP(inline) uint8_t allocation_size_index() const noexcept { return allocation_size_index_; }
-  [[nodiscard]] PROMPP(inline) bool is_read_only() const noexcept { return allocation_size_index_ == kNoAllocationIndex; }
+  [[nodiscard]] PROMPP(inline) uint8_t allocation_size_index() const noexcept { return allocation_.index; }
+  [[nodiscard]] PROMPP(inline) bool is_read_only() const noexcept { return allocation_.index == kNoAllocationIndex; }
+  [[nodiscard]] PROMPP(inline) bool has_extended_capacity() const noexcept { return allocation_.index == kAllocationSizesTable.size(); }
   [[nodiscard]] PROMPP(inline) std::span<const uint8_t> filled_bytes() const noexcept { return {memory_.get(), Bit::to_bytes(size_in_bits())}; }
   template <class T>
   [[nodiscard]] PROMPP(inline) std::span<const T> bytes() const noexcept {
@@ -245,9 +246,9 @@ class CompactBitSequenceBase {
   [[nodiscard]] PROMPP(inline) SharedPtr shared_memory() const noexcept { return memory_; }
 
   PROMPP(inline) void shrink_to_fit() noexcept {
-    const auto size = Bit::to_ceil_bytes(size_in_bits() + kReservedSizeBits);
-    memory_.reallocate(size, size);
-    allocation_size_index_ = kNoAllocationIndex;
+    const auto size = Bit::to_ceil_bytes(uint64_t{size_in_bits()} + kReservedSizeBits);
+    memory_.reallocate(stream_allocated_memory(), size);
+    allocation_.index = kNoAllocationIndex;
   }
 
   PROMPP(inline) void rewind() noexcept {
@@ -258,51 +259,82 @@ class CompactBitSequenceBase {
     if (memory_.non_atomic_is_unique()) [[likely]] {
       memset(memory_.get(), '\0', stream_allocated_memory());
     } else {
-      memory_.clear();
+      clear();
+      return;
     }
 
     size_in_bits_ = 0;
   }
 
  protected:
-  static constexpr uint32_t kNoAllocationIndex = std::numeric_limits<uint8_t>::max();
+  static constexpr uint8_t kNoAllocationIndex = std::numeric_limits<uint8_t>::max();
+  static_assert(kAllocationSizesTable.size() < kNoAllocationIndex);
+
+  struct FixedAllocation {
+    uint8_t index{};
+  };
+  struct GrowingAllocation {
+    uint8_t index{};
+    AllocationSize capacity{};
+  };
 
   SharedPtr memory_;
   uint32_t size_in_bits_{};
-  uint8_t allocation_size_index_{};
+  std::conditional_t<kGrowthStepBytes == 0, FixedAllocation, GrowingAllocation> allocation_{};
 
-  PROMPP(inline) void reserve_enough_memory_if_needed() noexcept {
-    assert(!is_read_only());
+  [[nodiscard]] PROMPP(inline) AllocationSize writable_capacity() const noexcept {
+    if (allocation_.index < kAllocationSizesTable.size()) [[likely]] {
+      return kAllocationSizesTable[allocation_.index];
+    }
+    if constexpr (kGrowthStepBytes != 0) {
+      if (has_extended_capacity()) {
+        return allocation_.capacity;
+      }
+    }
+    std::abort();
+  }
 
-    const auto old_size = kAllocationSizesTable[allocation_size_index_];
-    if (size_in_bits() + kReservedSizeBits > old_size.bits) [[unlikely]] {
-      ++allocation_size_index_;
-      reallocate(old_size.bytes());
+  PROMPP(inline) void reserve_enough_memory_if_needed(uint32_t additional_bits = 0) noexcept {
+    const auto needed_bits = uint64_t{size_in_bits()} + additional_bits + kReservedSizeBits;
+    const auto capacity = writable_capacity();
+    if (needed_bits > capacity.bits) [[unlikely]] {
+      grow(capacity.bytes(), needed_bits);
     }
   }
 
-  PROMPP(inline) void reserve_enough_memory_if_needed(uint32_t needed_size) noexcept {
-    assert(!is_read_only());
-
-    needed_size += size_in_bits() + kReservedSizeBits;
-    auto new_allocation_size_index = allocation_size_index_;
-    while (needed_size > kAllocationSizesTable[new_allocation_size_index]) {
-      ++new_allocation_size_index;
+  void grow(uint32_t old_size, uint64_t needed_bits) noexcept {
+    if (needed_bits > std::numeric_limits<uint32_t>::max()) [[unlikely]] {
+      std::abort();
     }
 
-    if (new_allocation_size_index > allocation_size_index_) [[unlikely]] {
-      const auto old_size = kAllocationSizesTable[allocation_size_index_];
-      allocation_size_index_ = new_allocation_size_index;
-      reallocate(old_size.bytes());
+    size_t index = allocation_.index;
+    while (index < kAllocationSizesTable.size() && needed_bits > kAllocationSizesTable[index].bits) {
+      ++index;
     }
-  }
 
-  PROMPP(inline) void reallocate(const uint32_t old_size_bytes) {
-    assert(allocation_size_index_ < std::size(kAllocationSizesTable));
+    AllocationSize capacity;
+    if (index < kAllocationSizesTable.size()) {
+      capacity = kAllocationSizesTable[index];
+    } else if constexpr (kGrowthStepBytes != 0) {
+      constexpr auto kHeader = SharedPtr::kControlBlockSize;
+      const auto required = Bit::to_ceil_bytes(needed_bits) + kHeader;
+      const auto request = std::max(required, uint64_t{old_size} + kHeader + kGrowthStepBytes);
+      const auto total = Reallocator::allocation_size(request);
+      if (total < request || total > Bit::to_bytes(std::numeric_limits<uint32_t>::max()) + kHeader) [[unlikely]] {
+        std::abort();
+      }
+      capacity = AllocationSize(total - kHeader);
+    } else {
+      std::abort();
+    }
 
-    const auto new_size = kAllocationSizesTable[allocation_size_index_].bytes();
-    memory_.reallocate(old_size_bytes, new_size);
-    std::memset(memory_.get() + old_size_bytes, 0, new_size - old_size_bytes);
+    const auto new_size = capacity.bytes();
+    memory_.reallocate(old_size, new_size);
+    std::memset(memory_.get() + old_size, 0, new_size - old_size);
+    allocation_.index = index;
+    if constexpr (kGrowthStepBytes != 0) {
+      allocation_.capacity = capacity;
+    }
   }
 
   template <class T>
@@ -313,7 +345,7 @@ class CompactBitSequenceBase {
   [[nodiscard]] PROMPP(inline) uint32_t unfilled_bits_in_byte() const noexcept { return size_in_bits() % Bit::kByteBits; }
 
   [[nodiscard]] PROMPP(inline) uint32_t stream_allocated_memory() const noexcept {
-    return is_read_only() ? (size_in_bytes() + Bit::to_bytes(kReservedSizeBits)) : kAllocationSizesTable[allocation_size_index_].bytes();
+    return is_read_only() ? (size_in_bytes() + reserved_size_in_bytes()) : writable_capacity().bytes();
   }
 };
 
@@ -328,11 +360,12 @@ consteval std::array<AllocationSize, size> prepare_allocation_sizes_table(const 
   return new_table;
 }
 
-template <const std::array kAllocationSizesTable, ReallocatorInterface Reallocator = DefaultReallocator>
+template <const std::array kAllocationSizesTable, ReallocatorInterface Reallocator = DefaultReallocator, uint32_t kGrowthStepBytes = 0>
   requires std::is_same_v<typename decltype(kAllocationSizesTable)::value_type, AllocationSize>
-class PROMPP(packed) CompactBitSequence : public CompactBitSequenceBase<kAllocationSizesTable, Bit::to_bits(sizeof(uint64_t) + 1), Reallocator> {
+class PROMPP(packed) CompactBitSequence
+    : public CompactBitSequenceBase<kAllocationSizesTable, Bit::to_bits(sizeof(uint64_t) + 1), Reallocator, kGrowthStepBytes> {
  public:
-  using Base = CompactBitSequenceBase<kAllocationSizesTable, Bit::to_bits(sizeof(uint64_t) + 1), Reallocator>;
+  using Base = CompactBitSequenceBase<kAllocationSizesTable, Bit::to_bits(sizeof(uint64_t) + 1), Reallocator, kGrowthStepBytes>;
   using Base::size_in_bits;
 
   [[nodiscard]] PROMPP(inline) BitSequenceReader reader() const noexcept { return {Base::memory_.get(), size_in_bits()}; };
@@ -431,7 +464,12 @@ class PROMPP(packed) CompactBitSequence : public CompactBitSequenceBase<kAllocat
     }
   }
 
-  PROMPP(inline) void push_back_bytes(std::span<const uint8_t> bytes) noexcept { push_back_bytes(bytes.data(), Bit::to_bits(bytes.size())); }
+  PROMPP(inline) void push_back_bytes(std::span<const uint8_t> bytes) noexcept {
+    if (bytes.size() > Bit::to_bytes(std::numeric_limits<uint32_t>::max())) [[unlikely]] {
+      std::abort();
+    }
+    push_back_bytes(bytes.data(), Bit::to_bits(bytes.size()));
+  }
 
  protected:
   using Base::size_in_bits_;
