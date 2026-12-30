@@ -25,7 +25,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/facette/natsort"
 	"github.com/prometheus/common/model"
 
 	"github.com/prometheus/prometheus/model/histogram"
@@ -425,7 +424,7 @@ func funcSortByLabel(vals []parser.Value, args parser.Expressions, enh *EvalNode
 				continue
 			}
 
-			if natsort.Compare(lv1, lv2) {
+			if naturalLabelLess(lv1, lv2) {
 				return -1
 			}
 
@@ -451,7 +450,7 @@ func funcSortByLabelDesc(vals []parser.Value, args parser.Expressions, enh *Eval
 				continue
 			}
 
-			if natsort.Compare(lv1, lv2) {
+			if naturalLabelLess(lv1, lv2) {
 				return +1
 			}
 
