@@ -464,10 +464,15 @@ func (b *Builder) Labels() Labels {
 		oldPos := pos
 		var lName string
 		lName, pos = decodeString(b.base.data, pos)
-		_, pos = decodeString(b.base.data, pos)
 		for d < len(b.del) && b.del[d] < lName {
 			d++
 		}
+		if a == len(b.add) && d == len(b.del) {
+			buf = append(buf, b.base.data[oldPos:]...)
+			break
+		}
+
+		_, pos = decodeString(b.base.data, pos)
 		if d < len(b.del) && b.del[d] == lName {
 			continue // This label has been deleted.
 		}
