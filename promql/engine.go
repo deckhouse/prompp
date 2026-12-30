@@ -1390,20 +1390,20 @@ func (ev *evaluator) rangeEval(
 	if useSignatures {
 		var (
 			// Function to compute the join signature for each series.
-			sigf  func(labels.Labels) string
+			sigf  func(labels.Labels) []byte
 			buf   = make([]byte, 0, 1024)
 			names = slices.Clone(matching.MatchingLabels)
 		)
 		if matching.On {
 			slices.Sort(names)
-			sigf = func(lset labels.Labels) string {
-				return string(lset.BytesWithLabels(buf, names...))
+			sigf = func(lset labels.Labels) []byte {
+				return lset.BytesWithLabels(buf, names...)
 			}
 		} else { // "without"
 			names = append([]string{labels.MetricName}, names...)
 			slices.Sort(names)
-			sigf = func(lset labels.Labels) string {
-				return string(lset.BytesWithoutLabels(buf, names...))
+			sigf = func(lset labels.Labels) []byte {
+				return lset.BytesWithoutLabels(buf, names...)
 			}
 		}
 
@@ -1417,14 +1417,15 @@ func (ev *evaluator) rangeEval(
 			bufHelpers[i] = make([]EvalSeriesHelper, len(matrixes[i]))
 
 			for si, series := range matrixes[i] {
-				strSig := sigf(series.Metric)
+				sig := sigf(series.Metric)
 
-				if sigOrd, ok := signatureToOrdinal[strSig]; ok {
+				if sigOrd, ok := signatureToOrdinal[string(sig)]; ok {
 					seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: sigOrd}
 					continue
 				}
 
-				signatureToOrdinal[strSig] = enh.numSigs
+				// Copy the signature only on insertion, since buf is reused.
+				signatureToOrdinal[string(sig)] = enh.numSigs
 				seriesHelpers[i][si] = EvalSeriesHelper{sigOrdinal: enh.numSigs}
 				enh.numSigs++
 			}
