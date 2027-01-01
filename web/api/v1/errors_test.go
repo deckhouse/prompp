@@ -37,6 +37,8 @@ import (
 	"github.com/prometheus/prometheus/promql/promqltest"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/util/annotations"
+	"github.com/prometheus/prometheus/util/features"
+	"github.com/prometheus/prometheus/util/notifications"
 )
 
 func TestApiStatusCodes(t *testing.T) {
@@ -141,6 +143,9 @@ func createPrometheusAPI(t *testing.T, q storage.SampleAndChunkQueryable) *route
 		false,
 		config.RemoteWriteProtoMsgs{config.RemoteWriteProtoMsgV1, config.RemoteWriteProtoMsgV2},
 		false,
+		func() []notifications.Notification { return nil },
+		func() (<-chan notifications.Notification, func(), bool) { return nil, func() {}, false },
+		features.NewRegistry(),
 	)
 
 	promRouter := route.New().WithPrefix("/api/v1")
@@ -237,6 +242,11 @@ func (DummyTargetRetriever) TargetsDropped() map[string][]*scrape.Target {
 // TargetsDroppedCounts implements targetRetriever.
 func (DummyTargetRetriever) TargetsDroppedCounts() map[string]int {
 	return nil
+}
+
+// ScrapePoolConfig implements targetRetriever.
+func (DummyTargetRetriever) ScrapePoolConfig(string) (*config.ScrapeConfig, error) {
+	return nil, errors.New("not implemented")
 }
 
 // DummyAlertmanagerRetriever implements AlertmanagerRetriever.

@@ -61,8 +61,10 @@ import (
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/template"
+	"github.com/prometheus/prometheus/util/features"
 	"github.com/prometheus/prometheus/util/httputil"
 	"github.com/prometheus/prometheus/util/netconnlimit"
+	"github.com/prometheus/prometheus/util/notifications"
 	api_v1 "github.com/prometheus/prometheus/web/api/v1"
 	"github.com/prometheus/prometheus/web/ui"
 )
@@ -266,6 +268,8 @@ type Options struct {
 	RuleManager           *rules.Manager
 	Notifier              *notifier.Manager
 	Version               *PrometheusVersion
+	NotificationsGetter   func() []notifications.Notification
+	NotificationsSub      func() (<-chan notifications.Notification, func(), bool)
 	Flags                 map[string]string
 
 	ListenAddresses            []string
@@ -294,6 +298,9 @@ type Options struct {
 
 	Gatherer   prometheus.Gatherer
 	Registerer prometheus.Registerer
+
+	// FeatureRegistry is used to register the features that /api/v1/features reports.
+	FeatureRegistry features.Collector
 
 	// PP_CHANGES.md: split range queries by block bounds start
 	// QueryRangeSplitBounds returns the bounds of the persisted blocks. Nil disables the split.
@@ -401,7 +408,30 @@ func New(logger log.Logger, o *Options, adapter handler.Adapter) *Handler { // P
 		o.EnableRemoteWriteReceiver,
 		o.AcceptRemoteWriteProtoMsgs,
 		o.EnableOTLPWriteReceiver,
+		h.options.NotificationsGetter,
+		h.options.NotificationsSub,
+		o.FeatureRegistry,
 	)
+
+	if r := o.FeatureRegistry; r != nil {
+		// Set dynamic API features (based on configuration).
+		r.Set(features.API, "lifecycle", o.EnableLifecycle)
+		// PP_CHANGES.md: the admin API has no storage behind it. In server mode the local
+		// storage of the API is never set, so the admin routes answer "TSDB not ready".
+		// The UI shows its admin forms only when this feature is on.
+		r.Disable(features.API, "admin")
+		r.Set(features.API, "remote_write_receiver", o.EnableRemoteWriteReceiver)
+		r.Set(features.API, "otlp_write_receiver", o.EnableOTLPWriteReceiver)
+		r.Enable(features.API, "label_values_match") // match[] parameter for label values endpoint.
+		r.Enable(features.API, "query_warnings")     // warnings in query responses.
+		r.Enable(features.API, "query_stats")        // stats parameter for query endpoints.
+		r.Enable(features.API, "time_range_series")  // start/end parameters for /series endpoint.
+		r.Enable(features.API, "time_range_labels")  // start/end parameters for /labels endpoints.
+		r.Enable(features.API, "exclude_alerts")     // exclude_alerts parameter for /rules endpoint.
+		r.Set(features.UI, "ui_v3", !o.UseOldUI)
+		r.Set(features.UI, "ui_v2", o.UseOldUI)
+	}
+
 	splitOpts := o.QueryRangeSplit
 	splitOpts.LookbackDelta = o.LookbackDelta
 	splitOpts.Registerer = o.Registerer
@@ -878,6 +908,13 @@ func (h *Handler) runtimeInfo() (api_v1.RuntimeInfo, error) {
 		GOGC:           os.Getenv("GOGC"),
 		GODEBUG:        os.Getenv("GODEBUG"),
 	}
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		return status, fmt.Errorf("error getting hostname: %w", err)
+	}
+	status.Hostname = hostname
+	status.ServerTime = time.Now().UTC()
 
 	if h.options.TSDBRetentionDuration != 0 {
 		status.StorageRetention = h.options.TSDBRetentionDuration.String()
