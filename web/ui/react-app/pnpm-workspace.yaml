@@ -8,6 +8,8 @@ strictDepBuilds: true
 allowBuilds:
   core-js: true
   core-js-pure: true
+  # The platform packages are prebuilt, so source compilation is intentionally disabled.
+  '@parcel/watcher@2.6.0': false
 minimumReleaseAge: 1440
 minimumReleaseAgeStrict: true
 blockExoticSubdeps: true
