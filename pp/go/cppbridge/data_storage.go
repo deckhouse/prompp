@@ -104,6 +104,14 @@ func (ds *DataStorage) EncodeInnerSeriesSlice(innerSeriesSlice []InnerSeries) {
 	ds.extendTimeInterval(appended)
 }
 
+// HeadStatus returns the time interval and non-empty chunk count from [DataStorage].
+func (ds *DataStorage) HeadStatus() HeadDataStorageStatus {
+	status := getHeadDataStorageStatus(ds.dataStorage)
+	runtime.KeepAlive(ds)
+
+	return status
+}
+
 // MergeOutOfOrderChunks merges out of order chunks in the data storage.
 func (ds *DataStorage) MergeOutOfOrderChunks() {
 	seriesDataEncoderMergeOutOfOrderChunks(ds.dataStorage)

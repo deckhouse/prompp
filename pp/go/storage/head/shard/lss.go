@@ -45,10 +45,11 @@ func (l *LSS) AllocatedMemory() (target, input uint64) {
 
 // CopyAddedSeriesTo copy the label sets from the source lss to the destination lss that were added source lss.
 func (l *LSS) CopyAddedSeriesTo(destination *LSS) {
-	l.locker.RLock()
+	// Capture both inputs together and exclude concurrent atomic accesses to the live bitset.
+	l.locker.Lock()
 	snapshot := l.getSnapshot()
 	bitsetSeries := l.target.BitsetSeries()
-	l.locker.RUnlock()
+	l.locker.Unlock()
 
 	// The post-copy writes to destination.dstSrcLsIDsMapping, l.mappedSnapshot
 	// and l.newToOldLsIDsMapping are performed without holding any locker: it is
@@ -172,13 +173,6 @@ func (l *LSS) QuerySelector(shardID uint16, matchers []model.LabelMatcher) (
 			"failed to query selector from shard: %d, query status: %d", shardID, status,
 		)
 	}
-}
-
-// QueryStatus get head status from [LSS].
-func (l *LSS) QueryStatus(status *cppbridge.HeadStatus, limit int) {
-	l.locker.RLock()
-	status.FromLSS(l.target, limit)
-	l.locker.RUnlock()
 }
 
 // ReleaseIngestionStructures releases label set -> ls id hash set of target lss and drops input lss,

@@ -378,7 +378,7 @@ func (m *Manager) initServices(
 			return services.NewMetricsUpdater(
 				m.proxy,
 				metricsUpdaterMediator,
-				querier.QueryHeadStatus,
+				querier.QueryHeadSeriesCounts,
 				r,
 			).Execute(metricsUpdaterCtx)
 		},

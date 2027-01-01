@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/prometheus/pp/go/model"
 )
 
+// HeadStatusSuite exercises the independent native status results.
 type HeadStatusSuite struct {
 	suite.Suite
 	dataStorage *cppbridge.DataStorage
@@ -26,7 +27,23 @@ func (s *HeadStatusSuite) SetupTest() {
 	s.limit = 10
 }
 
-func (s *HeadStatusSuite) TestFromLSS() {
+func (s *HeadStatusSuite) TestDataStorageStatus() {
+	// Arrange
+	s.dataStorage.Encode(0, 1, 1.0)
+	s.dataStorage.Encode(1, 3, 1.0)
+	s.dataStorage.Encode(2, 3, 1.0)
+
+	// Act
+	status := s.dataStorage.HeadStatus()
+
+	// Assert
+	s.Equal(cppbridge.HeadDataStorageStatus{
+		TimeInterval: cppbridge.TimeInterval{MinT: 1, MaxT: 3},
+		ChunkCount:   3,
+	}, status)
+}
+
+func (s *HeadStatusSuite) TestLSSStatus() {
 	// Arrange
 	labelSets := []model.LabelSet{
 		model.NewLabelSetBuilder().Set("job", "cron").Set("server", "localhost").Set("__name__", "php").Build(),
@@ -37,20 +54,11 @@ func (s *HeadStatusSuite) TestFromLSS() {
 		s.lssStorage.FindOrEmplace(labelSet)
 	}
 
-	s.dataStorage.Encode(0, 1, 1.0)
-	s.dataStorage.Encode(1, 3, 1.0)
-	s.dataStorage.Encode(2, 3, 1.0)
-
 	// Act
-	status := cppbridge.NewHeadStatus()
-	status.FromLSS(s.lssStorage, s.limit)
+	status := s.lssStorage.HeadStatus(s.limit)
 
 	// Assert
-	s.Equal(cppbridge.HeadStatus{
-		TimeInterval: struct {
-			Min int64
-			Max int64
-		}{Min: 0, Max: 0},
+	s.Equal(&cppbridge.HeadLSSStatus{
 		LabelValueCountByLabelName: []struct {
 			Name  string
 			Count uint32
@@ -91,113 +99,25 @@ func (s *HeadStatusSuite) TestFromLSS() {
 			{Name: "ip", Value: "127.0.0.1", Count: 1},
 		},
 		NumSeries:     3,
-		ChunkCount:    0,
 		NumLabelPairs: 8,
-	}, *status)
+	}, status)
 }
 
-func (s *HeadStatusSuite) TestFromDataStorage() {
+func (s *HeadStatusSuite) TestSeriesCounts() {
 	// Arrange
-	labelSets := []model.LabelSet{
-		model.NewLabelSetBuilder().Set("job", "cron").Set("server", "localhost").Set("__name__", "php").Build(),
-		model.NewLabelSetBuilder().Set("job", "cron").Set("server", "127.0.0.1:8000").Set("__name__", "c++").Build(),
-		model.NewLabelSetBuilder().Set("job", "cro1").Set("ip", "127.0.0.1").Set("__name__", "nodejs").Build(),
-	}
-	for _, labelSet := range labelSets {
-		s.lssStorage.FindOrEmplace(labelSet)
-	}
+	marked := model.NewLabelSetBuilder().Set("job", "marked").Build()
+	unmarked := model.NewLabelSetBuilder().Set("job", "unmarked").Build()
+	s.lssStorage.FindOrEmplace(marked)
+	s.lssStorage.FindOrEmplace(unmarked)
 
-	s.dataStorage.Encode(0, 1, 1.0)
-	s.dataStorage.Encode(1, 3, 1.0)
-	s.dataStorage.Encode(2, 3, 1.0)
+	lssCopy := cppbridge.NewQueryableLssStorage()
+	snapshot := s.lssStorage.CreateLabelSetSnapshot()
+	snapshot.CopyAddedSeries(s.lssStorage.BitsetSeries(), lssCopy)
+	lssCopy.FindOrEmplace(marked)
 
 	// Act
-	status := cppbridge.NewHeadStatus()
-	status.FromDataStorage(s.dataStorage)
+	counts := lssCopy.HeadSeriesCounts()
 
 	// Assert
-	s.Equal(cppbridge.HeadStatus{
-		TimeInterval: struct {
-			Min int64
-			Max int64
-		}{Min: 1, Max: 3},
-		LabelValueCountByLabelName:  nil,
-		SeriesCountByMetricName:     nil,
-		MemoryInBytesByLabelName:    nil,
-		SeriesCountByLabelValuePair: nil,
-		NumSeries:                   0,
-		ChunkCount:                  3,
-		NumLabelPairs:               0,
-	}, *status)
-}
-
-func (s *HeadStatusSuite) TestFull() {
-	// Arrange
-	labelSets := []model.LabelSet{
-		model.NewLabelSetBuilder().Set("job", "cron").Set("server", "localhost").Set("__name__", "php").Build(),
-		model.NewLabelSetBuilder().Set("job", "cron").Set("server", "127.0.0.1:8000").Set("__name__", "c++").Build(),
-		model.NewLabelSetBuilder().Set("job", "cro1").Set("ip", "127.0.0.1").Set("__name__", "nodejs").Build(),
-	}
-	for _, labelSet := range labelSets {
-		s.lssStorage.FindOrEmplace(labelSet)
-	}
-
-	s.dataStorage.Encode(0, 1, 1.0)
-	s.dataStorage.Encode(1, 3, 1.0)
-	s.dataStorage.Encode(2, 3, 1.0)
-
-	// Act
-	status := cppbridge.NewHeadStatus()
-	status.FromLSS(s.lssStorage, s.limit)
-	status.FromDataStorage(s.dataStorage)
-
-	// Assert
-	s.Equal(cppbridge.HeadStatus{
-		TimeInterval: struct {
-			Min int64
-			Max int64
-		}{Min: 1, Max: 3},
-		LabelValueCountByLabelName: []struct {
-			Name  string
-			Count uint32
-		}{
-			{Name: "__name__", Count: 3},
-			{Name: "job", Count: 2},
-			{Name: "server", Count: 2},
-			{Name: "ip", Count: 1},
-		},
-		SeriesCountByMetricName: []struct {
-			Name  string
-			Count uint32
-		}{
-			{Name: "php", Count: 1},
-			{Name: "c++", Count: 1},
-			{Name: "nodejs", Count: 1},
-		},
-		MemoryInBytesByLabelName: []struct {
-			Name string
-			Size uint32
-		}{
-			{Name: "server", Size: 23},
-			{Name: "__name__", Size: 12},
-			{Name: "job", Size: 12},
-			{Name: "ip", Size: 9},
-		},
-		SeriesCountByLabelValuePair: []struct {
-			Name, Value string
-			Count       uint32
-		}{
-			{Name: "job", Value: "cron", Count: 2},
-			{Name: "__name__", Value: "php", Count: 1},
-			{Name: "__name__", Value: "c++", Count: 1},
-			{Name: "__name__", Value: "nodejs", Count: 1},
-			{Name: "job", Value: "cro1", Count: 1},
-			{Name: "server", Value: "localhost", Count: 1},
-			{Name: "server", Value: "127.0.0.1:8000", Count: 1},
-			{Name: "ip", Value: "127.0.0.1", Count: 1},
-		},
-		NumSeries:     3,
-		ChunkCount:    3,
-		NumLabelPairs: 8,
-	}, *status)
+	s.Equal(cppbridge.HeadSeriesCounts{NumSeries: 2, ActiveNumSeries: 1}, counts)
 }
