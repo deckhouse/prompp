@@ -954,6 +954,13 @@ void prompp_primitives_lss_get_label_name_ids(void* args, void* res);
 void prompp_create_snapshot_lss(void* args, void* res);
 
 /**
+ * @brief Create a label-only snapshot without building the global sort index.
+ * @param args pointer to the source LSS handle
+ * @param res destination snapshot handle, for unsorted reads only
+ */
+void prompp_create_unsorted_snapshot_lss(void* args, void* res);
+
+/**
  * @brief Destroy Primitives snapshot LSS.
  *
  * @param args {
@@ -1640,6 +1647,19 @@ void prompp_series_data_serialization_serialized_data_samples_iterator_seek(void
  *
  */
 void prompp_series_data_serialization_serialized_data_samples_iterator_reset(void* args);
+
+/**
+ * @brief Read consecutive samples starting at the iterator's current position.
+ *
+ * @param args {
+ *     iterator uintptr // pointer to samples iterator
+ *     dst uintptr      // borrowed array of {int64 timestamp, double value}
+ *     maxt int64       // inclusive timestamp bound
+ *     capacity uint32  // number of slots in dst
+ *     count uint32     // zero on input, samples written on return
+ * }
+ */
+void prompp_series_data_serialization_serialized_data_samples_iterator_read_floats(void* args);
 
 #ifdef __cplusplus
 }  // extern "C"

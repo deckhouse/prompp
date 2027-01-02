@@ -97,7 +97,7 @@ func (*StaleNaNSeriesSet) Warnings() annotations.Annotations {
 func (ss *StaleNaNSeriesSet) loadLabels(first int) {
 	end := len(ss.series)
 	rows := ss.series[first:batchEnd(first, end)]
-	var ids [labelBatchRows]uint32
+	var ids [denseLabelRows]uint32
 	for i := range rows {
 		ids[i] = rows[i].seriesID
 	}

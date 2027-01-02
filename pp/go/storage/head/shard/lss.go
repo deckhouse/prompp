@@ -11,15 +11,20 @@ import (
 
 // LSS labelset storage for [shard].
 type LSS struct {
-	input    *cppbridge.LabelSetStorage
-	target   *cppbridge.LabelSetStorage
-	snapshot *cppbridge.LabelSetSnapshot
+	input            *cppbridge.LabelSetStorage
+	target           *cppbridge.LabelSetStorage
+	snapshot         *cppbridge.LabelSetSnapshot
+	unsortedSnapshot *cppbridge.LabelSetSnapshot
 	// writes are unlocked because these fields are read only after rotation completes (no concurrent readers).
 	dstSrcLsIDsMapping   *cppbridge.IdsMapping
 	newToOldLsIDsMapping *cppbridge.IdsMapping
 	mappedSnapshot       *cppbridge.LabelSetSnapshot
 	locker               sync.RWMutex
-	once                 sync.Once
+	// Creating a sorted snapshot may build the native sorting index. Serialize
+	// both constructors and memory accounting under locker, in that order.
+	snapshotMu   sync.Mutex
+	once         sync.Once
+	unsortedOnce sync.Once
 }
 
 // NewLSS init new [LSS].
@@ -30,11 +35,24 @@ func NewLSS() *LSS {
 	}
 }
 
+// NewLSSWithExpectedSeries reserves hash slots before the first scrape.
+// Keep the regular constructors for replay and transient transaction heads,
+// where a live head's expected cardinality would waste resident memory.
+func NewLSSWithExpectedSeries(expectedSeries uint32) *LSS {
+	if expectedSeries == 0 {
+		return NewLSS()
+	}
+	input, target := cppbridge.NewHeadLabelSetStorages(expectedSeries)
+	return &LSS{input: input, target: target}
+}
+
 // AllocatedMemory return size of allocated memory for the target and the input labelset storages
 // separately. The input lss is dropped by [LSS.ReleaseIngestionStructures], its memory is 0 then.
 func (l *LSS) AllocatedMemory() (target, input uint64) {
 	l.locker.RLock()
+	l.snapshotMu.Lock()
 	target = l.target.AllocatedMemory()
+	l.snapshotMu.Unlock()
 	if l.input != nil {
 		input = l.input.AllocatedMemory()
 	}
@@ -121,7 +139,7 @@ func (l *LSS) QueryLabelNames(
 		return fmt.Errorf("no matches on shard: %d", shardID)
 	}
 
-	dedupAdd(shardID, l.getSnapshot(), queryLabelNamesResult.Names())
+	dedupAdd(shardID, l.getUnsortedSnapshot(), queryLabelNamesResult.Names())
 	runtime.KeepAlive(queryLabelNamesResult)
 
 	return nil
@@ -144,7 +162,7 @@ func (l *LSS) QueryLabelValues(
 		return fmt.Errorf("no matches on shard: %d", shardID)
 	}
 
-	dedupAdd(shardID, l.getSnapshot(), queryLabelValuesResult.Values())
+	dedupAdd(shardID, l.getUnsortedSnapshot(), queryLabelValuesResult.Values())
 	runtime.KeepAlive(queryLabelValuesResult)
 
 	return nil
@@ -156,12 +174,37 @@ func (l *LSS) QuerySelector(shardID uint16, matchers []model.LabelMatcher) (
 	*cppbridge.LabelSetSnapshot,
 	error,
 ) {
+	return l.querySelector(shardID, matchers, true)
+}
+
+// QueryUnsortedSelector returns a selector and a snapshot for Query(selector,
+// false). Label decoding and series-ID order do not need the sorting index.
+func (l *LSS) QueryUnsortedSelector(shardID uint16, matchers []model.LabelMatcher) (
+	uintptr,
+	*cppbridge.LabelSetSnapshot,
+	error,
+) {
+	return l.querySelector(shardID, matchers, false)
+}
+
+func (l *LSS) querySelector(shardID uint16, matchers []model.LabelMatcher, sorted bool) (
+	uintptr,
+	*cppbridge.LabelSetSnapshot,
+	error,
+) {
 	l.locker.RLock()
 	defer l.locker.RUnlock()
 
+	// Keep the read lock across both steps. A storage move between
+	// matching and pinning the label tables would let a selector from
+	// one generation escape with a decoder from another. Sorting can
+	// be skipped, but the selector still needs its matching snapshot.
 	selector, status := l.target.QuerySelector(matchers)
 	switch status {
 	case cppbridge.LSSQueryStatusMatch:
+		if !sorted {
+			return selector, l.getUnsortedSnapshot(), nil
+		}
 		return selector, l.getSnapshot(), nil
 
 	case cppbridge.LSSQueryStatusNoMatch:
@@ -212,10 +255,16 @@ func (l *LSS) RUnlock() {
 	l.locker.RUnlock()
 }
 
-// ResetSnapshot resets the current snapshot. Use only WithLock.
+// ResetSnapshot invalidates both views after the underlying storage moves.
+// The caller holds the exclusive locker, so no constructor is in flight.
+// A moved native label buffer makes both cached views unsuitable for new
+// readers. Existing readers retain their own references until they finish.
+// Replacing the views also changes LabelDomain for instant layout lookups.
 func (l *LSS) ResetSnapshot() {
 	l.snapshot = nil
+	l.unsortedSnapshot = nil
 	l.once = sync.Once{}
+	l.unsortedOnce = sync.Once{}
 }
 
 // Target returns main [LSS].
@@ -241,11 +290,26 @@ func (l *LSS) WithRLock(fn func(target, input *cppbridge.LabelSetStorage) error)
 	return err
 }
 
-// getSnapshot return the actual snapshot.
+// getSnapshot returns the view used for sorted queries and rotation.
+// The caller holds locker for reading or writing.
 func (l *LSS) getSnapshot() *cppbridge.LabelSetSnapshot {
 	l.once.Do(func() {
+		l.snapshotMu.Lock()
+		defer l.snapshotMu.Unlock()
 		l.snapshot = l.target.CreateLabelSetSnapshot()
 	})
 
 	return l.snapshot
+}
+
+// getUnsortedSnapshot pins the label buffers without building the sorting
+// index. The caller holds locker for reading or writing.
+func (l *LSS) getUnsortedSnapshot() *cppbridge.LabelSetSnapshot {
+	l.unsortedOnce.Do(func() {
+		l.snapshotMu.Lock()
+		defer l.snapshotMu.Unlock()
+		l.unsortedSnapshot = l.target.CreateUnsortedLabelSetSnapshot()
+	})
+
+	return l.unsortedSnapshot
 }

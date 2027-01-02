@@ -87,7 +87,7 @@ func (l *WALHashdexLimits) UnmarshalBinary(data []byte) error {
 
 // NewWALSnappyProtobufHashdex init new WALProtobufHashdex with limits from compressed via snappy protobuf.
 func NewWALSnappyProtobufHashdex(compressedProtobuf []byte, limits WALHashdexLimits) (ShardedData, error) {
-	// cluster and replica - in memory GO(protoData)
+	// cluster and replica are views into the native protobuf buffer.
 	h := &WALProtobufHashdex{
 		hashdex: walProtobufHashdexCtor(limits),
 	}
@@ -99,19 +99,35 @@ func NewWALSnappyProtobufHashdex(compressedProtobuf []byte, limits WALHashdexLim
 	return h, handleException(exception)
 }
 
+// Close releases the native protobuf buffer and index. The owner must wait
+// for all users, including shard tasks and metadata callbacks, to finish.
+// Repeated calls are safe, but Close must not race with other operations.
+func (h *WALProtobufHashdex) Close() {
+	if h == nil || h.hashdex == 0 {
+		return
+	}
+	runtime.SetFinalizer(h, nil)
+	walHashdexDtor(h.hashdex)
+	*h = WALProtobufHashdex{}
+}
+
 // cptr - pointer to underlying c++ object.
 func (h *WALProtobufHashdex) cptr() uintptr {
 	return h.hashdex
 }
 
-// Cluster - get Cluster name.
+// Cluster returns a copy that the HA tracker can retain after Close.
 func (h *WALProtobufHashdex) Cluster() string {
-	return strings.Clone(h.cluster)
+	cluster := strings.Clone(h.cluster)
+	runtime.KeepAlive(h)
+	return cluster
 }
 
-// Replica - get Replica name.
+// Replica returns a copy that the HA tracker can retain after Close.
 func (h *WALProtobufHashdex) Replica() string {
-	return strings.Clone(h.replica)
+	replica := strings.Clone(h.replica)
+	runtime.KeepAlive(h)
+	return replica
 }
 
 // SkippedSeriesWithDuplicateLabelName returns the number of series that the hashdex skipped,
@@ -121,6 +137,7 @@ func (h *WALProtobufHashdex) SkippedSeriesWithDuplicateLabelName() uint32 {
 }
 
 // RangeMetadata calls f sequentially for each metadata present in the hashdex.
+// Metadata strings are borrowed. Copy them before retaining them outside f.
 // If f returns false, range stops the iteration.
 func (h *WALProtobufHashdex) RangeMetadata(f func(metadata WALScraperHashdexMetadata) bool) {
 	mds := walProtobufHashdexGetMetadata(h.hashdex)
@@ -260,6 +277,8 @@ const (
 )
 
 var (
+	// ErrScraperHashdexClosed prevents passing a released native owner to Parse.
+	ErrScraperHashdexClosed = errors.New("scraper hashdex is closed")
 	// ErrScraperParseUnexpectedToken error when parse unexpected token.
 	ErrScraperParseUnexpectedToken = errors.New("scraper parse unexpected token")
 	// ErrScraperParseNoMetricName error when parse no metric name.
@@ -317,6 +336,9 @@ type WALScraperHashdexMetadata struct {
 
 // WALPrometheusScraperHashdex hashdex for sraped incoming data.
 type WALPrometheusScraperHashdex struct {
+	// The C++ token stream points into the body through the final append.
+	// Keep this pin even after a parse error until reparse or destruction.
+	bodyPin *runtime.Pinner
 	hashdex uintptr
 	buffer  []byte
 }
@@ -330,15 +352,59 @@ func NewPrometheusScraperHashdex() *WALPrometheusScraperHashdex {
 		buffer:  nil,
 	}
 	runtime.SetFinalizer(h, func(h *WALPrometheusScraperHashdex) {
-		walHashdexDtor(h.hashdex)
+		h.destroy()
 	})
 	return h
 }
 
-// Parse parsing incoming slice byte with default timestamp to hashdex.
+// Close releases the native parser and its borrowed response buffer. The
+// constructor's finalizer is a fallback for callers without explicit ownership.
+// The owner must not copy this handle, race Close with a reader, or submit
+// a closed handle for appending. Metadata views expire on reparse or Close.
+func (h *WALPrometheusScraperHashdex) Close() {
+	if h == nil || h.hashdex == 0 {
+		return
+	}
+	runtime.SetFinalizer(h, nil)
+	h.destroy()
+}
+func (h *WALPrometheusScraperHashdex) destroy() {
+	walHashdexDtor(h.hashdex)
+	if h.bodyPin != nil {
+		h.bodyPin.Unpin()
+	}
+	*h = WALPrometheusScraperHashdex{}
+}
+
+// Parse loads a Prometheus text response, applying the default timestamp where needed.
 func (h *WALPrometheusScraperHashdex) Parse(buffer []byte, default_timestamp int64) (uint32, error) {
-	h.buffer = buffer
-	scraped, errorCode := walPrometheusScraperHashdexParse(h.hashdex, h.buffer, default_timestamp)
+	if h.hashdex == 0 {
+		return 0, ErrScraperHashdexClosed
+	}
+	return h.parseWithGate(buffer, default_timestamp, scrapeParseGate())
+}
+
+// The parse slot and the response have different lifetimes. Return
+// the slot as soon as parsing finishes so a slow shard cannot tie up
+// a parser worker. The caller must still keep the bytes unchanged
+// through all metadata and shard reads. Pinning prevents relocation,
+// but cannot protect against another scrape reusing the same buffer.
+func (h *WALPrometheusScraperHashdex) parseWithGate(buffer []byte, ts int64, gate *parseGate) (uint32, error) {
+	var next *runtime.Pinner
+	if len(buffer) >= scheduledParseThreshold && gate.acquire() {
+		defer gate.release()
+		next = new(runtime.Pinner)
+		next.Pin(&buffer[0])
+	}
+	// Before replacing the body a reparse must clear all old C++ views,
+	// including the parser's invalid-UTF-8 path. Keep the previous pin and
+	// h.buffer until then. The native call never escapes the Go args struct.
+	scraped, errorCode := walPrometheusScraperHashdexParse(h.hashdex, buffer, ts, next != nil)
+	runtime.KeepAlive(h.buffer)
+	if h.bodyPin != nil {
+		h.bodyPin.Unpin()
+	}
+	h.bodyPin, h.buffer = next, buffer
 	runtime.KeepAlive(h)
 	return scraped, errorFromCode(errorCode)
 }
@@ -346,6 +412,9 @@ func (h *WALPrometheusScraperHashdex) Parse(buffer []byte, default_timestamp int
 // RangeMetadata calls f sequentially for each metadata present in the hashdex.
 // If f returns false, range stops the iteration.
 func (h *WALPrometheusScraperHashdex) RangeMetadata(f func(metadata WALScraperHashdexMetadata) bool) {
+	if h.hashdex == 0 {
+		return
+	}
 	mds := walPrometheusScraperHashdexGetMetadata(h.hashdex)
 
 	for i := range mds {
@@ -393,8 +462,24 @@ func NewOpenMetricsScraperHashdex() *WALOpenMetricsScraperHashdex {
 	return h
 }
 
+// Close releases the native parser and its borrowed response buffer. The
+// constructor's finalizer is a fallback for callers without explicit ownership.
+// The owner must not copy this handle, race Close with a reader, or submit
+// a closed handle for appending. Metadata views expire on reparse or Close.
+func (h *WALOpenMetricsScraperHashdex) Close() {
+	if h == nil || h.hashdex == 0 {
+		return
+	}
+	runtime.SetFinalizer(h, nil)
+	walHashdexDtor(h.hashdex)
+	*h = WALOpenMetricsScraperHashdex{}
+}
+
 // Parse parsing incoming slice byte with default timestamp to hashdex.
 func (h *WALOpenMetricsScraperHashdex) Parse(buffer []byte, default_timestamp int64) (uint32, error) {
+	if h.hashdex == 0 {
+		return 0, ErrScraperHashdexClosed
+	}
 	h.buffer = buffer
 	scraped, errorCode := walOpenMetricsScraperHashdexParse(h.hashdex, h.buffer, default_timestamp)
 	runtime.KeepAlive(h)
@@ -404,6 +489,9 @@ func (h *WALOpenMetricsScraperHashdex) Parse(buffer []byte, default_timestamp in
 // RangeMetadata calls f sequentially for each metadata present in the hashdex.
 // If f returns false, range stops the iteration.
 func (h *WALOpenMetricsScraperHashdex) RangeMetadata(f func(metadata WALScraperHashdexMetadata) bool) {
+	if h.hashdex == 0 {
+		return
+	}
 	mds := walOpenMetricsScraperHashdexGetMetadata(h.hashdex)
 
 	for i := range mds {

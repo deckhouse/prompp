@@ -26,14 +26,29 @@ using entrypoint::types::QueryableEncodingBimap;
 using entrypoint::types::SnapshotLSSVariantPtr;
 
 extern "C" void prompp_primitives_lss_ctor(void* args, void* res) {
-  struct Arguments {
-    LssType lss_type;
+  // The original bridge passes a type byte in a uint32. Read the extended
+  // argument only for fresh heads whose Go caller explicitly set bit 7.
+  // Other constructors (including old ones) still use the short layout.
+  struct ExtendedArguments {
+    uint32_t type_and_flags;
+    uint32_t expected_series;
   };
   struct Result {
     LssVariantPtr lss;
   };
 
-  new (res) Result{.lss = create_lss(static_cast<Arguments*>(args)->lss_type)};
+  constexpr uint8_t kReserve = 0x80;
+  const auto kind = *static_cast<const uint8_t*>(args);
+  auto lss = create_lss(static_cast<LssType>(kind & ~kReserve));
+  if ((kind & kReserve) != 0) {
+    const auto hint = static_cast<const ExtendedArguments*>(args)->expected_series;
+    // A zero hint means no preallocation. In phmap reserve(0) requests a
+    // shrink, which is unnecessary for a new index backed by the empty group.
+    if (hint != 0) {
+      std::visit([hint](auto& table) { table.reserve_id_index(hint); }, *lss);
+    }
+  }
+  new (res) Result{.lss = std::move(lss)};
 }
 
 extern "C" void prompp_primitives_lss_dtor(void* args) {
@@ -362,6 +377,29 @@ extern "C" void prompp_create_snapshot_lss(void* args, void* res) {
   };
 
   new (res) Result{.snapshot = entrypoint::types::create_snapshot_lss(*static_cast<Arguments*>(args)->lss)};
+}
+
+// A metadata request can be the first read after replay. Calling the full
+// constructor here can walk the complete sorted set to rank every label ID
+// before returning even one value. This separate entry point only pins the
+// decoding tables needed by the caller. It cannot serve sorted queries.
+extern "C" void prompp_create_unsorted_snapshot_lss(void* args, void* res) {
+  struct Arguments {
+    LssVariantPtr lss;
+  };
+  struct Result {
+    SnapshotLSSVariantPtr snapshot;
+  };
+
+  using namespace entrypoint::types;
+  auto& variant = *static_cast<Arguments*>(args)->lss;
+  // A plain decoding snapshot is enough for metadata and unsorted selectors.
+  // Leave rotation and shrink-aware resolution on the existing full path.
+  if (auto* target = std::get_if<QueryableEncodingBimap>(&variant); target && target->shrink_state().is_normal()) {
+    new (res) Result{.snapshot = std::make_unique<SnapshotLSSVariant>(std::in_place_type<SnapshotLSS>, *target)};
+    return;
+  }
+  new (res) Result{.snapshot = entrypoint::types::create_snapshot_lss(variant)};
 }
 
 extern "C" void prompp_primitives_snapshot_dtor(void* args) {

@@ -149,7 +149,7 @@ func (*HeadLoadSuite) shards(head *storage.Head) (result []*shard.Shard) {
 
 func (s *HeadLoadSuite) TestErrorCreateShardFileInOneShard() {
 	// Arrange
-	s.Require().NoError(os.Mkdir(s.headDir(), 0), os.ModeDir)
+	s.Require().NoError(os.Mkdir(s.headDir(), 0o700))
 	s.lockFileForCreation(storage.GetShardWalFilename(s.headDir(), 0))
 
 	// Act

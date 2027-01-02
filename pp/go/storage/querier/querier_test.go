@@ -3,7 +3,6 @@ package querier_test
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -70,8 +69,8 @@ func (s *QuerierSuite) SetupTest() {
 }
 
 func (s *QuerierSuite) createDataDirectory() string {
-	dataDir := filepath.Join(s.T().TempDir(), "data")
-	s.Require().NoError(os.MkdirAll(dataDir, os.ModeDir))
+	dataDir, err := storagetest.CreateDataDirectory(s.T().TempDir())
+	s.Require().NoError(err)
 	return dataDir
 }
 

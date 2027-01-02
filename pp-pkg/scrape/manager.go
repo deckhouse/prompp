@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"os"
 	"reflect"
 	"sync"
 	"time"
@@ -22,7 +23,6 @@ import (
 	pp_pkg_model "github.com/prometheus/prometheus/pp-pkg/model"
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	"github.com/prometheus/prometheus/util/osutil"
-	"github.com/prometheus/prometheus/util/pool"
 )
 
 // Adapter for implementing the [Queryable] interface and append data.
@@ -35,7 +35,8 @@ type Adapter interface {
 		commitToWal bool,
 	) (cppbridge.RelabelerStats, error)
 
-	// AppendHashdex append hashdex data to [Head].
+	// AppendHashdex borrows the hashdex and its scrape buffer for this
+	// call. All readers must finish before returning, including on errors.
 	AppendHashdex(
 		ctx context.Context,
 		hashdex cppbridge.ShardedData,
@@ -80,6 +81,7 @@ type Manager struct {
 	logger    log.Logger
 	adapter   Adapter
 	graceShut chan struct{}
+	admission *scrapeAdmission
 
 	offsetSeed uint64 // Global offsetSeed seed is used to spread scrape workload across HA setup.
 	// mtxScrape guards the fields below. It is an RWMutex so that the read-only readers — the
@@ -88,7 +90,7 @@ type Manager struct {
 	scrapeConfigs  map[string]*config.ScrapeConfig
 	scrapePools    map[string]*scrapePool
 	targetSets     map[string][]*targetgroup.Group
-	buffers        *pool.Pool
+	buffers        *scrapeBuffers
 	bufferBuilders *buildersPool
 	bufferBatches  *batchesPool
 
@@ -117,6 +119,12 @@ func NewManager(
 		logger = log.NewNopLogger()
 	}
 
+	// Read once, before registering collectors. A reload must share the
+	// same capacity with any old loops still completing their last scrape.
+	admission, err := newScrapeAdmission(os.Getenv(scrapeMaxInflightEnv))
+	if err != nil {
+		return nil, err
+	}
 	sm, err := newScrapeMetrics(registerer)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create scrape manager due to error: %w", err)
@@ -124,11 +132,19 @@ func NewManager(
 
 	reportStatelessRelabeler, err := cppbridge.NewStatelessRelabeler([]*cppbridge.RelabelConfig{})
 	if err != nil {
+		sm.Unregister()
 		return nil, fmt.Errorf("failed creating report stateless relabeler: %w", err)
+	}
+	if admission != nil {
+		if err := registerer.Register(admission); err != nil {
+			sm.Unregister()
+			return nil, fmt.Errorf("failed registering scrape admission metrics: %w", err)
+		}
 	}
 
 	m := &Manager{
 		adapter:                  adapter,
+		admission:                admission,
 		opts:                     o,
 		logger:                   logger,
 		newScrapeFailureLogger:   newScrapeFailureLogger,
@@ -137,7 +153,7 @@ func NewManager(
 		graceShut:                make(chan struct{}),
 		triggerReload:            make(chan struct{}, 1),
 		metrics:                  sm,
-		buffers:                  pool.New(1e3, 100e6, 3, func(sz int) any { return make([]byte, 0, sz) }),
+		buffers:                  newScrapeBuffers(100e6),
 		bufferBuilders:           newBuildersPool(),
 		bufferBatches:            newbatchesPool(),
 		reportStatelessRelabeler: reportStatelessRelabeler,
@@ -171,6 +187,9 @@ func (m *Manager) Run(tsets <-chan map[string][]*targetgroup.Group) error {
 
 // UnregisterMetrics unregisters manager metrics.
 func (m *Manager) UnregisterMetrics() {
+	if m.admission != nil {
+		m.metrics.reg.Unregister(m.admission)
+	}
 	m.metrics.Unregister()
 }
 
@@ -221,6 +240,7 @@ func (m *Manager) reload() {
 				m.bufferBatches,
 				m.opts,
 				m.metrics,
+				m.admission,
 			)
 			if err != nil {
 				m.metrics.targetScrapePoolsFailed.Inc()

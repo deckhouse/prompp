@@ -63,15 +63,26 @@ type serializedLabelSetWriteStep struct {
 // LabelSetSnapshot
 //
 
-// LabelSetSnapshot go container for snapshot from LabelSetStorage.
+// LabelDomain identifies the immutable ID-to-label assignment. A new snapshot
+// gets a new token. This is NOT a version of the postings or sample values.
+func (lss *LabelSetSnapshot) LabelDomain() *byte { return lss.labelDomain }
+
+// LabelSetSnapshot pins the native decoding tables for active readers.
+// A label-only view cannot be promoted in place when an ordered query arrives.
 type LabelSetSnapshot struct {
+	unsortedOnly      bool
+	labelDomain       *byte
 	pointer           uintptr
 	gcDestroyDetector *uint64 // field for the GC to destroy the structure.
 }
 
 // newLabelSetSnapshot init new LabelSetSnapshot.
 func newLabelSetSnapshot(snapshotPtr uintptr) *LabelSetSnapshot {
-	lsst := &LabelSetSnapshot{pointer: snapshotPtr, gcDestroyDetector: &gcDestroyDetector}
+	// Layouts may outlive this snapshot. A live *byte keeps its identity
+	// unique without retaining the native tables. A raw native address can
+	// be recycled after finalization, and Go may give distinct zero-sized
+	// objects the same address. Either could turn a new ID into a false hit.
+	lsst := &LabelSetSnapshot{labelDomain: new(byte), pointer: snapshotPtr, gcDestroyDetector: &gcDestroyDetector}
 	runtime.SetFinalizer(lsst, func(l *LabelSetSnapshot) {
 		primitivesSnapshotDtor(l.pointer)
 
@@ -106,6 +117,13 @@ func (lss *LabelSetSnapshot) RangeLabelSet(lsID uint32, do func(l Label) error) 
 // Query returns the matches for selector. The caller must close the result.
 // With sortSeries the ids are ordered by label sets; otherwise they stay in ascending series id order.
 func (lss *LabelSetSnapshot) Query(selector uintptr, sortSeries bool) *LSSQueryResult {
+	// A selector is a one-shot native allocation. Consume it even on
+	// invalid use, but never dereference a missing rank table.
+	if sortSeries && lss.unsortedOnly {
+		matches, _ := primitivesSnapshotQuery(lss.pointer, selector, false)
+		runtime.KeepAlive(lss)
+		return newLSSQueryResult(matches, LSSQueryStatusMissingSortIndex)
+	}
 	result := newLSSQueryResult(primitivesSnapshotQuery(lss.pointer, selector, sortSeries))
 	runtime.KeepAlive(lss)
 	return result
@@ -141,6 +159,9 @@ func (m *IdsMapping) IsEmpty() bool {
 // CopyAddedSeries copy the label sets from the source lss to the destination lss
 // that were added source lss.
 func (lss *LabelSetSnapshot) CopyAddedSeries(bitsetSeries *BitsetSeries, destination *LabelSetStorage) *IdsMapping {
+	if lss.unsortedOnly {
+		panic("cppbridge: copying series requires a full label-set snapshot")
+	}
 	idsMapping := &IdsMapping{
 		pointer:           primitivesSnapshotLSSCopyAddedSeries(lss.pointer, bitsetSeries.pointer, destination.pointer),
 		gcDestroyDetector: &gcDestroyDetector,

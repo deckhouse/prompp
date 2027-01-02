@@ -96,7 +96,7 @@ class SnapshotWriter {
 class SnapshotReader {
  public:
   template <class Visitor>
-  static void visit(std::span<const uint8_t> buffer, Visitor&& visitor) {
+  static void visit(std::span<const uint8_t> buffer, Visitor&& visitor, uint32_t last_id = UINT32_MAX) {
     EncodingChunkLengthSequence::encoder_type length_encoder;
     EncodingChunkIDSequence::encoder_type id_encoder;
 
@@ -105,7 +105,7 @@ class SnapshotReader {
     auto chunk_id = EncodingChunkIDSequence::create_read_iterator(buffer, id_encoder);
     const uint8_t* payload_begin = buffer.data();
 
-    for (; ls_id != BareBones::Bitset::IteratorSentinel{}; ++ls_id, ++chunk_length, ++chunk_id) {
+    for (; ls_id != BareBones::Bitset::IteratorSentinel{} && *ls_id <= last_id; ++ls_id, ++chunk_length, ++chunk_id) {
       const uint32_t payload_byte_count = *chunk_length;
       visitor(SnapshotChunkView{*ls_id, static_cast<uint8_t>(*chunk_id), {payload_begin, payload_byte_count}});
       payload_begin += payload_byte_count;

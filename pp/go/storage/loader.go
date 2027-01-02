@@ -58,6 +58,13 @@ func (l *Loader) loadHead(
 	generation uint64,
 	readOnly bool,
 ) (*Head, error) {
+	// A recovered writable head can also rotate while persistence runs.
+	// Keep its temporary files owned across the proxy-to-keeper transition.
+	// A read-only load also opens files in this head's directory. Even if
+	// some shards report errors below, we return a head to the caller and
+	// transfer the release callback to it. A deferred release here would
+	// make its snapshots eligible for recovery while they are still open.
+	releaseHead := headRecord.AcquireHead()
 	headID := headRecord.ID()
 	headDir := filepath.Join(l.dataDir, headID)
 	numberOfShards := headRecord.NumberOfShards()
@@ -110,7 +117,7 @@ func (l *Loader) loadHead(
 		headID,
 		shards,
 		shard.NewPerGoroutineShard[*Wal],
-		headRecord.Acquire(),
+		releaseHead,
 		generation,
 		l.registerer,
 	)

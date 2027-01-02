@@ -1,8 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <vector>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <parallel_hashmap/phmap.h>
@@ -295,6 +300,163 @@ class StaleNaNsState {
 
 // Cache stateless cache for relabeler.
 class Cache {
+  // The input LSS assigns IDs consecutively while a target is relabeled.
+  // A full hash slot per ID wastes memory and turns subsequent ordered
+  // scrapes into random probes. Keep each dense update as an immutable
+  // range. The input ID is implicit, but every lookup still checks bounds
+  // and holes. A range belongs to just one Cache and thus one LSS lifetime.
+  struct Run {
+    uint32_t first, last;
+    uint32_t base[2];
+    unsigned shard_bits;
+    std::vector<uint16_t> local;
+    std::vector<uint32_t> absolute;
+
+    [[nodiscard]] PROMPP(inline) bool lookup(uint32_t id, CacheValue& result) const noexcept {
+      if (id < first || id > last) {
+        return false;
+      }
+      if (!local.empty()) {
+        const auto word = local[id - first];
+        if (word == UINT16_MAX) {
+          return false;
+        }
+        const auto shard = static_cast<uint16_t>(word & 1);
+        result = {base[shard] + (word >> 1), shard};
+      } else {
+        const auto word = absolute[id - first];
+        if (word == UINT32_MAX) {
+          return false;
+        }
+        result = {word >> shard_bits, static_cast<uint16_t>(word & ((1U << shard_bits) - 1))};
+      }
+      return true;
+    }
+  };
+
+  std::vector<Run> runs_;
+  size_t dense_size_{};
+  size_t dense_bytes_{};
+  // One past every key ever inserted, including sparse ones. Widen *before*
+  // adding one, so UINT32_MAX never wraps into an apparently empty cache.
+  uint64_t high_water_{};
+
+  [[nodiscard]] PROMPP(inline) bool find_dense(uint32_t id, CacheValue& result, size_t* hint = nullptr) const noexcept {
+    if (runs_.empty() || id > runs_.back().last) {
+      return false;
+    }
+    // An ordered scrape normally stays inside the last run. The caller
+    // owns the hint. Never put mutable state in a cache shared by readers.
+    // A stale hint cannot produce a false hit: lookup checks both bounds
+    // and the empty marker before returning any output ID.
+    if (hint && *hint < runs_.size() && runs_[*hint].lookup(id, result)) {
+      return true;
+    }
+
+    // Conventional lower_bound paid a branch miss at each level on
+    // shuffled scrapes. Shrink the range without a data-dependent loop
+    // count, then count the ends before id in the remaining small span.
+    // The last end is >= id by construction, so skip its comparison.
+    size_t offset = 0;
+    size_t n = runs_.size();
+    while (n > 8) {
+      const size_t half = n / 2;
+      offset = runs_[offset + half - 1].last < id ? offset + half : offset;
+      n -= half;
+    }
+    size_t index = offset;
+    for (size_t k = 0; k + 1 < n; ++k) {
+      index += runs_[offset + k].last < id;
+    }
+    if (hint) {
+      *hint = index;
+    }
+    return runs_[index].lookup(id, result);
+  }
+
+  // New, non-overlapping batches only. No sort, no rewrite of old keys
+  // and no optimistic equality based on a hash. Wide, interleaved or
+  // sparse updates retain the existing full-width map and first-wins rule.
+  bool try_dense(const Primitives::Go::SliceView<RelabelerStateUpdate>& shards) {
+    constexpr size_t kMinBatch = 64;
+    size_t count = 0;
+    for (const auto& shard : shards) {
+      count += shard.size();
+    }
+    if (count < kMinBatch || shards.size() > UINT16_MAX + 1U) {
+      return false;
+    }
+
+    uint32_t first = UINT32_MAX, last = 0;
+    uint32_t base[2] = {UINT32_MAX, UINT32_MAX};
+    uint32_t max_id = 0;
+    bool local = shards.size() <= 2;
+    for (uint32_t i = 0; i < shards.size(); ++i) {
+      uint32_t low = UINT32_MAX, high = 0;
+      for (const auto& item : shards[i]) {
+        first = std::min(first, item.incoming_ls_id);
+        last = std::max(last, item.incoming_ls_id);
+        low = std::min(low, item.relabeled_ls_id);
+        high = std::max(high, item.relabeled_ls_id);
+      }
+      max_id = std::max(max_id, high);
+      if (local && !shards[i].empty()) {
+        base[i] = low;
+        local = high - low < (UINT16_MAX >> 1);
+      }
+    }
+    const uint64_t span = uint64_t{last} - first + 1;
+    // The span limit bounds the temporary allocation even before deduplication.
+    // A batch that fills holes in an earlier run also comes here. Route that
+    // entire batch through add_relabel so an old dense mapping always wins.
+    if (first < high_water_ || span > count + count / 2 || span > SIZE_MAX / sizeof(uint32_t)) {
+      return false;
+    }
+    // Up to two output shards generally allocate contiguous target IDs too.
+    // A per-shard base makes 15-bit deltas safe even near UINT32_MAX. For
+    // wider ranges use absolute IDs with enough low bits for all shards.
+    // All-ones denotes a hole, never an input key or actual target value.
+    const unsigned bits = std::bit_width(static_cast<uint32_t>(shards.size() - 1));
+    if (!local && max_id >= (UINT32_MAX >> bits)) {
+      return false;
+    }
+    Run run{first, last, {base[0], base[1]}, bits, {}, {}};
+    size_t occupied = 0;
+    if (local) {
+      run.local.assign(span, UINT16_MAX);
+      for (uint32_t i = 0; i < shards.size(); ++i) {
+        for (const auto& item : shards[i]) {
+          auto& slot = run.local[item.incoming_ls_id - first];
+          if (slot == UINT16_MAX) {
+            slot = static_cast<uint16_t>(((item.relabeled_ls_id - base[i]) << 1) | i);
+            ++occupied;
+          }
+        }
+      }
+    } else {
+      run.absolute.assign(span, UINT32_MAX);
+      for (uint32_t i = 0; i < shards.size(); ++i) {
+        for (const auto& item : shards[i]) {
+          auto& slot = run.absolute[item.incoming_ls_id - first];
+          if (slot == UINT32_MAX) {
+            slot = (item.relabeled_ls_id << bits) | i;
+            ++occupied;
+          }
+        }
+      }
+    }
+    // A burst of duplicate inputs must not leave a mostly empty run behind.
+    if (span > occupied + occupied / 2) {
+      return false;
+    }
+    const size_t bytes = run.local.capacity() * sizeof(uint16_t) + run.absolute.capacity() * sizeof(uint32_t);
+    runs_.push_back(std::move(run));
+    dense_bytes_ += bytes;
+    dense_size_ += occupied;
+    high_water_ = uint64_t{last} + 1;
+    return true;
+  }
+
   size_t cache_allocated_memory_{0};
   phmap::parallel_flat_hash_map<uint32_t, CacheValue, std::hash<uint32_t>, std::equal_to<>, BareBones::Allocator<std::pair<const uint32_t, CacheValue>>>
       cache_relabel_{{}, {}, BareBones::Allocator<std::pair<const uint32_t, CacheValue>>{cache_allocated_memory_}};
@@ -304,7 +466,7 @@ class Cache {
  public:
   // allocated_memory return size of allocated memory for caches.
   [[nodiscard]] PROMPP(inline) size_t allocated_memory() const noexcept {
-    return cache_allocated_memory_ + cache_keep_.getSizeInBytes() + cache_drop_.getSizeInBytes();
+    return cache_allocated_memory_ + dense_bytes_ + runs_.capacity() * sizeof(Run) + cache_keep_.getSizeInBytes() + cache_drop_.getSizeInBytes();
   }
 
   // add_drop add ls id to drop cache.
@@ -319,6 +481,11 @@ class Cache {
 
   // add_relabel add ls id to relabel cache.
   PROMPP(inline) void add_relabel(const uint32_t ls_id, const uint32_t relabeled_ls_id, const uint16_t relabeled_shard_id) noexcept {
+    CacheValue ignored;
+    if (find_dense(ls_id, ignored)) {
+      return;  // Same first-wins behavior as emplace, including repeated batches.
+    }
+    high_water_ = std::max(high_water_, uint64_t{ls_id} + 1);
     cache_relabel_.emplace(ls_id, CacheValue{.ls_id = relabeled_ls_id, .shard_id = relabeled_shard_id});
   }
 
@@ -334,7 +501,7 @@ class Cache {
     }
 
     return std::bit_cast<double>(cache_drop_.cardinality()) /
-           std::bit_cast<double>(cache_drop_.cardinality() + cache_keep_.cardinality() + cache_relabel_.size());
+           std::bit_cast<double>(cache_drop_.cardinality() + cache_keep_.cardinality() + cache_relabel_.size() + dense_size_);
   }
 
   struct CheckResult {
@@ -363,11 +530,17 @@ class Cache {
     return {};
   }
 
-  PROMPP(inline) CheckResult check_input(uint32_t ls_id) {
+  PROMPP(inline) CheckResult check_input(uint32_t ls_id, size_t* hint = nullptr) {
     if (cache_drop_.contains(ls_id)) {
       return {.status = CheckResult::Status::kDrop};
     }
 
+    CacheValue value;
+    if (find_dense(ls_id, value, hint)) {
+      return {.status = CheckResult::Status::kRelabel, .shard_id = value.shard_id, .ls_id = value.ls_id, .source_ls_id = ls_id};
+    }
+    // A later sparse update can fill a hole without rewriting the immutable
+    // run. Landing inside its interval is insufficient to rule out a map hit.
     if (const auto it = cache_relabel_.find(ls_id); it != cache_relabel_.end()) {
       return {.status = CheckResult::Status::kRelabel, .shard_id = it->second.shard_id, .ls_id = it->second.ls_id, .source_ls_id = ls_id};
     }
@@ -383,12 +556,66 @@ class Cache {
     return {};
   }
 
+  // Consider the complete transposed update at once. A single output
+  // shard usually contains only half of an otherwise contiguous input run.
+  void update_all(const Primitives::Go::SliceView<RelabelerStateUpdate>& shards) {
+    if (!try_dense(shards)) {
+      for (size_t i = 0; i < shards.size(); ++i) {
+        update(shards[i], static_cast<uint16_t>(i));
+      }
+    }
+  }
+
   // third stage
   // update add to cache relabled data.
   PROMPP(inline) void update(const RelabelerStateUpdate& relabeler_state_update, const uint16_t relabeled_shard_id) {
     for (const auto& update : relabeler_state_update) {
       add_relabel(update.incoming_ls_id, update.relabeled_ls_id, relabeled_shard_id);
     }
+  }
+};
+
+// A stable exporter often repeats the order in which a shard first assigned
+// input IDs. A verified successor lets a cache hit avoid probing a large,
+// randomly accessed ID table. Never retain this hint beyond the read pass:
+// other targets, later scrapes and new heads have independent ID sequences.
+class ScrapeInputLookup {
+  static constexpr uint8_t kMissBudget = 4;
+  size_t run_hint_{};  // A numeric index only, checked on every use.
+  uint32_t next_{UINT32_MAX};
+  uint8_t remaining_;
+
+ public:
+  explicit ScrapeInputLookup(bool enabled) noexcept : remaining_(enabled ? kMissBudget : 0) {}
+
+  template <class InputLSS, class TargetLSS, class LabelSet>
+  PROMPP(inline) Cache::CheckResult check(const InputLSS& input_lss, const TargetLSS& target_lss, Cache& cache, LabelSet& labels, size_t hash) {
+    if (remaining_ == 0) {
+      return cache.check(input_lss, target_lss, labels, hash);
+    }
+
+    if (next_ != UINT32_MAX) {
+      // The hint is never proof of identity. Use the same full name/value
+      // comparison as EncodingBimap::find under the same LSS read lock.
+      // Even a matching input still needs THIS target's relabel/drop entry.
+      if (next_ < input_lss.next_item_index() && input_lss[next_] == labels) {
+        const auto hit = cache.check_input(next_, &run_hint_);
+        if (hit.status != Cache::CheckResult::kNotFound) {
+          ++next_;
+          remaining_ = kMissBudget;
+          return hit;
+        }
+      }
+      // Random order should cost only a few extra label comparisons. On an
+      // isolated gap or duplicate, resynchronise using the ordinary lookup.
+      --remaining_;
+    }
+
+    const auto found = cache.check(input_lss, target_lss, labels, hash);
+    // The next key is in the input dictionary. A keep hit reports a target
+    // ID and a drop reports no source ID, so neither can seed this prediction.
+    next_ = found.status == Cache::CheckResult::kRelabel ? found.source_ls_id + 1 : UINT32_MAX;
+    return found;
   }
 };
 
@@ -546,9 +773,12 @@ class PerGoroutineRelabeler {
                                                                     Primitives::Timestamp def_timestamp) {
     bool result{true};
     size_t samples_count{};
+    // Restrict the prediction to scrapes. Keep the existing stop/resume
+    // point, sample limits, stale tracking and timestamp handling intact.
     const auto& floats = hashdex.floats();
+    ScrapeInputLookup lookup(def_timestamp != Primitives::kNullTimestamp);
     const size_t handled_series = fill_inner_series(floats, floats.begin(), shards_inner_series, [&](auto& item) {
-      const auto check_result = cache.check(input_lss, target_lss, timeseries_buf_.label_set(), item.hash());
+      const auto check_result = lookup.check(input_lss, target_lss, cache, timeseries_buf_.label_set(), item.hash());
       switch (check_result.status) {
         case Cache::CheckResult::kNotFound: {
           result = false;
@@ -865,7 +1095,7 @@ class PerGoroutineRelabeler {
       }
       stats.samples_added += timeseries_buf_.samples().size();
       return true;
-    });
+    }, &target_lss);
   }
 
   // input_transition_relabeling_from_cache transparent relabeling with only reading from the lss.
@@ -890,7 +1120,7 @@ class PerGoroutineRelabeler {
 
       result = false;
       return false;
-    });
+    }, &target_lss);
 
     resume_position_ = result ? 0 : handled_series;
     return result;
@@ -917,13 +1147,20 @@ class PerGoroutineRelabeler {
   }
 
   // fill_inner_series returns the number of this shard's series for which the handler returned true.
-  template <hashdex::HashdexFloats Floats, class Handler>
-  size_t fill_inner_series(const Floats& floats, auto floats_it, SeriesContainer<InnerSeries>& shards_inner_series, Handler handler) {
+  template <hashdex::HashdexFloats Floats, class Handler, class LocalLSS = void>
+  size_t fill_inner_series(const Floats& floats, auto floats_it, SeriesContainer<InnerSeries>& shards_inner_series, Handler handler,
+                           LocalLSS* local_lss = nullptr) {
     assert(number_of_shards_ > 0);
 
     const size_t n = std::min(static_cast<size_t>(floats.size()), static_cast<size_t>((floats.size() * 1.1) / number_of_shards_));
-    for (uint16_t i = 0; i < number_of_shards_; ++i) {
-      shards_inner_series[i].reserve(n);
+    if constexpr (!std::is_void_v<LocalLSS>) {
+      // A transparent write cannot move a series across shards. Reserving
+      // the whole row allocated S buffers per shard for one diagonal entry.
+      shards_inner_series[shard_id_].reserve(n);
+    } else {
+      for (uint16_t i = 0; i < number_of_shards_; ++i) {
+        shards_inner_series[i].reserve(n);
+      }
     }
 
     size_t handled_series = 0;
@@ -933,6 +1170,9 @@ class PerGoroutineRelabeler {
       }
 
       timeseries_buf_.clear();
+      if constexpr (requires { local_lss->prefetch_series(floats_it->hash()); }) {
+        local_lss->prefetch_series(floats_it->hash());
+      }
       floats_it->read(timeseries_buf_);
 
       if (!handler(*floats_it)) {

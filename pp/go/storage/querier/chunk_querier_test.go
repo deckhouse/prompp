@@ -2,7 +2,6 @@ package querier_test
 
 import (
 	"context"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -51,8 +50,8 @@ func (s *ChunkQuerierSuite) SetupTest() {
 }
 
 func (s *ChunkQuerierSuite) createDataDirectory() string {
-	dataDir := filepath.Join(s.T().TempDir(), "data")
-	s.Require().NoError(os.MkdirAll(dataDir, os.ModeDir))
+	dataDir, err := storagetest.CreateDataDirectory(s.T().TempDir())
+	s.Require().NoError(err)
 	return dataDir
 }
 

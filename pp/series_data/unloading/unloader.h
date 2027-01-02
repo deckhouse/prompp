@@ -32,8 +32,21 @@ class Unloader {
   void unload() {
     for (const auto chunk : unloaded_chunks_) {
       if (can_trim(chunk.ls_id)) {
-        get_chunk_stream(storage_, chunk.ls_id, chunk.chunk_id).trim_lower_bytes(chunk.trim_bytes);
-        storage_.unloaded_series_bitmap.set(chunk.ls_id);
+        auto& stream = get_chunk_stream(storage_, chunk.ls_id, chunk.chunk_id);
+        if (storage_.pinned_series_bitmap.is_set(chunk.ls_id)) [[unlikely]] {
+          // A range may have returned a shared view of this resident chunk
+          // between snapshot creation and commit. An earlier trim still makes
+          // this commit mandatory. Detach the suffix so the view stays intact.
+          // Snapshot records contain whole bytes. Appends since preparation
+          // may end partway through a byte, so copy the exact remaining bits.
+          // The loader will prepend the snapshotted bytes once on restore.
+          typename Storage::CompactBitSequence suffix;
+          suffix.push_back_bytes(stream.raw_bytes() + chunk.trim_bytes, stream.size_in_bits() - BareBones::Bit::to_bits(chunk.trim_bytes));
+          stream = std::move(suffix);
+        } else {
+          stream.trim_lower_bytes(chunk.trim_bytes);
+        }
+        storage_.mark_chunk_unloaded(chunk.ls_id, chunk.chunk_id);
       }
     }
 
@@ -101,10 +114,17 @@ class Unloader {
         continue;
       }
 
+      // Both the snapshot and the trim descriptor use an 8-bit ordinal.
+      // Keep later chunks resident so neither operation aliases chunk zero.
+      const uint32_t chunk_id = storage_.get_open_chunk_index(ls_id);
+      if (chunk_id > Storage::kLastSnapshotChunk) [[unlikely]] {
+        continue;
+      }
+
       unloaded_chunks_.emplace_back(ChunkSize{
           .ls_id = ls_id,
           .trim_bytes = static_cast<uint16_t>(BareBones::Bit::to_bytes(bitseq.size_in_bits())),
-          .chunk_id = static_cast<uint8_t>(storage_.get_open_chunk_index(ls_id)),
+          .chunk_id = static_cast<uint8_t>(chunk_id),
       });
     }
   }

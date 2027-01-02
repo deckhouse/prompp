@@ -282,6 +282,13 @@ func (*concatShardSeriesSet) Warnings() annotations.Annotations {
 
 // invalidate drops the current and unvisited shard sets before the result's buffers are released.
 func (s *concatShardSeriesSet) invalidate() {
+	// Only unvisited shards remain in sets. currentSet and any earlier
+	// cursor may already have exposed series pointers via At.
+	for _, set := range s.sets {
+		if shard, ok := set.(*InstantSeriesSet); ok {
+			shard.releaseSlots()
+		}
+	}
 	s.sets = nil
 	s.currentSet = nil
 }

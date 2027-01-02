@@ -111,7 +111,33 @@ class Querier {
     assert(ids.size() == first.cardinality);
     for (auto it = std::next(selector.matchers.begin()); it != selector.matchers.end(); ++it) {
       if (it->is_positive()) {
-        ids = filter<true>(ids, *it);
+        // A small metric posting often meets a broad regexp. Merging many
+        // much longer lists through a heap scans unrelated series. In this
+        // case only, inspect the current candidates in their original order.
+        // Missing labels must fail this *positive* matcher. Matchers that
+        // accept a missing label use label_value_filters further below.
+        if (!it->required_values.value_ids.empty() && it->cardinality / 16 >= ids.size()) {
+          // Each row emits at most one ID. The write cursor cannot pass the
+          // current input, so later posting intersections still receive sorted
+          // candidates without a second allocation. The 16x cutoff only selects
+          // a traversal strategy and must never change which rows survive.
+          const auto& allowed = it->required_values;
+          auto write = ids.begin();
+          for (const auto id : ids) {
+            const auto row = label_rows[id];
+            for (auto label = row.begin(); label != row.end(); ++label) {
+              if (label.name_id() == allowed.name_id) {
+                if (std::ranges::binary_search(allowed.value_ids, label.value_id())) {
+                  *write++ = id;
+                }
+                break;
+              }
+            }
+          }
+          ids = ids.first(static_cast<size_t>(write - ids.begin()));
+        } else {
+          ids = filter<true>(ids, *it);
+        }
       } else if (it->is_negative()) {
         ids = filter<false>(ids, *it);
       }

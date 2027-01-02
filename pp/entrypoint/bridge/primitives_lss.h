@@ -275,6 +275,13 @@ void prompp_primitives_lss_get_label_name_ids(void* args, void* res);
 void prompp_create_snapshot_lss(void* args, void* res);
 
 /**
+ * @brief Create a label-only snapshot without building the global sort index.
+ * @param args pointer to the source LSS handle
+ * @param res destination snapshot handle, for unsorted reads only
+ */
+void prompp_create_unsorted_snapshot_lss(void* args, void* res);
+
+/**
  * @brief Destroy Primitives snapshot LSS.
  *
  * @param args {

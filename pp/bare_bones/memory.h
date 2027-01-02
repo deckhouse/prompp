@@ -300,7 +300,7 @@ class SharedPtr {
   }
 
   PROMPP(inline) void reallocate(uint32_t old_size, uint32_t new_size) {
-    if (non_atomic_is_unique()) [[likely]] {
+    if (is_unique()) [[likely]] {
       non_atomic_reallocate(new_size);
     } else {
       const SharedPtr old(std::move(*this));
@@ -325,6 +325,14 @@ class SharedPtr {
     }
 
     return 0;
+  }
+
+  // A serialized query view can drop its reference outside the shard lock.
+  // Acquire the previous owner's release before reusing or freeing its bytes.
+  // As before, the caller must prevent new copies of this handle during writes.
+  [[nodiscard]] PROMPP(inline) bool is_unique() noexcept {
+    const auto block = control_block();
+    return block == nullptr || block->atomic_ref_count().load(std::memory_order_acquire) == 1;
   }
 
   [[nodiscard]] PROMPP(inline) bool non_atomic_is_unique() const noexcept {
@@ -384,7 +392,9 @@ class SharedPtr {
 
   PROMPP(inline) void dec_ref_counter() noexcept {
     if (auto block = control_block(); block != nullptr) [[likely]] {
-      if (block->ref_count() == 1) [[likely]] {
+      // Keep the single-owner fast path without mixing plain and atomic
+      // accesses when a result view and the writer release concurrently.
+      if (is_unique()) [[likely]] {
         destroy();
       } else {
         if (--block->atomic_ref_count() == 0) [[unlikely]] {

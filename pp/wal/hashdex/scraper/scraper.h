@@ -211,9 +211,37 @@ class Scraper {
       tokenizer.next();
     }
 
+    bool normalized = false;
     if (tokenizer.token() == Token::kBraceOpen) [[likely]] {
-      if (const auto error = tokenize_label_set<validation_mode>(have_metric_name); error != Error::kNoError) {
-        return error;
+      bool plain = false;
+      // The fast scanner does not unescape or validate individual strings.
+      // Only use it after whole-buffer UTF-8 validation and an unquoted
+      // metric name. OpenMetrics and the per-token validator keep their
+      // existing grammars and error handling.
+      if constexpr (validation_mode == Utf8ValidationMode::kWholeInput && std::same_as<Parser, PrometheusParser>) {
+        if (have_metric_name && !labels_[0].value.is_empty()) {
+          auto previous = Prometheus::kMetricLabelName;
+          normalized = true;
+          const auto buffer = tokenizer.buffer();
+          plain = tokenizer.try_plain_label_set([&](std::string_view name, std::string_view value) {
+            // Strict order proves uniqueness, including the synthetic
+            // __name__. Unsorted rows still use the usual sort and check.
+            normalized = normalized && previous < name;
+            previous = name;
+            labels_.push_back(MarkedLabel{MarkedString::create(name, buffer), MarkedString::create(value, buffer)});
+          });
+          if (!plain) [[unlikely]] {
+            // Plain pairs before the last committed comma are final.
+            // Resume the ordinary lexer at the first uncommitted name,
+            // then normalize the entire list, including the fast prefix.
+            normalized = false;
+          }
+        }
+      }
+      if (!plain) {
+        if (const auto error = tokenize_label_set<validation_mode>(have_metric_name); error != Error::kNoError) {
+          return error;
+        }
       }
 
       tokenizer.next_non_whitespace();
@@ -229,7 +257,7 @@ class Scraper {
       return error;
     }
 
-    return encode_metric_data(metric_offset);
+    return encode_metric_data(metric_offset, normalized);
   }
 
   template <Utf8ValidationMode validation_mode>
@@ -344,15 +372,21 @@ class Scraper {
     return parser_.parse_timestamp(marked_sample_.sample.timestamp(), marked_sample_.has_ts);
   }
 
-  [[nodiscard]] Error encode_metric_data(const uint64_t metric_offset) noexcept {
-    // A label with an empty value is the same as no label, so it cannot be a duplicate.
-    const auto empty_tail = std::ranges::remove_if(labels_, [](const MarkedLabel& label) PROMPP(lambda_inline) { return label.value.is_empty(); });
-    labels_.erase(empty_tail.begin(), empty_tail.end());
+  [[nodiscard]] Error encode_metric_data(const uint64_t metric_offset, bool normalized) noexcept {
+    // The plain scanner accepts only nonempty values. Together with strict
+    // name ordering, that guarantees the same canonical label sequence as
+    // the fallback below. Even one empty value requires normalization before
+    // hashing, or one series could be routed to two different shards.
+    if (!normalized) {
+      // A label with an empty value is the same as no label, so it cannot be a duplicate.
+      const auto empty_tail = std::ranges::remove_if(labels_, [](const MarkedLabel& label) PROMPP(lambda_inline) { return label.value.is_empty(); });
+      labels_.erase(empty_tail.begin(), empty_tail.end());
 
-    const auto name = [buffer = parser_.tokenizer().buffer()](const MarkedLabel& label) PROMPP(lambda_inline) { return label.name.view(buffer); };
-    std::ranges::sort(labels_, {}, name);
-    if (std::ranges::adjacent_find(labels_, std::ranges::equal_to{}, name) != labels_.end()) [[unlikely]] {
-      return Error::kDuplicateLabelName;
+      const auto name = [buffer = parser_.tokenizer().buffer()](const MarkedLabel& label) PROMPP(lambda_inline) { return label.name.view(buffer); };
+      std::ranges::sort(labels_, {}, name);
+      if (std::ranges::adjacent_find(labels_, std::ranges::equal_to{}, name) != labels_.end()) [[unlikely]] {
+        return Error::kDuplicateLabelName;
+      }
     }
 
     metric_buffer_.add_metric(metric_offset);

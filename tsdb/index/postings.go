@@ -893,9 +893,13 @@ func FindIntersectingPostings(p Postings, candidates []Postings) (indexes []int,
 		if !p.Seek(h.at()) {
 			return indexes, p.Err()
 		}
-		if p.At() == h.at() {
+		// Seek returned the first selector ref at or above the heap minimum.
+		// If it is larger, no candidate ref in [minimum, target) can match.
+		// An exact hit consumes the candidate only. Other candidates can
+		// still match the same selector ref on the next pass.
+		if target := p.At(); target == h.at() {
 			indexes = append(indexes, h.popIndex())
-		} else if err := h.next(); err != nil {
+		} else if err := h.advance(target); err != nil {
 			return nil, err
 		}
 	}
@@ -938,18 +942,47 @@ func (h *postingsWithIndexHeap) popIndex() int {
 // at provides the storage.SeriesRef where root Postings is pointing at this moment.
 func (h postingsWithIndexHeap) at() storage.SeriesRef { return h[0].p.At() }
 
-// next performs the Postings.Next() operation on the root of the heap, performing the related operation on the heap
-// and conveniently returning the result of calling Postings.Err() if the result of calling Next() was false.
-// If Next() succeeds, heap is fixed to move the root to its new position, according to its Postings.At() value.
-// If Next() returns fails and there's no error reported by Postings.Err(), then root is marked as removed and heap is fixed.
+// advance moves the smallest candidate toward the current selector reference.
+// The selector has already skipped any smaller references. On a block where
+// the matching metric sorts late, advancing one entry per heap.Fix can visit
+// millions of unrelated series before finding the first matching label.
+//
+// Only seek within the two flat representations. Wrapped iterators can have
+// side effects or report errors on Next. Prefer the cheaper sequential step
+// for short gaps and keep 64-bit references out of the uint32 block search.
+func (h *postingsWithIndexHeap) advance(target storage.SeriesRef) error {
+	p := (*h)[0].p
+	// Next already removed At() from the backing slice. Look at the
+	// second remaining element to require at least two refs below target
+	// before paying for binary search. The block encoding uses four bytes
+	// per reference. A short tail must stay on the sequential path.
+	switch it := p.(type) {
+	case *bigEndianPostings:
+		if target > math.MaxUint32 || len(it.list) < 8 || binary.BigEndian.Uint32(it.list[4:]) >= uint32(target) {
+			return h.next()
+		}
+	case *ListPostings:
+		if len(it.list) < 2 || it.list[1] >= target {
+			return h.next()
+		}
+	default:
+		return h.next()
+	}
+	return h.fixRoot(p.Seek(target))
+}
+
+// next advances the smallest candidate by one reference.
 func (h *postingsWithIndexHeap) next() error {
-	pi := (*h)[0]
-	next := pi.p.Next()
-	if next {
+	return h.fixRoot((*h)[0].p.Next())
+}
+
+// fixRoot restores the heap after advancing the root or removes it on exhaustion.
+func (h *postingsWithIndexHeap) fixRoot(ok bool) error {
+	if ok {
 		heap.Fix(h, 0)
 		return nil
 	}
-
+	pi := (*h)[0]
 	if err := pi.p.Err(); err != nil {
 		return fmt.Errorf("postings %d: %w", pi.index, err)
 	}

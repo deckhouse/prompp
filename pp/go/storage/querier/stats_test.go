@@ -476,7 +476,7 @@ func (s *QuerierStatsSuite) TestRegistrationAndSources() {
 		}
 	}
 
-	s.Equal(208, series)
+	s.Equal(212, series)
 }
 
 func (s *QuerierStatsSuite) TestRotationWithDifferentShardCount() {
@@ -684,7 +684,7 @@ func (s *QuerierStatsSuite) TestUnexecutedStagesAreZero() {
 		}
 	}
 
-	s.Equal(104, series)
+	s.Equal(106, series)
 }
 
 func (s *QuerierStatsSuite) assertHistogramAfterRelease() {

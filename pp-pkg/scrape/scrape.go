@@ -33,7 +33,6 @@ import (
 	"github.com/prometheus/prometheus/pp/go/cppbridge"
 	pp_model "github.com/prometheus/prometheus/pp/go/model"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/util/pool"
 )
 
 // ScrapeTimestampTolerance is the tolerance for scrape appends timestamps
@@ -170,11 +169,12 @@ func newScrapePool(
 	reportStatelessRelabeler *cppbridge.StatelessRelabeler,
 	offsetSeed uint64,
 	logger log.Logger,
-	buffers *pool.Pool,
+	buffers *scrapeBuffers,
 	bufferBuilders *buildersPool,
 	bufferBatches *batchesPool,
 	options *Options,
 	metrics *scrapeMetrics,
+	admission *scrapeAdmission,
 ) (*scrapePool, error) {
 	if logger == nil {
 		logger = log.NewNopLogger()
@@ -278,6 +278,7 @@ func newScrapePool(
 			metrics,
 			options.skipOffsetting,
 			opts.validationScheme,
+			admission,
 		)
 	}
 	sp.metrics.targetScrapePoolTargetLimit.WithLabelValues(sp.config.JobName).Set(float64(sp.config.TargetLimit))
@@ -807,7 +808,9 @@ func (s *targetScraper) readResponse(ctx context.Context, resp *http.Response, b
 	}
 
 	rs := poolReaders.Get().(*readers)
-	defer poolReaders.Put(rs.reset())
+	// Arguments to defer are evaluated immediately. Reset on return so
+	// the idle reader cannot retain the response body, even on bad gzip.
+	defer func() { poolReaders.Put(rs.reset()) }()
 
 	rs.bReader.Reset(resp.Body)
 	if err := rs.gReader.Reset(rs.bReader); err != nil {
@@ -845,13 +848,14 @@ type loop interface {
 type scrapeLoop struct {
 	scraper                 scraper
 	adapter                 Adapter
+	admission               *scrapeAdmission
 	logger                  log.Logger
 	scrapeFailureLogger     log.Logger
 	scrapeFailureLoggerMtx  sync.RWMutex
 	state                   *cppbridge.StateV2
 	reportState             *cppbridge.StateV2
 	cache                   *scrapeCache
-	buffers                 *pool.Pool
+	buffers                 *scrapeBuffers
 	bufferBuilders          *buildersPool
 	bufferBatches           *batchesPool
 	symbolTable             *labels.SymbolTable
@@ -892,7 +896,7 @@ func newScrapeLoop(
 	statelessRelabeler *cppbridge.StatelessRelabeler,
 	reportStatelessRelabeler *cppbridge.StatelessRelabeler,
 	options *cppbridge.RelabelerOptions,
-	buffers *pool.Pool,
+	buffers *scrapeBuffers,
 	bufferBuilders *buildersPool,
 	bufferBatches *batchesPool,
 	cache *scrapeCache,
@@ -911,12 +915,13 @@ func newScrapeLoop(
 	metrics *scrapeMetrics,
 	skipOffsetting bool,
 	validationScheme model.ValidationScheme,
+	admission *scrapeAdmission,
 ) *scrapeLoop {
 	if logger == nil {
 		logger = log.NewNopLogger()
 	}
 	if buffers == nil {
-		buffers = pool.New(1e3, 1e6, 3, func(sz int) any { return make([]byte, 0, sz) })
+		buffers = newScrapeBuffers(1e6)
 	}
 	if cache == nil {
 		cache = newScrapeCache(metrics)
@@ -948,6 +953,7 @@ func newScrapeLoop(
 	sl := &scrapeLoop{
 		scraper:                 sc,
 		adapter:                 adapter,
+		admission:               admission,
 		logger:                  logger,
 		state:                   state,
 		reportState:             reportState,
@@ -1016,6 +1022,18 @@ mainLoop:
 		default:
 		}
 
+		// Wait after the per-target offset and before choosing the sample
+		// timestamp, starting the HTTP timeout or allocating a response.
+		// Reload cancels a pending attempt without recording a failed scrape.
+		// Once admitted, the existing parent context lets the scrape finish.
+		if !sl.admission.acquire(sl.ctx) {
+			if sl.parentCtx.Err() != nil {
+				close(sl.stopped)
+				return
+			}
+			break mainLoop
+		}
+
 		// Temporary workaround for a jitter in go timers that causes disk space
 		// increase in TSDB.
 		// See https://github.com/prometheus/prometheus/issues/7846
@@ -1035,6 +1053,9 @@ mainLoop:
 		}
 
 		last = sl.scrapeAndReport(last, scrapeTime, errc)
+		// This includes failed appends, stale-on-error and the deferred
+		// report. Never hold a permit over the next tick or target shutdown.
+		sl.admission.release()
 
 		select {
 		case <-sl.parentCtx.Done():
@@ -1099,8 +1120,16 @@ func (sl *scrapeLoop) scrapeAndReport(last, appendTime time.Time, errc chan<- er
 	scrapeCtx, cancel := context.WithTimeout(sl.parentCtx, sl.timeout)
 	resp, scrapeErr = sl.scraper.scrape(scrapeCtx)
 	if scrapeErr == nil {
-		b = sl.buffers.Get(sl.lastScrapeSize).([]byte)
-		defer sl.buffers.Put(b)
+		if size := scrapeBodyCapacity(sl.lastScrapeSize); size != 0 {
+			b = sl.buffers.sized.take(size)
+			// Retain the original allocation until appendCpp has finished.
+			// An unexpectedly large response may grow the Buffer. Its new
+			// backing store must never enter the smaller pool slot.
+			defer sl.buffers.sized.give(b)
+		} else {
+			b = sl.buffers.regular.Get(sl.lastScrapeSize).([]byte)
+			defer sl.buffers.regular.Put(b)
+		}
 		buf = bytes.NewBuffer(b)
 		contentType, scrapeErr = sl.scraper.readResponse(scrapeCtx, resp, buf)
 	}
@@ -1385,13 +1414,23 @@ func (sl *scrapeLoop) appendCpp(
 		return sl.append(b, contentType, ts)
 	}
 
-	var hashdex ScraperHashdex
+	var hashdex interface {
+		ScraperHashdex
+		Close()
+	}
 	switch mediaType {
 	case "application/openmetrics-text":
 		hashdex = cppbridge.NewOpenMetricsScraperHashdex()
 	default:
 		hashdex = cppbridge.NewPrometheusScraperHashdex()
 	}
+
+	// Each response owns its parser. Delaying its destruction until Go GC
+	// retains a native batch and a reference to the HTTP body per scrape.
+	// Metadata is copied into the Go cache and AppendHashdex waits for all
+	// shard readers, including on cancellation. Release before the caller
+	// recycles the body, also on parse errors and empty staleness scrapes.
+	defer hashdex.Close()
 
 	// parsing series via cpp parser
 	scraped, err = hashdex.Parse(b, cppbridge.NullTimestamp)

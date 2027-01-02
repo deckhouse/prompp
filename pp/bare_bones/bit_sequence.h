@@ -255,13 +255,16 @@ class CompactBitSequenceBase {
       return;
     }
 
-    if (memory_.non_atomic_is_unique()) [[likely]] {
+    // Rewind resets the writer, but a serialized range result can still
+    // decode from the same allocation. In that case drop our reference
+    // instead of zeroing bytes that the reader expects to remain intact.
+    if (memory_.is_unique()) [[likely]] {
       memset(memory_.get(), '\0', stream_allocated_memory());
+      size_in_bits_ = 0;
     } else {
-      memory_.clear();
+      // Reset capacity too. A subsequent append must allocate a fresh buffer.
+      clear();
     }
-
-    size_in_bits_ = 0;
   }
 
  protected:

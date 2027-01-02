@@ -321,7 +321,8 @@ func CreateCatalog(clock clockwork.Clock, logFilePath string, idGenerator catalo
 // CreateDataDirectory creates a data directory.
 func CreateDataDirectory(dir string) (string, error) {
 	dataDir := filepath.Join(dir, "data")
-	return dataDir, os.MkdirAll(dataDir, os.ModeDir)
+	// ModeDir is a type bit. Test processes need owner permissions to open the catalog.
+	return dataDir, os.MkdirAll(dataDir, 0o700)
 }
 
 // StaleNaNQuery tests a staleNaN query on the LSS and DataStorage.

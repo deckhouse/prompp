@@ -61,7 +61,9 @@ func (s *GenericPersistenceSuite) SetupTest() {
 
 func (s *GenericPersistenceSuite) createDataDirectory() string {
 	dataDir := filepath.Join(s.T().TempDir(), "data")
-	s.Require().NoError(os.MkdirAll(dataDir, os.ModeDir))
+	// ModeDir is a type bit. Using it as permissions left the parent
+	// unsearchable for non-root tests that create shard files beneath it.
+	s.Require().NoError(os.MkdirAll(dataDir, 0o700))
 	return dataDir
 }
 

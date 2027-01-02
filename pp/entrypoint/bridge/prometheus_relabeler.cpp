@@ -331,13 +331,11 @@ extern "C" void prompp_prometheus_cache_update(void* args, void* res) {
   const auto* in = static_cast<Arguments*>(args);
 
   try {
-    for (size_t id = 0; id != in->shards_relabeler_state_update.size(); ++id) {
-      if (in->shards_relabeler_state_update[id].empty()) {
-        continue;
-      }
-
-      in->cache->update(in->shards_relabeler_state_update[id], id);
-    }
+    // Preserve cross-shard input ID locality for the compact cache.
+    // Preserve even the empty slots. Each slice index is the destination
+    // shard encoded in a cache hit. Compacting the slice would reroute
+    // samples for every nonempty shard following a gap.
+    in->cache->update_all(in->shards_relabeler_state_update);
   } catch (...) {
     auto* out = new (res) Result();
     auto err_stream = PromPP::Primitives::Go::BytesStream(&out->error);
@@ -375,6 +373,12 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_dtor(void* args) {
   static_cast<Arguments*>(args)->~Arguments();
 }
 
+// The four slow append paths below used to rebuild ranks for every series
+// in a shard after an insertion exhausted a gap. This made the cost of one
+// new label set depend on the whole shard, even for unsorted readers.
+// Maintain the reverse index eagerly. Defer rebuilding missing ranks to
+// create_snapshot_lss (ordered reads and copying) or release_ls_id_set.
+// All four paths must still report reallocations to invalidate both views.
 extern "C" void prompp_prometheus_per_goroutine_relabeler_input_relabeling(void* args, void* res) {
   struct Arguments {
     SliceView<InnerSeries> shards_inner_series;
@@ -414,7 +418,8 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_relabeling(void*
     entrypoint::types::handle_current_exception(err_stream);
   }
 
-  target_lss.build_deferred_indexes();
+  // Only ordered snapshots need ranks. If insertion invalidated them,
+  // the detector still observes the old buffer being dropped.
   out->target_lss_has_reallocations = reallocation_detector.has_reallocations();
 }
 
@@ -495,7 +500,8 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_relabeling_with_
     entrypoint::types::handle_current_exception(err_stream);
   }
 
-  target_lss.build_deferred_indexes();
+  // Only ordered snapshots need ranks. If insertion invalidated them,
+  // the detector still observes the old buffer being dropped.
   out->target_lss_has_reallocations = reallocation_detector.has_reallocations();
 }
 
@@ -566,7 +572,8 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_input_transition_relab
     entrypoint::types::handle_current_exception(err_stream);
   }
 
-  target_lss.build_deferred_indexes();
+  // Only ordered snapshots need ranks. If insertion invalidated them,
+  // the detector still observes the old buffer being dropped.
   out->target_lss_has_reallocations = reallocation_detector.has_reallocations();
 }
 
@@ -634,7 +641,7 @@ extern "C" void prompp_prometheus_per_goroutine_relabeler_append_relabeler_serie
     entrypoint::types::handle_current_exception(err_stream);
   }
 
-  lss.build_deferred_indexes();
+  // The next ordered snapshot builds missing ranks before publication.
   out->target_lss_has_reallocations = reallocation_detector.has_reallocations();
 }
 

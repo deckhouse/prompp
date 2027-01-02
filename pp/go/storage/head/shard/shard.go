@@ -246,7 +246,6 @@ func (s *Shard) UnloadUnusedSeriesData() error {
 	var snapshot, pinnedSeries []byte
 	_ = s.DataStorage().WithRLock(func(*cppbridge.DataStorage) error {
 		snapshot = unloader.CreateSnapshot()
-		pinnedSeries = s.DataStorage().GetPinnedSeriesBitset()
 		return nil
 	})
 
@@ -258,6 +257,10 @@ func (s *Shard) UnloadUnusedSeriesData() error {
 	_ = s.DataStorage().WithLock(func(*cppbridge.DataStorage) error {
 		s.UnloadedDataStorage().WriteIndex(header)
 		unloader.Unload()
+		// Queries pin series atomically under the shared lock. Serializing
+		// the bitmap copies raw words, so take that copy under the existing
+		// exclusive commit lock. Keep both file writes outside this lock.
+		pinnedSeries = s.DataStorage().GetPinnedSeriesBitset()
 		return nil
 	})
 

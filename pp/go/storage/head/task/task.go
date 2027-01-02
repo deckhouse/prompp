@@ -26,6 +26,9 @@ type Generic[TShard Shard] struct {
 	shardFn func(shard TShard) error
 	wg      sync.WaitGroup
 	done    prometheus.Counter
+	// Set by the owning head before dispatch. Never retain task names or
+	// query IDs in pooled tasks just to choose between two worker channels.
+	readLane bool
 }
 
 // NewGeneric init new [Generic].
@@ -60,7 +63,16 @@ func (t *Generic[TShard]) Reset(
 	clear(t.errs)
 	t.shardFn = shardFn
 	t.done = done
+	// Pooled tasks alternate between queries and mutations. Reusing a read
+	// flag on a subsequent write would break the lane's isolation.
+	t.readLane = false
 }
+
+// MarkReadLane marks a task before Enqueue. It must not race dispatch.
+func (t *Generic[TShard]) MarkReadLane() { t.readLane = true }
+
+// ReadLane reports the routing decision for the current use of this task.
+func (t *Generic[TShard]) ReadLane() bool { return t.readLane }
 
 // NewTransactionGeneric init new [Generic] for transaction head.
 func NewTransactionGeneric[TShard Shard](shardFn func(shard TShard) error) *Generic[TShard] {

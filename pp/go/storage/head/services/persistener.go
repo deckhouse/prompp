@@ -290,6 +290,17 @@ func (pg *PersistenerService[
 	}
 
 	records := pg.catalog.List(func(record *catalog.Record) bool {
+		// Time since creation cannot prove a head was abandoned. A second
+		// loader would share unloaded_N.ds paths with a still-building head
+		// and unlink its live data on close. The catalog publishes local
+		// ownership under the same lock that protects this list. A restart
+		// naturally drops the in-memory flag so orphan WAL recovery still works.
+		// Checking ReferenceCount instead would suppress valid recovery when
+		// a WAL reader is the only remaining user of an abandoned record.
+		if record.HasOpenHead() {
+			return false
+		}
+
 		// in case the rotated status was not set due to an error
 		statusIsAppropriate := record.Status() == catalog.StatusNew ||
 			record.Status() == catalog.StatusRotated ||

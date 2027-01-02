@@ -29,6 +29,22 @@ const (
 	deflateEncoding       = "deflate"
 )
 
+// A dashboard sends many small responses concurrently. Constructing a
+// compressor per response allocates a full dictionary even for one row.
+// Keep at most eight idle writers. An empty pool never limits parallel HTTP
+// requests and an unusually large burst cannot grow idle storage forever.
+var idleResponseGzip = make(chan *gzip.Writer, 8)
+
+func responseGzip(dst io.Writer) *gzip.Writer {
+	select {
+	case w := <-idleResponseGzip:
+		w.Reset(dst)
+		return w
+	default:
+		return gzip.NewWriter(dst)
+	}
+}
+
 // Wrapper around http.Handler which adds suitable response compression based
 // on the client's Accept-Encoding headers.
 type compressedResponseWriter struct {
@@ -38,6 +54,9 @@ type compressedResponseWriter struct {
 
 // Writes HTTP response content data.
 func (c *compressedResponseWriter) Write(p []byte) (int, error) {
+	if c.writer == nil {
+		return 0, io.ErrClosedPipe
+	}
 	return c.writer.Write(p)
 }
 
@@ -47,7 +66,23 @@ func (c *compressedResponseWriter) Close() {
 		zlibWriter.Flush()
 	}
 	if gzipWriter, ok := c.writer.(*gzip.Writer); ok {
-		gzipWriter.Flush()
+		// Detach the wrapper first. In particular, a second Close must
+		// never publish the same compressor twice or close a new stream.
+		c.writer = nil
+		// Retain the existing sync flush boundary and trailer generation,
+		// even if the client disappeared. Discard failed writers.
+		flushErr := gzipWriter.Flush()
+		closeErr := gzipWriter.Close()
+		if flushErr == nil && closeErr == nil {
+			// Reset detaches both the HTTP destination and flate stream.
+			// An idle compressor must not pin a request or client connection.
+			gzipWriter.Reset(io.Discard)
+			select {
+			case idleResponseGzip <- gzipWriter:
+			default:
+			}
+		}
+		return
 	}
 	if closer, ok := c.writer.(io.Closer); ok {
 		defer closer.Close()
@@ -63,7 +98,7 @@ func newCompressedResponseWriter(writer http.ResponseWriter, req *http.Request) 
 			writer.Header().Set(contentEncodingHeader, gzipEncoding)
 			return &compressedResponseWriter{
 				ResponseWriter: writer,
-				writer:         gzip.NewWriter(writer),
+				writer:         responseGzip(writer),
 			}
 		case deflateEncoding:
 			writer.Header().Set(contentEncodingHeader, deflateEncoding)

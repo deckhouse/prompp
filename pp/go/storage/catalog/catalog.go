@@ -188,6 +188,27 @@ func (c *Catalog) Create(numberOfShards uint16) (*Record, error) {
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
 
+	return c.createLocked(numberOfShards)
+}
+
+// CreateForHead publishes the record and its local file ownership together.
+// A large rotation may outlast the persister's cooling interval before the
+// replacement becomes visible through the active proxy.
+func (c *Catalog) CreateForHead(numberOfShards uint16) (*Record, func(), error) {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+
+	r, err := c.createLocked(numberOfShards)
+	if err != nil {
+		return nil, nil, err
+	}
+	// List takes the same lock. Acquiring after Create returned would leave
+	// a window where recovery could observe the ID with no local owner.
+	return r, r.AcquireHead(), nil
+}
+
+func (c *Catalog) createLocked(numberOfShards uint16) (*Record, error) {
+
 	if err := c.compactIfNeeded(); err != nil {
 		return nil, fmt.Errorf(compactErr, err)
 	}

@@ -387,6 +387,21 @@ func (it *DataStorageSerializedDataSamplesIterator) Value() float64 {
 	return it.value
 }
 
+// ReadFloats starts at the current point. Limit every native call, even
+// for a malformed caller, to a small batch on this non-preemptible bridge.
+func (it *DataStorageSerializedDataSamplesIterator) ReadFloats(dst []struct {
+	T int64
+	F float64
+}, maxt int64) int {
+	if len(dst) == 0 || !it.HasData() {
+		return 0
+	}
+	n := seriesDataSerializedRead(it, dst[:min(64, len(dst))], maxt)
+	runtime.KeepAlive(it)
+	runtime.KeepAlive(dst)
+	return n
+}
+
 // sampleControlBlock mirrors the native current sample, using the minimum timestamp to mark exhaustion.
 type sampleControlBlock struct {
 	timestamp int64

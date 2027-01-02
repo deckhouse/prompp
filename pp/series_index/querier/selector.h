@@ -47,6 +47,10 @@ struct Matcher {
   using Matches = BareBones::Vector<MatchType>;
 
   Matches matches{};
+  // Optional forward lookup for a positive regexp over many values.
+  // These symbol IDs are private to this selector's LSS snapshot. They
+  // must never be compared across shards or across dictionary rebuilds.
+  MissingOrAllowedValues required_values{};
   MatchType label_name_match{};
   Cardinality cardinality{};
   PromPP::Prometheus::MatchStatus status{PromPP::Prometheus::MatchStatus::kUnknown};

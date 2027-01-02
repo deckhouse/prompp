@@ -18,6 +18,10 @@ type ChunkIterator struct {
 	isInitialized  bool
 }
 
+// PromPPFloatOnly reports that the serialized series decoder only returns
+// ordered float samples. Keep this capability off histogram and merge iterators.
+func (*ChunkIterator) PromPPFloatOnly() bool { return true }
+
 // NewChunkIterator init new [ChunkIterator].
 func NewChunkIterator(serializedData *cppbridge.DataStorageSerializedData, chunkRef uint32, mint, maxt int64) *ChunkIterator {
 	it := &ChunkIterator{
@@ -241,4 +245,29 @@ func (s *SeriesSet) Err() error {
 
 func (*SeriesSet) Warnings() annotations.Annotations {
 	return nil
+}
+
+// PromPPReadFloats is a private capability of ordered float chunks only.
+// Reuse Next for the initial position, bound and closed-result checks.
+// A full batch stops on its final point. A short batch is terminal.
+func (it *ChunkIterator) PromPPReadFloats(dst []struct {
+	T int64
+	F float64
+}) int {
+	total := 0
+	for total < len(dst) && it.Next() != chunkenc.ValNone {
+		// Keep this limit in sync with the bridge cap in ReadFloats.
+		// Comparing a capped read with a larger request would treat every
+		// full 64-point block as EOF and silently truncate longer windows.
+		// A full read leaves the decoder on its last point, so the loop's
+		// Next advances exactly once before the following block.
+		left := min(len(dst)-total, 64)
+		n := it.chunkIterator.ReadFloats(dst[total:total+left], it.maxt)
+		total += n
+		if n < left {
+			it.isInitialized = false
+			break
+		}
+	}
+	return total
 }

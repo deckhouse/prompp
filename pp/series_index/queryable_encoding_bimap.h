@@ -40,6 +40,11 @@ class QueryableEncodingBimap final : public BareBones::SnugComposite::GenericDec
   using TrieIndexIterator = typename TrieIndex::Iterator;
   using checkpoint_type = typename Base::checkpoint_type;
 
+  // The query index and the input index can cross their load thresholds
+  // in consecutive appends. Size this hash table before admitting writes.
+  // Do not preallocate postings or change IDs, sorting or snapshot state.
+  void reserve_id_index(uint32_t count) { ls_id_hash_set_.reserve(count); }
+
   using PostShrinkSnapshotResolver = ::series_index::PostShrinkSnapshotResolver<typename Base::value_type>;
   using PostShrinkSnapshotResolverPtr = std::unique_ptr<PostShrinkSnapshotResolver>;
 
@@ -231,6 +236,15 @@ class QueryableEncodingBimap final : public BareBones::SnugComposite::GenericDec
     return logical_id;
   }
 
+  // The sharding pass already computed this hash. Fetch the likely bucket
+  // while the caller decodes labels. find() still verifies every name and
+  // value, so a collision or shrink cannot turn a hint into an identity.
+  PROMPP(inline) void prefetch_series(size_t hashval) const noexcept {
+    if (!ls_id_hash_set_.empty()) [[likely]] {
+      ls_id_hash_set_.prefetch_hash(phmap_hash(hashval));
+    }
+  }
+
   template <class Class>
   PROMPP(inline) std::optional<uint32_t> find(const Class& c) const noexcept {
     return find(c, Base::hasher()(c));
@@ -307,6 +321,13 @@ class QueryableEncodingBimap final : public BareBones::SnugComposite::GenericDec
 
   template <BareBones::SnugComposite::ls_id_range R>
   PROMPP(inline) void after_items_load_impl(R&& loaded_ids) noexcept {
+    // Restored label sets may include trailing IDs without samples. A
+    // subsequent read-locked lookup must be able to mark any of them
+    // atomically without growing the bitset under concurrent readers.
+    // Allocate the missing zero bits here, before publishing the index.
+    if (const auto bound = next_item_index_impl(); added_series_.size() < bound) {
+      added_series_.resize(bound);
+    }
     if constexpr (std::ranges::sized_range<R>) {
       ls_id_hash_set_.reserve(std::ranges::size(loaded_ids));
     }
@@ -335,7 +356,15 @@ class QueryableEncodingBimap final : public BareBones::SnugComposite::GenericDec
   }
 
   PROMPP(inline) void mark_series_as_added(uint32_t ls_id) noexcept { added_series_.set(ls_id); }
-  PROMPP(inline) void mark_series_as_added_atomic(uint32_t ls_id) noexcept { added_series_.set_atomic(ls_id); }
+  PROMPP(inline) void mark_series_as_added_atomic(uint32_t ls_id) noexcept {
+    // Existing series are usually active already. Under the LSS read lock
+    // bits can only transition to one. Avoid taking exclusive cache-line
+    // ownership on every scrape. A first mark still uses an atomic OR so
+    // simultaneous writers setting different bits cannot lose an update.
+    if (!added_series_.is_set_atomic(ls_id)) [[unlikely]] {
+      added_series_.set_atomic(ls_id);
+    }
+  }
 
   static PROMPP(inline) bool is_valid_label(std::string_view value) noexcept { return !value.empty(); }
 

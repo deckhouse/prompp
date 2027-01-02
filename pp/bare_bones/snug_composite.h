@@ -626,6 +626,11 @@ class EncodingBimap : public GenericDecodingTable<EncodingBimap<Filament, Vector
  public:
   using Base::Base;
   EncodingBimap() noexcept = default;
+
+  // Growing the ID table while a shard is locked decodes every existing
+  // label set to recompute its hash. This hint is for the ID index alone.
+  // GenericDecodingTable::reserve would only resize encoded storage.
+  void reserve_id_index(uint32_t count) { set_.reserve(count, Base::hasher()); }
   EncodingBimap(const EncodingBimap& other) = delete;
   EncodingBimap(EncodingBimap&&) noexcept = delete;
   EncodingBimap& operator=(const EncodingBimap&) = delete;

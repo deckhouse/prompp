@@ -36,17 +36,24 @@ type LabelSetStorage struct {
 
 // NewLssStorage init new LabelSetStorage based on EncodingBimap.
 func NewLssStorage() *LabelSetStorage {
-	return newLabelSetStorage(lssEncodingBimap)
+	return newLabelSetStorage(lssEncodingBimap, 0)
 }
 
 // NewQueryableLssStorage init new LabelSetStorage based on QueryableEncodingBimap.
 func NewQueryableLssStorage() *LabelSetStorage {
-	return newLabelSetStorage(lssQueryableEncodingBimap)
+	return newLabelSetStorage(lssQueryableEncodingBimap, 0)
+}
+
+// NewHeadLabelSetStorages sizes both ID hash tables for a fresh head shard.
+// The count is a capacity hint. It neither allocates IDs nor limits inserts.
+func NewHeadLabelSetStorages(expectedSeries uint32) (input, target *LabelSetStorage) {
+	return newLabelSetStorage(lssEncodingBimap, expectedSeries),
+		newLabelSetStorage(lssQueryableEncodingBimap, expectedSeries)
 }
 
 // newLabelSetStorage init new LabelSetStorage with lss type.
-func newLabelSetStorage(lssType uint32) *LabelSetStorage {
-	return newLabelSetStorageFromPointer(primitivesLSSCtor(lssType))
+func newLabelSetStorage(lssType, expectedSeries uint32) *LabelSetStorage {
+	return newLabelSetStorageFromPointer(primitivesLSSCtor(lssType, expectedSeries))
 }
 
 // newLabelSetStorageFromPointer init new LabelSetStorage with pointer to constructed lss.
