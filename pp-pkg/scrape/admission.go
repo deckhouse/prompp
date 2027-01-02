@@ -67,8 +67,10 @@ func newScrapeAdmission(raw string) (*scrapeAdmission, error) {
 		wait: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name: "prompp_scrape_queue_wait_seconds",
 			Help: "Queue wait for target scrapes that could not start immediately, including canceled waits.",
-			Buckets: []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05,
-				0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 30, 60},
+			Buckets: []float64{
+				0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05,
+				0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 30, 60,
+			},
 		}),
 	}
 	a.limit.Set(float64(n))

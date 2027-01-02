@@ -29,7 +29,8 @@ func (s *PersistenerServiceSuite) TestSlowRotationOwnsItsShardFiles() {
 	defer pending.Close()
 	storagetest.MustAppendTimeSeries(s.T().Context(), s.Require().NoError, pending, []storagetest.TimeSeries{
 		{Labels: labels.FromStrings("__name__", "rotation"), Samples: []cppbridge.Sample{
-			{Timestamp: 1, Value: 19}, {Timestamp: 2, Value: 1.25}, {Timestamp: 3, Value: 2.75}}},
+			{Timestamp: 1, Value: 19}, {Timestamp: 2, Value: 1.25}, {Timestamp: 3, Value: 2.75},
+		}},
 	})
 	// Use native snapshots from the real unloader. Both shards have distinct
 	// files, but only the shard with the varying series needs cold chunks.

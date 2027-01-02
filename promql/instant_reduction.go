@@ -19,8 +19,10 @@ func (c *instantLayouts) reductionLayout(input Vector, grouping []string) (*inst
 	if !packedPlanLabels || c == nil || len(grouping) == 0 || n < minRows || n > maxRows {
 		return nil, false
 	}
-	key := layoutKey{first: uint32(input[0].Metric.Hash()), last: uint32(input[n-1].Metric.Hash()),
-		grouped: true, n: n, names: layoutNames(grouping)}
+	key := layoutKey{
+		first: uint32(input[0].Metric.Hash()), last: uint32(input[n-1].Metric.Hash()),
+		grouped: true, n: n, names: layoutNames(grouping),
+	}
 	if p := c.lookup(key); p != nil && p.matchesInput(input) {
 		return p, true
 	}

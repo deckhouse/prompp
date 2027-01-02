@@ -5,6 +5,7 @@ package promql
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func TestInstantOrderedProjection(t *testing.T) {
 	sel := &parser.VectorSelector{UnexpandedSeriesSet: gaugeInputs{storage.EmptySeriesSet(), []storage.RangeFloatBatch{a, b}}, Offset: time.Second}
 	for i := range 128 {
 		s, j := inputs[i%2], i/2
-		s.metrics[j] = labels.FromStrings("__name__", "gauge", "a", fmt.Sprintf("%03d", i), "pod", fmt.Sprint(i%7))
+		s.metrics[j] = labels.FromStrings("__name__", "gauge", "a", fmt.Sprintf("%03d", i), "pod", strconv.Itoa(i%7))
 		s.data[j] = []FPoint{{T: 8010, F: 0}, {T: 9000, F: []float64{1e35, 1, 2, -1e35, -3, math.Copysign(0, -1), math.NaN(), math.Inf(-1)}[i%8]}}
 	}
 	for _, grouping := range [][]string{nil, {"pod"}, {"a"}, {"__name__", "pod"}} {

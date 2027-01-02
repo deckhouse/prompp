@@ -208,7 +208,6 @@ func (c *Catalog) CreateForHead(numberOfShards uint16) (*Record, func(), error) 
 }
 
 func (c *Catalog) createLocked(numberOfShards uint16) (*Record, error) {
-
 	if err := c.compactIfNeeded(); err != nil {
 		return nil, fmt.Errorf(compactErr, err)
 	}

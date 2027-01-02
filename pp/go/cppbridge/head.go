@@ -392,7 +392,8 @@ func (it *DataStorageSerializedDataSamplesIterator) Value() float64 {
 func (it *DataStorageSerializedDataSamplesIterator) ReadFloats(dst []struct {
 	T int64
 	F float64
-}, maxt int64) int {
+}, maxt int64,
+) int {
 	if len(dst) == 0 || !it.HasData() {
 		return 0
 	}

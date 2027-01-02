@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -45,7 +46,7 @@ func (s *QuerierSuite) TestInstantRepeatEvalLimits() {
 	series := make([]storagetest.TimeSeries, rows)
 	for i := range series {
 		series[i] = storagetest.TimeSeries{
-			Labels:  labels.FromStrings("__name__", "repeat_eval", "instance", fmt.Sprint(i)),
+			Labels:  labels.FromStrings("__name__", "repeat_eval", "instance", strconv.Itoa(i)),
 			Samples: []cppbridge.Sample{{Timestamp: 1000, Value: float64(i + 1)}},
 		}
 	}

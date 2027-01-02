@@ -7,7 +7,7 @@
 #include <string_view>
 
 #if defined(__AVX2__)
-#include <immintrin.h>
+#  include <immintrin.h>
 #endif
 
 #include "prometheus/textparse/types.h"

@@ -45,14 +45,24 @@ func TestInstantAggregateFloatsMatchesMatrix(t *testing.T) {
 		labels.FromStrings("name", "vm4", "zone", ""),
 	}
 	groups := [][]string{nil, {"name"}, {"zone"}, {"__name__", "zone"}, {"name", "zone"}, {"missing"}}
-	max := math.MaxFloat64
+	maxFloat := math.MaxFloat64
 	inf := math.Inf(1)
 	nan := math.NaN()
 	minusZero := math.Copysign(0, -1)
 	for _, values := range [][]float64{
-		nil, {minusZero}, {minusZero, 0, minusZero}, {nan, nan, 2, nan}, {inf, inf, 42}, {-inf, -inf, -42},
-		{inf, -inf, 0}, {max, max, max, -max, -max, 1}, {max, max, -inf}, {max, max, nan},
-		{1e16, 1, -1e16}, {0, 1, 1e17, 3, 4, 5, 1, -1e17, 2}, {1, 2, nan, 3, inf, 4, 5, -inf, nan, 7},
+		nil,
+		{minusZero},
+		{minusZero, 0, minusZero},
+		{nan, nan, 2, nan},
+		{inf, inf, 42},
+		{-inf, -inf, -42},
+		{inf, -inf, 0},
+		{maxFloat, maxFloat, maxFloat, -maxFloat, -maxFloat, 1},
+		{maxFloat, maxFloat, -inf},
+		{maxFloat, maxFloat, nan},
+		{1e16, 1, -1e16},
+		{0, 1, 1e17, 3, 4, 5, 1, -1e17, 2},
+		{1, 2, nan, 3, inf, 4, 5, -inf, nan, 7},
 	} {
 		in := make(Vector, len(values))
 		for i, v := range values {

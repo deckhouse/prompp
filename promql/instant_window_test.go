@@ -1,8 +1,8 @@
 package promql
 
 import (
-	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -48,8 +48,10 @@ func TestInstantFloatWindow(t *testing.T) {
 		for _, limit := range []int{1, 3, 4, 5, 100} {
 			run := func(direct bool) (out outcome) {
 				ts := int64(150000)
-				ev := &evaluator{layouts: newInstantLayouts(1024), startTimestamp: ts, endTimestamp: ts, interval: 1,
-					maxSamples: limit, samplesStats: stats.NewQuerySamples(true)}
+				ev := &evaluator{
+					layouts: newInstantLayouts(1024), startTimestamp: ts, endTimestamp: ts, interval: 1,
+					maxSamples: limit, samplesStats: stats.NewQuerySamples(true),
+				}
 				ev.samplesStats.InitStepTracking(ts, ts, 1)
 				expr, err := parser.ParseExpr(fn + "(counter[2m] offset 30s)")
 				require.NoError(t, err)
@@ -57,7 +59,7 @@ func TestInstantFloatWindow(t *testing.T) {
 				sel.Offset = 30 * time.Second
 				calls := 0
 				for i, points := range data {
-					src := NewStorageSeries(Series{Metric: labels.FromStrings("__name__", "counter", "id", fmt.Sprint(i)), Floats: points})
+					src := NewStorageSeries(Series{Metric: labels.FromStrings("__name__", "counter", "id", strconv.Itoa(i)), Floats: points})
 					sel.Series = append(sel.Series, &storage.SeriesEntry{Lset: src.Labels(), SampleIteratorFn: func(chunkenc.Iterator) chunkenc.Iterator {
 						return windowTestIterator{src.Iterator(nil), direct, &calls}
 					}})

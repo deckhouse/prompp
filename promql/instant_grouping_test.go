@@ -17,8 +17,13 @@ func TestInstantGroupingLabels(t *testing.T) {
 		labels.FromStrings(long, strings.Repeat("x", 1025), "rack", "a\x00b", "unit", "℃"),
 	}
 	groupings := [][]string{
-		{labels.MetricName}, {"missing"}, {"rack"}, {"rack", "rack", "unit"},
-		{labels.MetricName, "rack", "unit"}, {long, "rack", "unit"}, {"rack", "unit"},
+		{labels.MetricName},
+		{"missing"},
+		{"rack"},
+		{"rack", "rack", "unit"},
+		{labels.MetricName, "rack", "unit"},
+		{long, "rack", "unit"},
+		{"rack", "unit"},
 	}
 	var old, fast EvalNodeHelper
 	var scratch []byte

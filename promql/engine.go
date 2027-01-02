@@ -2137,11 +2137,12 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr, vector bool
 				if ts == ev.startTimestamp || selVS.Timestamp == nil {
 					maxt := ts - offset
 					mint := maxt - selRange
-					if rolling {
+					switch {
+					case rolling:
 						floats = win.advance(ev, mint, maxt, floats)
-					} else if directFloats {
+					case directFloats:
 						floats = ev.readInstantFloatWindow(chkIter, mint, maxt, floats, &windowBlock)
-					} else {
+					default:
 						floats, histograms = ev.matrixIterSlice(it, mint, maxt, floats, histograms)
 					}
 				}
@@ -2158,7 +2159,8 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr, vector bool
 
 				enh.Out = outVec[:0]
 				if len(outVec) > 0 {
-					if vectorRate {
+					switch {
+					case vectorRate:
 						point := Sample{T: ts, Metric: ss.Metric, DropName: ss.DropName, H: outVec[0].H}
 						count := 1
 						if point.H == nil {
@@ -2172,13 +2174,13 @@ func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr, vector bool
 						}
 						direct = append(direct, point)
 						ev.currentSamples += count
-					} else if outVec[0].H == nil {
+					case outVec[0].H == nil:
 						if ss.Floats == nil {
 							ss.Floats = reuseOrGetFPointSlices(prevSS, numSteps)
 						}
 
 						ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
-					} else {
+					default:
 						if ss.Histograms == nil {
 							ss.Histograms = reuseOrGetHPointSlices(prevSS, numSteps)
 						}

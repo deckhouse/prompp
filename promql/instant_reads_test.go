@@ -2,8 +2,8 @@ package promql
 
 import (
 	"context"
-	"fmt"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -126,7 +126,7 @@ func BenchmarkInstantSetMembership(b *testing.B) {
 	// lhs in both versions because both consume and compact that vector.
 	large, small := make(Vector, 8192), make(Vector, 0, 1024)
 	for i := range large {
-		large[i].Metric = labels.FromStrings("namespace", "ns", "name", fmt.Sprint(i))
+		large[i].Metric = labels.FromStrings("namespace", "ns", "name", strconv.Itoa(i))
 		if i%8 == 0 {
 			small = append(small, large[i])
 		}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -23,13 +24,15 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
 
-const rangeCounterName = "d8_virtualization_virtualmachine_cpu_usage_seconds_total"
-const rangeExpr = "sum(sum by (namespace,name)(max by(namespace,name,core)(rate(" + rangeCounterName + "[2m]))))"
+const (
+	rangeCounterName = "d8_virtualization_virtualmachine_cpu_usage_seconds_total"
+	rangeExpr        = "sum(sum by (namespace,name)(max by(namespace,name,core)(rate(" + rangeCounterName + "[2m]))))"
+)
 
 func rangeFixture(rows int) []storagetest.TimeSeries {
 	d := make([]storagetest.TimeSeries, rows)
 	for i := range d {
-		d[i].Labels = labels.FromStrings("__name__", rangeCounterName, "core", fmt.Sprint(i%2),
+		d[i].Labels = labels.FromStrings("__name__", rangeCounterName, "core", strconv.Itoa(i%2),
 			"namespace", fmt.Sprintf("dvp-%02d", (i/2)%25), "name", fmt.Sprintf("vm-%04d", i/2),
 			"node", fmt.Sprintf("worker-%04d", (i/2)%500), "instance", "vm-0000", "job", "vm",
 			"pod", "virtualization-controller-0")

@@ -2,8 +2,8 @@ package querier_test
 
 import (
 	"context"
-	"fmt"
 	"math"
+	"strconv"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
@@ -23,7 +23,7 @@ func (s *QuerierSuite) TestInstantRepeatReadLifetime() {
 	series := make([]storagetest.TimeSeries, 150)
 	for i := range series {
 		series[i] = storagetest.TimeSeries{
-			Labels:  labels.FromStrings("__name__", "repeat_test", "instance", fmt.Sprint(i)),
+			Labels:  labels.FromStrings("__name__", "repeat_test", "instance", strconv.Itoa(i)),
 			Samples: []cppbridge.Sample{{Timestamp: 1000, Value: float64(i)}},
 		}
 	}
@@ -70,7 +70,7 @@ func (s *QuerierSuite) TestInstantRepeatReadLifetime() {
 			row, err := batch.RowLabels(i)
 			s.Require().NoError(err)
 			s.Require().Equal(int64(1000), ts)
-			s.Require().Equal(fmt.Sprint(int(f)), row.Get("instance"))
+			s.Require().Equal(strconv.Itoa(int(f)), row.Get("instance"))
 			n++
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -46,7 +47,7 @@ func planFixture(n, groups int) *planTestBatch {
 		b.ids = append(b.ids, uint32(i))
 		b.t = append(b.t, 10000)
 		b.v = append(b.v, float64(i))
-		b.m = append(b.m, labels.FromStrings("__name__", "metric", "name", fmt.Sprintf("vm-%05d", i%groups), "namespace", "x", "instance", fmt.Sprint(i)))
+		b.m = append(b.m, labels.FromStrings("__name__", "metric", "name", fmt.Sprintf("vm-%05d", i%groups), "namespace", "x", "instance", strconv.Itoa(i)))
 	}
 	return b
 }

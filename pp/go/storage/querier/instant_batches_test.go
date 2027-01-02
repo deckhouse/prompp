@@ -2,6 +2,7 @@ package querier_test
 
 import (
 	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,7 @@ func (s *QuerierSuite) TestInstantBatchLifetime() {
 	series := make([]storagetest.TimeSeries, 150)
 	for i := range series {
 		series[i] = storagetest.TimeSeries{
-			Labels:  labels.FromStrings("__name__", "batch_test", "instance", fmt.Sprint(i)),
+			Labels:  labels.FromStrings("__name__", "batch_test", "instance", strconv.Itoa(i)),
 			Samples: []cppbridge.Sample{{Timestamp: 1000, Value: float64(i)}, {Timestamp: 3000, Value: float64(1000 + i)}},
 		}
 	}
@@ -54,10 +55,10 @@ func (s *QuerierSuite) TestInstantBatchLifetime() {
 				if end == 2000 {
 					s.Require().Equal(int64(1000), t)
 					domains[domain][id] = m.Get("instance")
-					s.Require().Equal(fmt.Sprint(int(v)), m.Get("instance"))
+					s.Require().Equal(strconv.Itoa(int(v)), m.Get("instance"))
 				} else {
 					s.Require().Equal(int64(3000), t)
-					s.Require().Equal(fmt.Sprint(int(v)-1000), domains[domain][id])
+					s.Require().Equal(strconv.Itoa(int(v)-1000), domains[domain][id])
 					s.Require().Equal(m.Get("instance"), domains[domain][id])
 				}
 				count++
@@ -110,7 +111,7 @@ func TestInstantBatchSparseLabelFallback(t *testing.T) {
 	for i := 0; i < rows; i++ {
 		_, _, sample := batches[0].Row(i)
 		require.True(t, set.Next())
-		require.Equal(t, fmt.Sprint(int(sample)-1), set.At().Labels().Get(labelBenchValue))
+		require.Equal(t, strconv.Itoa(int(sample)-1), set.At().Labels().Get(labelBenchValue))
 	}
 	require.False(t, set.Next())
 	require.NoError(t, set.Err())
@@ -133,7 +134,7 @@ func (s *QuerierSuite) TestInstantBatchBroadRegexp() {
 		})
 	}
 	for i := 0; i < 512; i++ {
-		appendRow("other", fmt.Sprint(i), fmt.Sprintf("env-%02d", 15-i%16))
+		appendRow("other", strconv.Itoa(i), fmt.Sprintf("env-%02d", 15-i%16))
 	}
 	appendRow("selected", "a", "env-11")
 	appendRow("selected", "b", "")

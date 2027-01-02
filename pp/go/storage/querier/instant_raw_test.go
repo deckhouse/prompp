@@ -3,6 +3,7 @@ package querier_test
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -244,7 +245,7 @@ func TestInstantRawNativeLayout(t *testing.T) {
 			}
 			for i := range n {
 				if i != exclude {
-					require.Equal(t, float64(i+1), got[fmt.Sprint(i)])
+					require.Equal(t, float64(i+1), got[strconv.Itoa(i)])
 				}
 			}
 		}()
@@ -253,7 +254,10 @@ func TestInstantRawNativeLayout(t *testing.T) {
 			key = probe.shards
 		}
 		for i, shard := range probe.shards {
-			require.True(t, key[i] == shard, "shard %d must have identical token, count and edges", i)
+			require.Same(t, key[i].domain, shard.domain, "shard %d token", i)
+			require.Equal(t, key[i].n, shard.n, "shard %d row count", i)
+			require.Equal(t, key[i].first, shard.first, "shard %d first ID", i)
+			require.Equal(t, key[i].last, shard.last, "shard %d last ID", i)
 		}
 		require.Zero(t, probe.next, "step %d unexpectedly fell back to the SeriesSet cursor", step)
 		if step%2 == 0 {

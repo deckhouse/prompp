@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,7 +26,7 @@ func TestInstantReductionLayout(t *testing.T) {
 	in := make(Vector, 1200)
 	names := []string{"a", "z"}
 	for i := range in {
-		in[i].Metric = labels.FromStrings("a", fmt.Sprint(i%41), "b", fmt.Sprint(i), "z", fmt.Sprint(i%3))
+		in[i].Metric = labels.FromStrings("a", strconv.Itoa(i%41), "b", strconv.Itoa(i), "z", strconv.Itoa(i%3))
 	}
 	p, hit := c.reductionLayout(in, names)
 	require.False(t, hit)
@@ -93,7 +94,7 @@ func TestInstantReductionConcurrent(t *testing.T) {
 		wg.Go(func() {
 			v := make(Vector, 1024)
 			for i := range v {
-				v[i] = Sample{Metric: labels.FromStrings("id", fmt.Sprint(i%31)), F: float64(worker)}
+				v[i] = Sample{Metric: labels.FromStrings("id", strconv.Itoa(i%31)), F: float64(worker)}
 			}
 			// Force concurrent replacement of the same key with different
 			// interior labels. A reader must keep its own complete plan.

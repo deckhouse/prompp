@@ -3,12 +3,12 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
-#include <vector>
 #include <cstring>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <parallel_hashmap/phmap.h>
 #include <roaring/roaring.hh>
@@ -1085,17 +1085,20 @@ class PerGoroutineRelabeler {
                                                            Stats& stats,
                                                            SeriesContainer<InnerSeries>& shards_inner_series) {
     const auto& floats = hashdex.floats();
-    fill_inner_series(floats, skip_shard_inner_series(floats, std::exchange(resume_position_, 0)), shards_inner_series, [&](auto& item) {
-      const auto previous_size = target_lss.items_count();
-      auto ls_id = target_lss.find_or_emplace(timeseries_buf_.label_set(), item.hash());
-      shards_inner_series[shard_id_].emplace_back(timeseries_buf_.samples(), ls_id, false);
+    fill_inner_series(
+        floats, skip_shard_inner_series(floats, std::exchange(resume_position_, 0)), shards_inner_series,
+        [&](auto& item) {
+          const auto previous_size = target_lss.items_count();
+          auto ls_id = target_lss.find_or_emplace(timeseries_buf_.label_set(), item.hash());
+          shards_inner_series[shard_id_].emplace_back(timeseries_buf_.samples(), ls_id, false);
 
-      if (target_lss.items_count() > previous_size) {
-        ++stats.series_added;
-      }
-      stats.samples_added += timeseries_buf_.samples().size();
-      return true;
-    }, &target_lss);
+          if (target_lss.items_count() > previous_size) {
+            ++stats.series_added;
+          }
+          stats.samples_added += timeseries_buf_.samples().size();
+          return true;
+        },
+        &target_lss);
   }
 
   // input_transition_relabeling_from_cache transparent relabeling with only reading from the lss.
@@ -1106,21 +1109,24 @@ class PerGoroutineRelabeler {
                                                                      SeriesContainer<InnerSeries>& shards_inner_series) {
     bool result = true;
     const auto& floats = hashdex.floats();
-    const size_t handled_series = fill_inner_series(floats, floats.begin(), shards_inner_series, [&](auto& item) {
-      if (auto ls_id = target_lss.find(timeseries_buf_.label_set(), item.hash()); ls_id.has_value()) {
-        shards_inner_series[shard_id_].emplace_back(timeseries_buf_.samples(), *ls_id, false);
+    const size_t handled_series = fill_inner_series(
+        floats, floats.begin(), shards_inner_series,
+        [&](auto& item) {
+          if (auto ls_id = target_lss.find(timeseries_buf_.label_set(), item.hash()); ls_id.has_value()) {
+            shards_inner_series[shard_id_].emplace_back(timeseries_buf_.samples(), *ls_id, false);
 
-        if constexpr (LssWithActiveSeriesMark<TargetLSS>) {
-          target_lss.mark_active_atomic(*ls_id);
-        }
+            if constexpr (LssWithActiveSeriesMark<TargetLSS>) {
+              target_lss.mark_active_atomic(*ls_id);
+            }
 
-        stats.samples_added += timeseries_buf_.samples().size();
-        return true;
-      }
+            stats.samples_added += timeseries_buf_.samples().size();
+            return true;
+          }
 
-      result = false;
-      return false;
-    }, &target_lss);
+          result = false;
+          return false;
+        },
+        &target_lss);
 
     resume_position_ = result ? 0 : handled_series;
     return result;
@@ -1148,7 +1154,10 @@ class PerGoroutineRelabeler {
 
   // fill_inner_series returns the number of this shard's series for which the handler returned true.
   template <hashdex::HashdexFloats Floats, class Handler, class LocalLSS = void>
-  size_t fill_inner_series(const Floats& floats, auto floats_it, SeriesContainer<InnerSeries>& shards_inner_series, Handler handler,
+  size_t fill_inner_series(const Floats& floats,
+                           auto floats_it,
+                           SeriesContainer<InnerSeries>& shards_inner_series,
+                           Handler handler,
                            LocalLSS* local_lss = nullptr) {
     assert(number_of_shards_ > 0);
 

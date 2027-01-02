@@ -368,6 +368,7 @@ func (h *WALPrometheusScraperHashdex) Close() {
 	runtime.SetFinalizer(h, nil)
 	h.destroy()
 }
+
 func (h *WALPrometheusScraperHashdex) destroy() {
 	walHashdexDtor(h.hashdex)
 	if h.bodyPin != nil {

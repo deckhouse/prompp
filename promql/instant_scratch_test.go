@@ -1,7 +1,7 @@
 package promql
 
 import (
-	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -26,7 +26,7 @@ func TestInstantScratchMaps(t *testing.T) {
 	}
 	vec := make(Vector, 5000)
 	for i := range vec {
-		vec[i].Metric = labels.FromStrings("a", fmt.Sprint(i))
+		vec[i].Metric = labels.FromStrings("a", strconv.Itoa(i))
 	}
 	orig := vec[2]
 	vec[2] = vec[0]
@@ -46,7 +46,7 @@ func TestInstantScratchAggregate(t *testing.T) {
 		for k := range 2 {
 			input := make(Vector, 10000)
 			for i := range input {
-				input[i] = Sample{Metric: labels.FromStrings("g", fmt.Sprint(i%5000)), F: float64(k + i)}
+				input[i] = Sample{Metric: labels.FromStrings("g", strconv.Itoa(i%5000)), F: float64(k + i)}
 			}
 			out := instantAggregateFloats(input, []string{"g"}, op, 11)
 			if len(out) != 5000 {
@@ -57,7 +57,7 @@ func TestInstantScratchAggregate(t *testing.T) {
 				if op == parser.AVG {
 					expected /= 2
 				}
-				if x.F != expected || x.Metric.Get("g") != fmt.Sprint(i) {
+				if x.F != expected || x.Metric.Get("g") != strconv.Itoa(i) {
 					t.Fatal(i, x)
 				}
 			}

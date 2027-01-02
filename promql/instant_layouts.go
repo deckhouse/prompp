@@ -290,7 +290,7 @@ func (p *instantLayout) reduceInstantRows(ctx context.Context, bs []storage.Inst
 		// its native label cursor. Never accept a missing or mismatched
 		// domain on a hit, even if all row IDs would otherwise match.
 		domain := b.Domain()
-		if p.shards[i].n != rows || (domain != p.shards[i].domain && !(labelsPrepared && domain == nil)) {
+		if p.shards[i].n != rows || (domain != p.shards[i].domain && (!labelsPrepared || domain != nil)) {
 			return nil, 0, false
 		}
 		for j := range rows {

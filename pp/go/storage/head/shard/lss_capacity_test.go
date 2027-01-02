@@ -4,9 +4,10 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/prometheus/prometheus/pp/go/model"
 	"github.com/prometheus/prometheus/pp/go/storage/head/shard"
-	"github.com/stretchr/testify/require"
 )
 
 func TestHeadExpectedSeriesBothIndexes(t *testing.T) {

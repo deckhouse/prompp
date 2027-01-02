@@ -1,6 +1,7 @@
 package cppbridge
 
 import (
+	"errors"
 	"runtime"
 	"strings"
 	"sync"
@@ -44,7 +45,7 @@ func TestScheduledParseOwnership(t *testing.T) {
 				}
 			}
 			h.Close()
-			if _, err := h.Parse(nil, 0); err != ErrScraperHashdexClosed {
+			if _, err := h.Parse(nil, 0); !errors.Is(err, ErrScraperHashdexClosed) {
 				t.Error(err)
 			}
 		}()

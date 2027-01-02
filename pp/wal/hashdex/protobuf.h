@@ -107,8 +107,7 @@ class Protobuf : public Prometheus::hashdex::Abstract {
     const auto count_limit = limits_.max_label_names_per_timeseries;
     Primitives::LabelView label;
     while (read_short_pair(wire, label)) {
-      if ((!labels_.empty() && labels_.back().first >= label.first) ||
-          (count_limit && labels_.size() >= count_limit) ||
+      if ((!labels_.empty() && labels_.back().first >= label.first) || (count_limit && labels_.size() >= count_limit) ||
           (limits_.max_label_name_length && label.first.size() > limits_.max_label_name_length) ||
           (limits_.max_label_value_length && label.second.size() > limits_.max_label_value_length)) [[unlikely]] {
         return 0;

@@ -38,9 +38,7 @@ class LabelSetRows {
   Vector<uint32_t> words_;
   Vector<LabelSetRow> full_;
 
-  [[nodiscard]] static constexpr uint32_t word_count(uint32_t rows) noexcept {
-    return rows + (rows + kRows - 1) / kRows;
-  }
+  [[nodiscard]] static constexpr uint32_t word_count(uint32_t rows) noexcept { return rows + (rows + kRows - 1) / kRows; }
 
   [[nodiscard]] PROMPP(inline) uint32_t packed_size() const noexcept {
     const auto n = words_.size();
@@ -96,7 +94,8 @@ class LabelSetRows {
   }
 
   void reserve(uint32_t rows) noexcept {
-    if (rows <= size()) return;
+    if (rows <= size())
+      return;
     if (full_.empty()) {
       words_.reserve(word_count(std::min(rows, kMaxPackedRows)));
     } else {
@@ -120,8 +119,10 @@ class LabelSetRows {
     const auto n = size();
     assert(count <= n);
     LabelSetRows result;
-    if (count < packed_size()) result.reserve(packed_size() - count);
-    if (full_.size()) result.full_.reserve(std::min(n - count, static_cast<uint32_t>(full_.size())));
+    if (count < packed_size())
+      result.reserve(packed_size() - count);
+    if (full_.size())
+      result.full_.reserve(std::min(n - count, static_cast<uint32_t>(full_.size())));
     for (uint32_t id = count; id < n; ++id) {
       const auto row = (*this)[id];
       result.emplace_back(row.lns_id, row.pos);
@@ -129,9 +130,7 @@ class LabelSetRows {
     *this = std::move(result);
   }
 
-  [[nodiscard]] size_t allocated_memory() const noexcept {
-    return BareBones::mem::allocated_memory(words_) + BareBones::mem::allocated_memory(full_);
-  }
+  [[nodiscard]] size_t allocated_memory() const noexcept { return BareBones::mem::allocated_memory(words_) + BareBones::mem::allocated_memory(full_); }
 
   // Write exactly the pre-existing bytes in bounded chunks, avoiding an
   // expanded 8-byte copy of the entire index during WAL flush and restore.
@@ -140,7 +139,8 @@ class LabelSetRows {
     std::array<LabelSetRow, 128> buf;
     while (count) {
       const auto n = std::min<uint32_t>(buf.size(), count);
-      for (uint32_t i = 0; i < n; ++i) buf[i] = (*this)[start + i];
+      for (uint32_t i = 0; i < n; ++i)
+        buf[i] = (*this)[start + i];
       out.write(reinterpret_cast<const char*>(buf.data()), sizeof(LabelSetRow) * n);
       start += n;
       count -= n;
@@ -156,7 +156,8 @@ class LabelSetRows {
     while (count) {
       const auto n = std::min<uint32_t>(buf.size(), count);
       in.read(reinterpret_cast<char*>(buf.data()), sizeof(LabelSetRow) * n);
-      for (uint32_t i = 0; i < n; ++i) emplace_back(buf[i].lns_id, buf[i].pos);
+      for (uint32_t i = 0; i < n; ++i)
+        emplace_back(buf[i].lns_id, buf[i].pos);
       count -= n;
     }
   }

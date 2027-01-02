@@ -87,6 +87,7 @@ func (w *interruptedResponse) Write(b []byte) (int, error) {
 	}
 	return w.ResponseRecorder.Write(b)
 }
+
 func TestResponseGzipInterrupted(t *testing.T) {
 	for _, at := range []int{1, 2, 3} {
 		dst := &interruptedResponse{ResponseRecorder: httptest.NewRecorder(), failAt: at}

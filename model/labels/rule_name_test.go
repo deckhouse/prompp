@@ -1,7 +1,7 @@
 package labels
 
 import (
-	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -12,7 +12,7 @@ func TestMetricNameSetterBlocks(t *testing.T) {
 		builder := NewBuilder(EmptyLabels())
 		var got, want []Labels
 		for i := 0; i < 1500; i++ {
-			src := FromStrings("__name__", "old", "pod", fmt.Sprint(i))
+			src := FromStrings("__name__", "old", "pod", strconv.Itoa(i))
 			switch i % 9 {
 			case 1:
 				src = FromStrings("A", "aaa", "job", "")

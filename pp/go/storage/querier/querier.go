@@ -439,13 +439,13 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 				// every shard queue. Skip its index scan when it reaches
 				// the worker, but let the normal task barrier drain all
 				// callbacks and any earlier deferred loads before reuse.
-				if err := ctx.Err(); err != nil {
-					return err
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
 				}
-				if err := selectIDs(s); err != nil {
+				if selectErr := selectIDs(s); selectErr != nil {
 					// Other shards may already have registered deferred loads.
 					// The caller waits for them even on this error path.
-					return err
+					return selectErr
 				}
 			}
 			lssQueryResult := lssQueryResults[shardID]
@@ -459,8 +459,8 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 			// a data lookup and a possible asynchronous chunk load.
 			// A shared cache producer keeps its existing policy.
 			if selectIDs != nil {
-				if err := ctx.Err(); err != nil {
-					return err
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
 				}
 			}
 			ids := lssQueryResult.IDs()

@@ -5,6 +5,7 @@ package promql
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -60,7 +61,7 @@ func TestInstantRateFreshWindows(t *testing.T) {
 				b.ids[42] += 100
 			}
 			for i := 0; i < 80; i++ {
-				pod := fmt.Sprint(i % 9)
+				pod := strconv.Itoa(i % 9)
 				if pass >= 2 && i == 42 {
 					pod = "replaced"
 				}

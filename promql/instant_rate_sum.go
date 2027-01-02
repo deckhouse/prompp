@@ -110,8 +110,10 @@ func makeRateLayout(ctx context.Context, k layoutKey, bs []storage.RangeFloatBat
 		row    int
 		metric labels.Labels
 	}
-	p := &instantLayout{key: k, shards: make([]layoutShard, len(bs)), ids: make([]uint32, k.n),
-		rate: &rateLayout{order: make([]rateLocation, k.n)}}
+	p := &instantLayout{
+		key: k, shards: make([]layoutShard, len(bs)), ids: make([]uint32, k.n),
+		rate: &rateLayout{order: make([]rateLocation, k.n)},
+	}
 	// Besides fixed headers and the LRU entry, charge every allocated
 	// slot: 4-byte source ID and three uint32s per merged location.
 	p.cost = 512 + len(k.names) + 24*len(bs) + 16*k.n
@@ -239,7 +241,8 @@ func makeRateLayout(ctx context.Context, k layoutKey, bs []storage.RangeFloatBat
 // Output order follows the first *live* row of each group. Groups with only
 // stale points and one-point windows do not claim a result slot.
 func (ev *evaluator) evaluateRateAggregate(ctx context.Context, p *instantLayout, bs []storage.RangeFloatBatch,
-	mint, maxt, start int64, seconds float64, isRate bool) Vector {
+	mint, maxt, start int64, seconds float64, isRate bool,
+) Vector {
 	base := ev.currentSamples
 	isMax := p.key.rateMode == rateMaxConcat
 	type groupState struct {
@@ -365,8 +368,10 @@ func (ev *evaluator) rangeAggregateLayout(ctx context.Context, sel *parser.Vecto
 		return nil, nil
 	}
 	last := bs[len(bs)-1]
-	key := layoutKey{firstDomain: bs[0].Domain(), first: bs[0].SeriesID(0), last: last.SeriesID(last.Rows() - 1),
-		n: n, grouped: true, names: layoutNames(grouping), rateMode: mode}
+	key := layoutKey{
+		firstDomain: bs[0].Domain(), first: bs[0].SeriesID(0), last: last.SeriesID(last.Rows() - 1),
+		n: n, grouped: true, names: layoutNames(grouping), rateMode: mode,
+	}
 	p := ev.layouts.lookup(key)
 	// Equal first and last IDs do not prove membership. Validate all IDs,
 	// all immutable domain tokens and each shard boundary before any read.

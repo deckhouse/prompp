@@ -253,7 +253,8 @@ func (*SeriesSet) Warnings() annotations.Annotations {
 func (it *ChunkIterator) PromPPReadFloats(dst []struct {
 	T int64
 	F float64
-}) int {
+},
+) int {
 	total := 0
 	for total < len(dst) && it.Next() != chunkenc.ValNone {
 		// Keep this limit in sync with the bridge cap in ReadFloats.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func TestInstantRateMaxConcat(t *testing.T) {
 			for shard, batch := range []gaugeFixture{a, b} {
 				for j := range batch.data {
 					id := 2*j + 1 - shard
-					pod := fmt.Sprint(id % 7)
+					pod := strconv.Itoa(id % 7)
 					if pass >= 2 && shard == 1 && j == 9 {
 						pod = "new"
 					}
@@ -137,11 +138,11 @@ func TestInstantRateMaxEvaluator(t *testing.T) {
 	const expr = "sum by (pod) (max by (pod, id) (rate({job=\"test\"}[5s])))"
 	b := gaugeFixture{testRangeBatch(n, "cpu"), make([][]FPoint, n)}
 	for i := range b.data {
-		b.metrics[i] = labels.FromStrings("__name__", "cpu_total", "job", "test", "pod", fmt.Sprint(i%10), "id", fmt.Sprint(i))
+		b.metrics[i] = labels.FromStrings("__name__", "cpu_total", "job", "test", "pod", strconv.Itoa(i%10), "id", strconv.Itoa(i))
 		b.data[i] = []FPoint{{T: 5500, F: float64(i)}, {T: 9800, F: float64(i % 30)}}
 	}
 	c := newInstantLayouts(4 << 20)
-	run := func(expanded bool, limit int) (Vector, []string, error, *evaluator) {
+	run := func(expanded bool, limit int) (Vector, []string, *evaluator, error) {
 		t.Helper()
 		root, err := parser.ParseExpr(expr)
 		require.NoError(t, err)
@@ -164,14 +165,14 @@ func TestInstantRateMaxEvaluator(t *testing.T) {
 		warnings, infos := notes.AsStrings(expr, 0, 0)
 		require.Empty(t, warnings)
 		if err != nil {
-			return nil, infos, err, ev
+			return nil, infos, ev, err
 		}
-		return v.(Vector), infos, nil, ev
+		return v.(Vector), infos, ev, nil
 	}
 	check := func(limit int) (Vector, []string, error) {
 		t.Helper()
-		want, wantInfos, wantErr, ref := run(true, limit)
-		got, infos, err, ev := run(false, limit)
+		want, wantInfos, ref, wantErr := run(true, limit)
+		got, infos, ev, err := run(false, limit)
 		require.Equal(t, wantErr, err)
 		require.Equal(t, wantInfos, infos)
 		require.Equal(t, want, got)

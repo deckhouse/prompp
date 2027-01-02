@@ -178,14 +178,17 @@ class Loader {
     // A snapshot starts new metadata streams. Skip probes for unrelated
     // IDs, but let the reader advance both streams up to the final request.
     auto wanted = requested_.begin();
-    SnapshotReader::visit(buffer, [&](const SnapshotChunkView& chunk) {
-      while (wanted != requested_.end() && *wanted < chunk.ls_id()) {
-        ++wanted;
-      }
-      if (requested_.empty() || (wanted != requested_.end() && *wanted == chunk.ls_id())) {
-        process_snapshot_chunk(chunk);
-      }
-    }, last_id_);
+    SnapshotReader::visit(
+        buffer,
+        [&](const SnapshotChunkView& chunk) {
+          while (wanted != requested_.end() && *wanted < chunk.ls_id()) {
+            ++wanted;
+          }
+          if (requested_.empty() || (wanted != requested_.end() && *wanted == chunk.ls_id())) {
+            process_snapshot_chunk(chunk);
+          }
+        },
+        last_id_);
   }
 
   template <EncoderInterface Encoder = series_data::Encoder<Storage, kSamplesPerChunkDefault>>

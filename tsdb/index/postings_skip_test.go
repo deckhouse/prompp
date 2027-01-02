@@ -65,8 +65,12 @@ func TestPostingsSkipDifferential(t *testing.T) {
 			hit[v] = true
 		}
 		lists := [][]storage.SeriesRef{
-			nil, {7}, {1, 2, 3, 4, 5, 100, 501}, {1, 2, 3, 4, 5, 100, 501},
-			{1, 3, 7, math.MaxUint32}, {1, 2, 3, math.MaxUint32 + 4},
+			nil,
+			{7},
+			{1, 2, 3, 4, 5, 100, 501},
+			{1, 2, 3, 4, 5, 100, 501},
+			{1, 3, 7, math.MaxUint32},
+			{1, 2, 3, math.MaxUint32 + 4},
 		}
 		for i := 0; i < 20; i++ {
 			lists = append(lists, makeRefs(rng.Intn(170), 1+rng.Intn(20), storage.SeriesRef(rng.Intn(60))))
@@ -97,7 +101,7 @@ func TestPostingsSkipDifferential(t *testing.T) {
 					candidates[i] = Without(blockCandidates(refs), NewListPostings([]storage.SeriesRef{math.MaxUint32 - 1}))
 				}
 			}
-			var p Postings = NewListPostings(selector)
+			p := NewListPostings(selector)
 			if variant == 1 && len(selector) > 0 && selector[len(selector)-1] <= math.MaxUint32 {
 				p = blockCandidates(selector)
 			}
@@ -122,6 +126,7 @@ func (it *skipDecodeFailure) Next() bool {
 	it.left--
 	return it.left > 0 && it.Postings.Next()
 }
+
 func (it *skipDecodeFailure) Err() error {
 	if it.left == 0 {
 		return it.failure

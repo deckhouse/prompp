@@ -28,8 +28,8 @@ func TestWALProtobufHashdexClose(t *testing.T) {
 	require.NotZero(t, h.hashdex)
 	cluster, replica := h.Cluster(), h.Replica()
 	// HA tracker stores both strings beyond the lifetime of the native data.
-	require.False(t, unsafe.StringData(cluster) == unsafe.StringData(h.cluster))
-	require.False(t, unsafe.StringData(replica) == unsafe.StringData(h.replica))
+	require.NotSame(t, unsafe.StringData(cluster), unsafe.StringData(h.cluster))
+	require.NotSame(t, unsafe.StringData(replica), unsafe.StringData(h.replica))
 	h.Close()
 	require.Zero(t, *h)
 	h.Close()
