@@ -1226,8 +1226,8 @@ TEST(RelabelCache, DenseUpdatesPreserveShardPositionsAndSparseOverrides) {
     }
 
     compact.update_all({shards.data(), shards.size(), shards.capacity()});
-    for (uint16_t i = 0; i < shards.size(); ++i) {
-      reference.update(shards[i], i);
+    for (size_t i = 0; i < shards.size(); ++i) {
+      reference.update(shards[i], static_cast<uint16_t>(i));
     }
     for (auto* cache : {&compact, &reference}) {
       cache->add_relabel(run * 100 + 23, 42, 0);  // Fill the hole.

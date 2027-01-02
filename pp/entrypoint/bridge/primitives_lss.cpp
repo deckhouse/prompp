@@ -391,7 +391,8 @@ extern "C" void prompp_create_unsorted_snapshot_lss(void* args, void* res) {
     SnapshotLSSVariantPtr snapshot;
   };
 
-  using namespace entrypoint::types;
+  using entrypoint::types::SnapshotLSS;
+  using entrypoint::types::SnapshotLSSVariant;
   auto& variant = *static_cast<Arguments*>(args)->lss;
   // A plain decoding snapshot is enough for metadata and unsorted selectors.
   // Leave rotation and shrink-aware resolution on the existing full path.
