@@ -196,6 +196,20 @@ class CompactBitSequenceFixture : public testing::Test {
   CompactBitSequence<kAllocationSizesTable> stream_;
 };
 
+TEST_F(CompactBitSequenceFixture, RewindDetachesMemoryAndResetsWriterCapacity) {
+  stream_.push_back_single_one_bit();
+  const auto view = stream_.shared_memory();
+
+  stream_.rewind();
+  ASSERT_EQ(0U, stream_.allocation_size_index());
+  stream_.push_back_single_zero_bit();
+  stream_.push_back_single_one_bit();
+
+  EXPECT_NE(view.get(), stream_.raw_bytes());
+  EXPECT_EQ(0b1U, view.get()[0]);
+  EXPECT_EQ(0b10U, stream_.bytes()[0]);
+}
+
 TEST_F(CompactBitSequenceFixture, CopyConstructor) {
   // Arrange
   stream_.push_back_single_one_bit();

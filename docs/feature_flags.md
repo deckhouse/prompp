@@ -14,6 +14,14 @@ They may be enabled by default in future versions.
 Prom++ has its own set of options in the `PROMPP_FEATURES` environment variable.
 See [Prom++ feature options](prompp_feature_flags.md).
 
+## Prom++ instant query execution
+
+Prom++ enables instant vectors, validated label layouts and batched reads
+by default. Use `--no-query.instant-plans` to return to the matrix evaluator.
+The earlier `--enable-feature=promql-instant-plans` spelling is still accepted.
+See [Query execution and ingestion in Prom++](promql_instant_aggregation.md)
+for eligibility, memory limits, ingestion controls and fallback behaviour.
+
 ## Expand environment variables in external labels
 
 `--enable-feature=expand-external-labels`

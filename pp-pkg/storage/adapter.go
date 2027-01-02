@@ -145,10 +145,19 @@ func (ar *Adapter) AppendSnappyProtobuf(
 	state *cppbridge.StateV2,
 	commitToWal bool,
 ) error {
+	// The decoder can retain a whole remote-write batch outside the Go heap.
+	// Waiting for a finalizer allows successive batches to accumulate between
+	// GC cycles. Keep ownership here, including the early HA rejection path.
 	hx, err := cppbridge.NewWALSnappyProtobufHashdex(
 		compressedData.Bytes(),
 		ar.hashdexLimits.Load().(cppbridge.WALHashdexLimits),
 	)
+	// The constructor also returns the native owner on decode errors. Append
+	// waits for all shard tasks before returning, so this is the last user.
+	phx, ok := hx.(*cppbridge.WALProtobufHashdex)
+	if ok {
+		defer phx.Close()
+	}
 	compressedData.Destroy()
 	if err != nil {
 		return err
@@ -157,7 +166,7 @@ func (ar *Adapter) AppendSnappyProtobuf(
 		return nil
 	}
 
-	if phx, ok := hx.(*cppbridge.WALProtobufHashdex); ok {
+	if ok {
 		ar.duplicateLabelNameSeriesSkipped.Add(float64(phx.SkippedSeriesWithDuplicateLabelName()))
 	}
 

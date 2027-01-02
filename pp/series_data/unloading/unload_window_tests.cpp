@@ -181,4 +181,21 @@ TEST_F(UnloadWindowFixture, UnloadedSeriesPinnedBetweenSnapshotAndUnloadIsTrimme
   EXPECT_EQ((SampleList{{10, 1.0}, {20, 2.0}, {30, 3.0}, {40, 100.0}}), decode_series(0));
 }
 
+TEST_F(UnloadWindowFixture, OpenChunkBeyondSnapshotOrdinalRangeStaysResident) {
+  // The snapshot descriptor can represent index 255, but narrowing 256
+  // would trim a prefix of the first finalized chunk.
+  for (uint32_t t = 1; t <= (Storage::kLastSnapshotChunk + 1) * kSamplesPerChunk + 3; ++t) {
+    encoder_.encode(0, t, t);
+  }
+  ASSERT_EQ(Storage::kLastSnapshotChunk + 1, storage_.get_open_chunk_index(0));
+  ASSERT_GE(open_chunk_stream_bits(0), BareBones::Bit::kByteBits);
+  const auto before = decode_series(0);
+
+  unloader_.create_snapshot(snapshot_);
+  unloader_.unload();
+
+  EXPECT_FALSE(storage_.unloaded_series_bitmap.is_set(0));
+  EXPECT_EQ(before, decode_series(0));
+}
+
 }  // namespace

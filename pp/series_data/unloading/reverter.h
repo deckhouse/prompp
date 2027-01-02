@@ -45,9 +45,14 @@ class LoadReverter {
   };
 
   PROMPP(inline) void process_series(uint32_t ls_id) noexcept {
-    for (uint8_t chunk_id = 0; const auto& data : storage_.chunks(ls_id)) {
+    // Higher ordinals were never snapshotted. Wrapping the descriptor to
+    // zero could otherwise trim the wrong stream when temporary loads revert.
+    for (uint32_t chunk_id = 0; const auto& data : storage_.chunks(ls_id)) {
+      if (chunk_id > Storage::kLastSnapshotChunk) [[unlikely]] {
+        break;
+      }
       if (const auto& chunk = data.chunk(); is_unloadable_encoder(chunk.encoding_state.encoding_type)) {
-        source_sizes_.emplace_back(ls_id, get_chunk_stream(storage_, chunk, data.is_open()).size_in_bits(), chunk_id);
+        source_sizes_.emplace_back(ls_id, get_chunk_stream(storage_, chunk, data.is_open()).size_in_bits(), static_cast<uint8_t>(chunk_id));
       }
       ++chunk_id;
     }
@@ -64,7 +69,8 @@ class LoadReverter {
                         meta.source_size_in_bits);
     chunk_bit_sequence = std::move(seq);
 
-    storage_.unloaded_series_bitmap.set(meta.ls_id);
+    // Reverting restores the previous missing prefix under the same bound.
+    storage_.mark_chunk_unloaded(meta.ls_id, meta.chunk_id);
   }
 
   BareBones::Vector<LsIdSizeChunkId> source_sizes_;

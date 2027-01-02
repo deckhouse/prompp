@@ -274,7 +274,10 @@ func (vec Vector) ContainsSameLabelset() bool {
 	case 2:
 		return vec[0].Metric.Hash() == vec[1].Metric.Hash()
 	default:
-		l := make(map[uint64]struct{}, len(vec))
+		// Retain the exact upstream hash and duplicate semantics. Clear
+		// the temporary set on early duplicate returns as well.
+		l := instantDuplicates.take(len(vec), len(vec))
+		defer instantDuplicates.put(len(vec), l)
 		for _, ss := range vec {
 			hash := ss.Metric.Hash()
 			if _, ok := l[hash]; ok {

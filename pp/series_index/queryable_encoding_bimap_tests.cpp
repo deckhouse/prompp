@@ -196,6 +196,16 @@ TEST_F(BimapFixture, LoadRoundTripRestoresSeriesIds) {
   // Assert
   EXPECT_EQ(ls_id1, lss2.find(label_set1));
   EXPECT_EQ(ls_id2, lss2.find(label_set2));
+
+  // A restored but idle ID can receive its first sample through a shared
+  // lookup. Restoring labels alone must not make the series active.
+  ASSERT_GT(lss2.added_series().size(), ls_id2);
+  EXPECT_EQ(0U, lss2.added_series().popcount());
+  lss2.mark_active_atomic(ls_id2);
+  lss2.mark_active_atomic(ls_id2);
+  EXPECT_EQ(1U, lss2.added_series().popcount());
+  EXPECT_TRUE(lss2.added_series()[ls_id2]);
+  EXPECT_FALSE(lss2.added_series()[ls_id1]);
 }
 
 TEST_F(BimapFixture, InsertedSeriesUpdatesSeriesCount) {

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"slices"
 
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
@@ -55,6 +56,7 @@ type TimeSeriesAppender struct {
 	state    *cppbridge.StateV2
 	batch    *timeSeriesBatch
 	lsb      *model.LabelSetSimpleBuilder
+	labels   *model.LabelSetBatch
 }
 
 // newTimeSeriesAppender init new [TimeSeriesAppender].
@@ -74,6 +76,20 @@ func newTimeSeriesAppender(
 	}
 }
 
+// ReserveRuleSamples adds space for n incoming floats without disturbing
+// rows already buffered by another rule in the same evaluation. The blocks
+// belong to this appender only. Their data is reachable through the rows
+// for as long as native presharding or relabeling may still refer to it.
+func (a *TimeSeriesAppender) ReserveRuleSamples(n int) {
+	if n <= 0 {
+		return
+	}
+	a.batch.timeSeries = slices.Grow(a.batch.timeSeries, n)
+	if a.labels == nil {
+		a.labels = &model.LabelSetBatch{}
+	}
+}
+
 // Append adds a sample pair for the given series, implementation [storage.Appender].
 func (a *TimeSeriesAppender) Append(
 	_ storage.SeriesRef,
@@ -86,8 +102,18 @@ func (a *TimeSeriesAppender) Append(
 		a.lsb.Add(label.Name, label.Value)
 	})
 
+	// ReserveRuleSamples opts the appender into block allocation for
+	// the rest of this batch. A later small rule may share the block.
+	// Keep the ordinary builder for batches of only small outputs so
+	// their first row need not allocate two full blocks.
+	var ls model.LabelSet
+	if a.labels != nil {
+		ls = a.labels.Build(a.lsb)
+	} else {
+		ls = a.lsb.Build()
+	}
 	a.batch.timeSeries = append(a.batch.timeSeries, model.TimeSeries{
-		LabelSet:  a.lsb.Build(),
+		LabelSet:  ls,
 		Timestamp: uint64(t), // #nosec G115 // no overflow
 		Value:     v,
 	})

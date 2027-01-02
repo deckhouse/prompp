@@ -10,6 +10,7 @@
 #include "bare_bones/snug_composite.h"
 #include "bare_bones/stream_v_byte.h"
 #include "hash.h"
+#include "label_set_rows.h"
 
 namespace PromPP::Primitives::SnugComposites::Filaments {
 
@@ -839,10 +840,7 @@ struct LabelSet {
 
     using composite_type = LabelSetComposite;
 
-    struct item_type {
-      uint32_t lns_id;
-      uint32_t pos;
-    };
+    using item_type = LabelSetRow;
 
     struct checkpoint_type {
       using SerializationMode = BareBones::SnugComposite::SerializationMode;
@@ -859,7 +857,7 @@ struct LabelSet {
           const {
         if (table_version == 1) {
           // write items
-          out.write(reinterpret_cast<const char*>(&storage.items_[id_offset]), sizeof(item_type) * id_count);
+          storage.items_.save(out, id_offset, id_count);
 
           // write a version
           out.put(1);
@@ -868,7 +866,7 @@ struct LabelSet {
           out.put(1);
 
           // write items
-          out.write(reinterpret_cast<const char*>(&storage.items_[id_offset]), sizeof(item_type) * id_count);
+          storage.items_.save(out, id_offset, id_count);
         }
 
         // write mode
@@ -1308,7 +1306,7 @@ struct LabelSet {
       if (drop_count == count()) [[likely]] {
         shrinked_size_ += symbols_ids_sequences_.size();
         symbols_ids_sequences_ = std::move(symbols_ids_sequences_type{});
-        items_ = std::move(Vector<item_type>{});
+        items_ = LabelSetRows<Vector>{};
         return;
       }
 
@@ -1323,11 +1321,10 @@ struct LabelSet {
       std::memcpy(new_symbols_ids_sequences.data(), symbols_ids_sequences_.data() + drop_seq_offset, new_symbols_ids_sequences_size * sizeof(uint8_t));
       symbols_ids_sequences_ = std::move(new_symbols_ids_sequences);
 
-      Vector<item_type> new_items;
-      const auto new_items_size = items_.size() - drop_count;
-      new_items.resize(new_items_size);
-      std::memcpy(new_items.data(), items_.data() + drop_count, new_items_size * sizeof(item_type));
-      items_ = std::move(new_items);
+      // Keep row positions absolute when rebuilding the packed directory.
+      // shrinked_size_ already accounts for the removed symbol bytes. Rebasing
+      // pos here as well would subtract the same prefix twice on lookup.
+      items_.drop_front(drop_count);
     }
 
     [[nodiscard]] PROMPP(inline) checkpoint_type checkpoint() const noexcept {
@@ -1357,7 +1354,7 @@ struct LabelSet {
         symbols_tables_[i].rollback(symbols_tables_checkpoints[i]);
       }
       symbols_tables_.resize(symbols_tables_checkpoints.size());
-      items_.resize(checkpoint.items_size);
+      items_.truncate(checkpoint.items_size);
     }
 
     template <class InputStream>
@@ -1365,8 +1362,7 @@ struct LabelSet {
       const auto items_original_size = items_.size();
       if (table_version == 1) {
         // read items
-        items_.resize(items_original_size + items_size);
-        in.read(reinterpret_cast<char*>(&items_[items_original_size]), sizeof(item_type) * items_size);
+        items_.load(in, items_size);
       }
 
       // read version
@@ -1378,8 +1374,7 @@ struct LabelSet {
 
       if (table_version == 2) {
         // read items
-        items_.resize(items_original_size + items_size);
-        in.read(reinterpret_cast<char*>(&items_[items_original_size]), sizeof(item_type) * items_size);
+        items_.load(in, items_size);
       }
 
       // read mode
@@ -1491,7 +1486,7 @@ struct LabelSet {
     label_name_sets_table_type label_name_sets_table_;
     uint32_t next_item_index_{};
     uint32_t shrinked_size_{};
-    Vector<item_type> items_;
+    LabelSetRows<Vector> items_;
 
     template <class LabelSet, class Cache>
     PROMPP(inline) uint32_t find_or_emplace_label_names_set(LabelSet& label_set, Cache&& cache) {

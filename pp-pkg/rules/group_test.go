@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -345,4 +346,29 @@ func TestGroupInstantSelectCacheSeparatesPhases(t *testing.T) {
 
 func pointerOf[T any](value T) *T {
 	return &value
+}
+
+type reservingAppender struct {
+	storage.Appender
+	reserved int
+}
+
+func (a *reservingAppender) ReserveRuleSamples(n int) {
+	a.reserved += n
+}
+
+func TestReserveRuleSamples(t *testing.T) {
+	// The production appender reserves only floats. A histogram at the
+	// threshold must not trigger the large-vector allocation path.
+	app := &reservingAppender{}
+	samples := make(promql.Vector, 1026)
+	samples[0].H = &histogram.FloatHistogram{}
+	samples[1].H = &histogram.FloatHistogram{}
+
+	reserveRuleSamples(app, samples[:1023])
+	reserveRuleSamples(app, samples[:1025])
+	require.Zero(t, app.reserved)
+
+	reserveRuleSamples(app, samples)
+	require.Equal(t, 1024, app.reserved)
 }

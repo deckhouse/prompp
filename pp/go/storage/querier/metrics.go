@@ -35,7 +35,8 @@ type Metrics struct {
 	// OptimizationType counts range-query execution paths independently of stage metrics.
 	OptimizationType *prometheus.CounterVec
 
-	queries [operationCount]queryRecorders
+	queries     [operationCount]queryRecorders
+	instantPath *stagestats.Recorder
 }
 
 // NewMetrics init new [Metrics].
@@ -82,6 +83,7 @@ func NewMetrics(registerer prometheus.Registerer, source string) *Metrics {
 	}
 
 	if QueryStageMetricsEnabled {
+		m.instantPath = newInstantPathRecorder(registerer, source)
 		for operation := range operationCount {
 			m.queries[operation] = newQueryRecorders(registerer, source, operation)
 		}

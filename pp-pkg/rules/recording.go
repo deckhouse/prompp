@@ -93,20 +93,30 @@ func (rule *RecordingRule) Eval(
 		return nil, err
 	}
 
-	// Override the metric name and labels.
-	lb := labels.NewBuilder(labels.EmptyLabels())
+	// A large aggregation often adds only __name__ to each result. Build
+	// that name once per vector and pack the immutable results in blocks.
+	// Keep the full builder for rule label overrides (including deletion
+	// by empty value). Never skip duplicate detection after a rename.
+	if len(vector) >= 1024 && rule.labels.IsEmpty() {
+		setName := labels.NewMetricNameSetter(rule.name)
+		for i := range vector {
+			vector[i].Metric = setName(vector[i].Metric)
+		}
+	} else {
+		lb := labels.NewBuilder(labels.EmptyLabels())
 
-	for i := range vector {
-		sample := &vector[i]
+		for i := range vector {
+			sample := &vector[i]
 
-		lb.Reset(sample.Metric)
-		lb.Set(labels.MetricName, rule.name)
+			lb.Reset(sample.Metric)
+			lb.Set(labels.MetricName, rule.name)
 
-		rule.labels.Range(func(l labels.Label) {
-			lb.Set(l.Name, l.Value)
-		})
+			rule.labels.Range(func(l labels.Label) {
+				lb.Set(l.Name, l.Value)
+			})
 
-		sample.Metric = lb.Labels()
+			sample.Metric = lb.Labels()
+		}
 	}
 
 	// Check that the rule does not produce identical metrics after applying

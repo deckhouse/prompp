@@ -7,6 +7,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/annotations"
+	"github.com/prometheus/prometheus/util/instantbuf"
 )
 
 //
@@ -15,7 +16,20 @@ import (
 
 // NewInstantSeriesSlice creates InstantSeries slice and sets default timestamp to each series.
 func NewInstantSeriesSlice(size int, defaultTimestamp int64) []InstantSeries {
-	seriesSlice := make([]InstantSeries, size)
+	return initializeInstantSlots(make([]InstantSeries, size), defaultTimestamp)
+}
+
+// A wide selector allocates one C++-writable row per match on each shard.
+// Under stringlabels these idle arrays retain at most 5 MiB (131072 × 40).
+// They must remain valid until both delayed native writes and all borrowed
+// InstantFloatBatch readers have finished, even on cancellation.
+var instantSlots = instantbuf.New[InstantSeries](1 << 17)
+
+func initializeInstantSlots(seriesSlice []InstantSeries, defaultTimestamp int64) []InstantSeries {
+	// The native lookup can leave a matched ID without a sample. Zero
+	// is a valid timestamp, so even a cleared pool buffer needs the
+	// caller's missing marker in every slot. Compact by that marker
+	// only, leaving float values, including stale NaNs, untouched.
 	for i := range seriesSlice {
 		seriesSlice[i].Timestamp = defaultTimestamp
 	}
@@ -28,9 +42,24 @@ type InstantSeriesSet struct {
 	nextSeriesIndex int
 	instantSeries   []InstantSeries
 	needsLabels     bool
+	ownsSlots       bool // private query buffers only, never caller-supplied slices
 
 	// preparedUntil is the end of the prefix whose rows already own labels.
 	preparedUntil int
+}
+
+// Called by QueryResults only at Close. Next can expose pointers to the
+// series themselves via At, so even one successful Next excludes this set.
+// RowLabels returns an immutable Go label value detached from the slots.
+// Copies owned by published plans therefore survive clearing this array.
+func (ss *InstantSeriesSet) releaseSlots() {
+	if !ss.ownsSlots || ss.nextSeriesIndex != 0 || ss.needsLabels {
+		return
+	}
+	rows := ss.instantSeries
+	ss.instantSeries = nil
+	ss.ownsSlots = false
+	instantSlots.Put(rows)
 }
 
 // NewInstantSeriesSet takes ownership of the sample slots after the native query has finished.
@@ -97,7 +126,7 @@ func (ss *InstantSeriesSet) materializeLabels(index int) bool {
 func (ss *InstantSeriesSet) loadLabels(first int) {
 	end := len(ss.instantSeries)
 	rows := ss.instantSeries[first:batchEnd(first, end)]
-	var ids [labelBatchRows]uint32
+	var ids [denseLabelRows]uint32
 	for i := range rows {
 		ids[i] = rows[i].SeriesID
 	}

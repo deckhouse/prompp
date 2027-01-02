@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -478,8 +477,9 @@ func (s *querierOptimize) setup(
 	s.step = step
 	s.end = s.start.Add(s.step * time.Duration(countOfSteps))
 
-	s.dataDir = filepath.Join(baseDir, "data")
-	s.noErrorFunc(os.MkdirAll(s.dataDir, os.ModeDir))
+	dataDir, err := storagetest.CreateDataDirectory(baseDir)
+	s.noErrorFunc(err)
+	s.dataDir = dataDir
 
 	s.head = s.mustCreateHead(0)
 	s.fillHead(ctx)

@@ -204,6 +204,15 @@ type flagConfig struct {
 	promlogConfig promlog.Config
 
 	promqlEnableDelayedNameRemoval bool
+	promqlInstantVectors           bool
+	promqlInstantPlans             bool
+}
+
+// The Prom++ server enables plans by default. Keep the zero value of
+// promql.EngineOpts unchanged for other embedders of the query engine.
+func (c *flagConfig) registerInstantPlanFlag(app *kingpin.Application) {
+	serverOnlyFlag(app, "query.instant-plans", "Use validated label layouts and batched reads for eligible PromQL expressions. Use --no-query.instant-plans to disable this path.").
+		Default("true").BoolVar(&c.promqlInstantPlans)
 }
 
 // setFeatureListOptions sets the corresponding options from the featureList.
@@ -272,6 +281,12 @@ func (c *flagConfig) setFeatureListOptions(logger log.Logger) error {
 			case "delayed-compaction":
 				c.tsdb.EnableDelayedCompaction = true
 				level.Info(logger).Log("msg", "Experimental delayed compaction is enabled.")
+			case "promql-instant-plans":
+				// Accept the original opt-in on existing deployments, even
+				// during rollback. The server flag is authoritative.
+				level.Info(logger).Log("msg", "PromQL instant plans are enabled by default. Use --no-query.instant-plans to disable them.")
+			case "promql-instant-vectors":
+				c.promqlInstantVectors = true
 			case "promql-delayed-name-removal":
 				c.promqlEnableDelayedNameRemoval = true
 				level.Info(logger).Log("msg", "Experimental PromQL delayed name removal enabled.")
@@ -287,6 +302,10 @@ func (c *flagConfig) setFeatureListOptions(logger log.Logger) error {
 			}
 		}
 	}
+
+	// Plans operate on vectors. Keep the matrix path available for a
+	// rollback, and allow vector execution alone for isolating plan costs.
+	c.promqlInstantVectors = c.promqlInstantPlans || c.promqlInstantVectors
 
 	return nil
 }
@@ -572,6 +591,8 @@ func main() {
 	// TODO: Remove in Prometheus 3.0.
 	alertmanagerTimeout := a.Flag("alertmanager.timeout", "[DEPRECATED] This flag has no effect.").Hidden().String()
 
+	cfg.registerInstantPlanFlag(a)
+
 	serverOnlyFlag(a, "query.lookback-delta", "The maximum lookback duration for retrieving metrics during expression evaluations and federation.").
 		Default("5m").SetValue(&cfg.lookbackDelta)
 
@@ -589,7 +610,7 @@ func main() {
 
 	a.Flag("scrape.name-escaping-scheme", `Method for escaping legacy invalid names when sending to Prometheus that does not support UTF-8. Can be one of "values", "underscores", or "dots".`).Default(scrape.DefaultNameEscapingScheme.String()).StringVar(&cfg.nameEscapingScheme)
 
-	a.Flag("enable-feature", "Comma separated feature names to enable. Valid options: agent, auto-gomaxprocs, auto-gomemlimit, concurrent-rule-eval, created-timestamp-zero-ingestion, delayed-compaction, exemplar-storage, expand-external-labels, extra-scrape-metrics, memory-snapshot-on-shutdown, native-histograms, no-default-scrape-port, otlp-write-receiver, promql-experimental-functions, promql-delayed-name-removal, promql-per-step-stats, remote-write-receiver (DEPRECATED), utf8-names. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details.").
+	a.Flag("enable-feature", "Comma separated feature names to enable. Valid options: agent, auto-gomaxprocs, auto-gomemlimit, concurrent-rule-eval, created-timestamp-zero-ingestion, delayed-compaction, exemplar-storage, expand-external-labels, extra-scrape-metrics, memory-snapshot-on-shutdown, native-histograms, no-default-scrape-port, otlp-write-receiver, promql-experimental-functions, promql-instant-vectors, promql-instant-plans, promql-delayed-name-removal, promql-per-step-stats, remote-write-receiver (DEPRECATED), utf8-names. See https://prometheus.io/docs/prometheus/latest/feature_flags/ for more details.").
 		Default("").StringsVar(&cfg.featureList)
 
 	promlogflag.AddFlags(a, &cfg.promlogConfig)
@@ -1183,6 +1204,8 @@ func main() {
 			EnableNegativeOffset:       true,
 			EnablePerStepStats:         cfg.enablePerStepStats,
 			EnableDelayedNameRemoval:   cfg.promqlEnableDelayedNameRemoval,
+			EnableInstantVectors:       cfg.promqlInstantVectors,
+			EnableInstantPlans:         cfg.promqlInstantPlans,
 			LabelReplaceCacheSize:      cfg.labelReplaceCacheSize,
 			LabelReplaceRegexCacheSize: cfg.labelReplaceRegexCacheSize,
 			ExpensiveQueryLogging:      expensiveQueryConfig, // PP_CHANGES.md: Query diagnostics.

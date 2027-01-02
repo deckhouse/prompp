@@ -107,72 +107,13 @@ func extrapolatedRate(vals []parser.Value, args parser.Expressions, enh *EvalNod
 		numSamplesMinusOne = len(samples.Floats) - 1
 		firstT = samples.Floats[0].T
 		lastT = samples.Floats[numSamplesMinusOne].T
-		resultFloat = samples.Floats[numSamplesMinusOne].F - samples.Floats[0].F
-		if !isCounter {
-			break
-		}
-		// Handle counter resets:
-		prevValue := samples.Floats[0].F
-		for _, currPoint := range samples.Floats[1:] {
-			if currPoint.F < prevValue {
-				resultFloat += prevValue
-			}
-			prevValue = currPoint.F
-		}
+		resultFloat = floatDelta(samples.Floats, isCounter)
 	default:
 		// TODO: add RangeTooShortWarning
 		return enh.Out, annos
 	}
 
-	// Duration between first/last samples and boundary of range.
-	durationToStart := float64(firstT-rangeStart) / 1000
-	durationToEnd := float64(rangeEnd-lastT) / 1000
-
-	sampledInterval := float64(lastT-firstT) / 1000
-	averageDurationBetweenSamples := sampledInterval / float64(numSamplesMinusOne)
-
-	// If samples are close enough to the (lower or upper) boundary of the
-	// range, we extrapolate the rate all the way to the boundary in
-	// question. "Close enough" is defined as "up to 10% more than the
-	// average duration between samples within the range", see
-	// extrapolationThreshold below. Essentially, we are assuming a more or
-	// less regular spacing between samples, and if we don't see a sample
-	// where we would expect one, we assume the series does not cover the
-	// whole range, but starts and/or ends within the range. We still
-	// extrapolate the rate in this case, but not all the way to the
-	// boundary, but only by half of the average duration between samples
-	// (which is our guess for where the series actually starts or ends).
-
-	extrapolationThreshold := averageDurationBetweenSamples * 1.1
-	extrapolateToInterval := sampledInterval
-
-	if durationToStart >= extrapolationThreshold {
-		durationToStart = averageDurationBetweenSamples / 2
-	}
-	if isCounter && resultFloat > 0 && len(samples.Floats) > 0 && samples.Floats[0].F >= 0 {
-		// Counters cannot be negative. If we have any slope at all
-		// (i.e. resultFloat went up), we can extrapolate the zero point
-		// of the counter. If the duration to the zero point is shorter
-		// than the durationToStart, we take the zero point as the start
-		// of the series, thereby avoiding extrapolation to negative
-		// counter values.
-		// TODO(beorn7): Do this for histograms, too.
-		durationToZero := sampledInterval * (samples.Floats[0].F / resultFloat)
-		if durationToZero < durationToStart {
-			durationToStart = durationToZero
-		}
-	}
-	extrapolateToInterval += durationToStart
-
-	if durationToEnd >= extrapolationThreshold {
-		durationToEnd = averageDurationBetweenSamples / 2
-	}
-	extrapolateToInterval += durationToEnd
-
-	factor := extrapolateToInterval / sampledInterval
-	if isRate {
-		factor /= ms.Range.Seconds()
-	}
+	factor := rateFactor(samples.Floats, firstT, lastT, rangeStart, rangeEnd, numSamplesMinusOne, resultFloat, ms.Range.Seconds(), isCounter, isRate)
 	if resultHistogram == nil {
 		resultFloat *= factor
 	} else {
@@ -1902,4 +1843,82 @@ func stringSliceFromArgs(args parser.Expressions) []string {
 		tmp[i] = stringFromArg(args[i])
 	}
 	return tmp
+}
+
+// Share reset detection and extrapolation with the ordinary rate evaluator.
+// Keeping one arithmetic path avoids rounding differences at counter resets,
+// negative offsets and the extrapolation threshold. Both callers have >=2 points.
+func floatDelta(points []FPoint, isCounter bool) float64 {
+	resultFloat := points[len(points)-1].F - points[0].F
+	if !isCounter {
+		return resultFloat
+	}
+	// Handle counter resets:
+	prevValue := points[0].F
+	for _, currPoint := range points[1:] {
+		if currPoint.F < prevValue {
+			resultFloat += prevValue
+		}
+		prevValue = currPoint.F
+	}
+	return resultFloat
+}
+
+func rateFactor(floats []FPoint, firstT, lastT, rangeStart, rangeEnd int64, numSamplesMinusOne int, resultFloat, seconds float64, isCounter, isRate bool) float64 {
+	// Duration between first/last samples and boundary of range.
+	durationToStart := float64(firstT-rangeStart) / 1000
+	durationToEnd := float64(rangeEnd-lastT) / 1000
+
+	sampledInterval := float64(lastT-firstT) / 1000
+	averageDurationBetweenSamples := sampledInterval / float64(numSamplesMinusOne)
+
+	// If samples are close enough to the (lower or upper) boundary of the
+	// range, we extrapolate the rate all the way to the boundary in
+	// question. "Close enough" is defined as "up to 10% more than the
+	// average duration between samples within the range", see
+	// extrapolationThreshold below. Essentially, we are assuming a more or
+	// less regular spacing between samples, and if we don't see a sample
+	// where we would expect one, we assume the series does not cover the
+	// whole range, but starts and/or ends within the range. We still
+	// extrapolate the rate in this case, but not all the way to the
+	// boundary, but only by half of the average duration between samples
+	// (which is our guess for where the series actually starts or ends).
+
+	extrapolationThreshold := averageDurationBetweenSamples * 1.1
+	extrapolateToInterval := sampledInterval
+
+	if durationToStart >= extrapolationThreshold {
+		durationToStart = averageDurationBetweenSamples / 2
+	}
+	if isCounter && resultFloat > 0 && len(floats) > 0 && floats[0].F >= 0 {
+		// Counters cannot be negative. If we have any slope at all
+		// (i.e. resultFloat went up), we can extrapolate the zero point
+		// of the counter. If the duration to the zero point is shorter
+		// than the durationToStart, we take the zero point as the start
+		// of the series, thereby avoiding extrapolation to negative
+		// counter values.
+		// TODO(beorn7): Do this for histograms, too.
+		durationToZero := sampledInterval * (floats[0].F / resultFloat)
+		if durationToZero < durationToStart {
+			durationToStart = durationToZero
+		}
+	}
+	extrapolateToInterval += durationToStart
+
+	if durationToEnd >= extrapolationThreshold {
+		durationToEnd = averageDurationBetweenSamples / 2
+	}
+	extrapolateToInterval += durationToEnd
+
+	factor := extrapolateToInterval / sampledInterval
+	if isRate {
+		factor /= seconds
+	}
+
+	return factor
+}
+
+func extrapolatedFloatRate(points []FPoint, start, end int64, seconds float64, isCounter, isRate bool) float64 {
+	d := floatDelta(points, isCounter)
+	return d * rateFactor(points, points[0].T, points[len(points)-1].T, start, end, len(points)-1, d, seconds, isCounter, isRate)
 }

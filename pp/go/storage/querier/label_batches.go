@@ -6,10 +6,20 @@ import (
 )
 
 const (
-	// labelBatchRows bounds the number of rows in a label batch and the stack scratch space for row IDs.
+	// labelBatchRows bounds the first prefix before the consumer demonstrates demand.
 	labelBatchRows = 64
 	// labelBatchBytes bounds the serialized data considered by one native sizing or writing call.
 	labelBatchBytes = 16 << 10
+
+	// A wide vector crosses the native boundary twice per batch (size
+	// and serialize). Amortize these crossings once a reader actually
+	// advances into the second batch. Keep the initial allocation small
+	// for a caller which stops early, and cap both work and retained
+	// backing bytes even when the series has unusually large labels.
+	denseLabelRows = 3 * labelBatchRows
+	// Stay within a 32 KiB serialized payload. At 48 KiB the larger
+	// allocation classes outweighed the reduction in calls on dense reads.
+	denseLabelBytes = 2 * labelBatchBytes
 )
 
 //
@@ -36,7 +46,7 @@ func (c *labelBatchCursor) contains(index int) bool {
 
 // loadIDs replaces the current batch with a bounded prefix starting at first.
 func (c *labelBatchCursor) loadIDs(ids []uint32, first, end int) {
-	c.batch, c.err = c.snapshot.SerializeLabelSetsPrefix(ids, labelBatchBytes)
+	c.batch, c.err = c.snapshot.SerializeLabelSetsPrefix(ids, batchBudget(first))
 	c.first = first
 	c.releaseSnapshotAtEnd(end)
 }
@@ -44,7 +54,7 @@ func (c *labelBatchCursor) loadIDs(ids []uint32, first, end int) {
 // loadRefs replaces the current batch with a bounded prefix of refs starting at first.
 func (c *labelBatchCursor) loadRefs(refs cppbridge.SeriesRefsView, first int) {
 	end := refs.Len()
-	c.batch, c.err = refs.SerializeLabelSetsPrefix(c.snapshot, first, batchEnd(first, end), labelBatchBytes)
+	c.batch, c.err = refs.SerializeLabelSetsPrefix(c.snapshot, first, batchEnd(first, end), batchBudget(first))
 	c.first = first
 	c.releaseSnapshotAtEnd(end)
 }
@@ -58,5 +68,15 @@ func (c *labelBatchCursor) releaseSnapshotAtEnd(end int) {
 
 // batchEnd caps a batch by row count before entering the native byte-budget check.
 func batchEnd(first, end int) int {
-	return first + min(labelBatchRows, end-first)
+	if first < labelBatchRows {
+		return first + min(labelBatchRows, end-first)
+	}
+	return first + min(denseLabelRows, end-first)
+}
+
+func batchBudget(first int) uint64 {
+	if first < labelBatchRows {
+		return labelBatchBytes
+	}
+	return denseLabelBytes
 }

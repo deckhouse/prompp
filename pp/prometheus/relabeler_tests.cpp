@@ -1206,4 +1206,45 @@ TEST_F(StaleNaNsStateFixture, TestRemapWithPartialFilledState) {
   EXPECT_EQ((roaring::Roaring{0, 2}), state_.state());
 }
 
+TEST(RelabelCache, DenseUpdatesPreserveShardPositionsAndSparseOverrides) {
+  using PromPP::Prometheus::Relabel::Cache;
+  Cache compact;
+  Cache reference;
+  // Alternate a compact two-shard run with a wider run. Leave shard zero
+  // empty. The slice position is the destination even if earlier shards
+  // contain no series. Enough runs exercise the binary search as well.
+  for (uint32_t run = 0; run < 11; ++run) {
+    std::vector<RelabelerStateUpdate> shards(2 + run % 2);
+    for (uint32_t offset = 0; offset < 80; ++offset) {
+      if (offset == 23) {
+        continue;
+      }
+      const uint32_t input = run * 100 + offset;
+      const uint16_t target = 1 + (offset % (shards.size() - 1));
+      const uint32_t output = shards.size() == 2 ? UINT32_MAX - offset : 100000 + offset;
+      shards[target].emplace_back(input, output);
+    }
+
+    compact.update_all({shards.data(), shards.size(), shards.capacity()});
+    for (size_t i = 0; i < shards.size(); ++i) {
+      reference.update(shards[i], static_cast<uint16_t>(i));
+    }
+    for (auto* cache : {&compact, &reference}) {
+      cache->add_relabel(run * 100 + 23, 42, 0);  // Fill the hole.
+      cache->add_relabel(run * 100 + 24, 42, 0);  // Existing mapping must win.
+      cache->add_drop(run * 100 + 25);
+    }
+  }
+
+  size_t hint = 0;
+  for (uint32_t id = 1100; id-- > 0;) {
+    const auto actual = compact.check_input(id, &hint);
+    const auto expected = reference.check_input(id);
+    ASSERT_EQ(expected.status, actual.status) << id;
+    EXPECT_EQ(expected.ls_id, actual.ls_id) << id;
+    EXPECT_EQ(expected.shard_id, actual.shard_id) << id;
+  }
+  EXPECT_DOUBLE_EQ(reference.part_of_drops(), compact.part_of_drops());
+}
+
 }  // namespace

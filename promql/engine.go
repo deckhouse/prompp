@@ -353,6 +353,12 @@ type EngineOpts struct {
 	// This is useful in certain scenarios where the __name__ label must be preserved or where applying a
 	// regex-matcher to the __name__ label may otherwise lead to duplicate labelset errors.
 	EnableDelayedNameRemoval bool
+
+	// EnableInstantVectors keeps single-step vector intermediates in vector form.
+	// Range evaluation and subqueries retain the matrix evaluator.
+	EnableInstantVectors bool
+	// EnableInstantPlans allows bounded, immutable label plans on the vector path.
+	EnableInstantPlans bool
 }
 
 // Engine handles the lifetime of queries from beginning to end.
@@ -371,6 +377,9 @@ type Engine struct {
 	enableNegativeOffset     bool
 	enablePerStepStats       bool
 	enableDelayedNameRemoval bool
+	enableInstantVectors     bool
+	layouts                  *instantLayouts
+	groupings                *instantGroupings
 	labelReplaceCache        *labelReplaceCache
 	// PP_CHANGES.md: Opt-in expensive query diagnostics.
 	expensiveQueryLogging *ExpensiveQueryLoggingConfig
@@ -468,6 +477,15 @@ func NewEngine(opts EngineOpts) *Engine {
 		enableNegativeOffset:     opts.EnableNegativeOffset,
 		enablePerStepStats:       opts.EnablePerStepStats,
 		enableDelayedNameRemoval: opts.EnableDelayedNameRemoval,
+		enableInstantVectors:     opts.EnableInstantVectors,
+	}
+	if opts.EnableInstantPlans && opts.EnableInstantVectors {
+		ng.layouts = newInstantLayouts(64 << 20)
+		ng.layouts.register(opts.Reg)
+	} else if !opts.EnableInstantVectors {
+		// The ordinary instant evaluator consumes matrices. Its small grouping
+		// table and the vector evaluator's layout budget are mutually exclusive.
+		ng.groupings = new(instantGroupings)
 	}
 	ng.labelReplaceCache = cache
 	// PP_CHANGES.md: Query diagnostics.
@@ -831,6 +849,9 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 			samplesStats:             query.sampleStats,
 			noStepSubqueryIntervalFn: ng.noStepSubqueryIntervalFn,
 			enableDelayedNameRemoval: ng.enableDelayedNameRemoval,
+			enableInstantVectors:     ng.enableInstantVectors && s.Expr.Type() == parser.ValueTypeVector,
+			layouts:                  ng.layouts,
+			groupings:                ng.groupings,
 			labelReplaceCache:        ng.labelReplaceCache,
 			querier:                  querier,
 		}
@@ -847,6 +868,11 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 		var mat Matrix
 
 		switch result := val.(type) {
+		case Vector:
+			if result == nil {
+				result = Vector{}
+			}
+			return result, warnings, nil
 		case Matrix:
 			mat = result
 		case String:
@@ -898,7 +924,10 @@ func (ng *Engine) execEvalStmt(ctx context.Context, query *query, s *parser.Eval
 		noStepSubqueryIntervalFn: ng.noStepSubqueryIntervalFn,
 		enableDelayedNameRemoval: ng.enableDelayedNameRemoval,
 		labelReplaceCache:        ng.labelReplaceCache,
-		querier:                  querier,
+		// Multi-step reads can borrow label layouts, never an instant
+		// result. Leave the instant evaluator disabled for all matrices.
+		layouts: ng.layouts,
+		querier: querier,
 	}
 	query.sampleStats.InitStepTracking(evaluator.startTimestamp, evaluator.endTimestamp, evaluator.interval)
 	val, warnings, err := evaluator.Eval(ctxInnerEval, s.Expr)
@@ -1058,6 +1087,9 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 	// Whenever a MatrixSelector is evaluated, evalRange is set to the corresponding range.
 	// The evaluation of the VectorSelector inside then evaluates the given range and unsets
 	// the variable.
+	// Only remember eligible reads during this synchronous AST walk. The same
+	// expression at the next evaluation must see newly scraped or stale rows.
+	var reads instantReadList
 	var evalRange time.Duration
 
 	parser.Inspect(s.Expr, func(node parser.Node, path []parser.Node) error {
@@ -1079,7 +1111,30 @@ func (ng *Engine) populateSeries(ctx context.Context, querier storage.Querier, s
 			}
 			evalRange = 0
 			hints.By, hints.Grouping = extractGroupsFromPath(path)
-			n.UnexpandedSeriesSet = querier.Select(ctx, false, hints, n.LabelMatchers...)
+			selectCtx := ctx
+			// A sequential rule can require sorted shards even when its pending
+			// writes contain no matches. Offer the optional view while keeping
+			// ordinary iteration available for every fallback.
+			if packedPlanLabels && ng.layouts != nil && s.Interval == 0 && s.Start.Equal(s.End) && hints.Step == 0 {
+				switch {
+				case hints.Range > 0 && canPlanRateSum(path):
+					selectCtx = storage.WithRateShards(selectCtx)
+				case hints.Range == 0 && s.Expr.Type() == parser.ValueTypeVector:
+					if wantsOrderedAggregate(path) {
+						selectCtx = storage.WithRateShards(selectCtx)
+					}
+					// Only expose a single-step batch when every parent of this
+					// selector can consume it without revisiting the cursor.
+					if canBatchPath(path) {
+						selectCtx = storage.WithInstantBatches(selectCtx)
+						if q, ok := querier.(instantReadQuerier); ok && simpleInstantRead(n, hints) {
+							n.UnexpandedSeriesSet = reads.selectOrRepeat(selectCtx, q, hints, n)
+							return nil
+						}
+					}
+				}
+			}
+			n.UnexpandedSeriesSet = querier.Select(selectCtx, false, hints, n.LabelMatchers...)
 
 		case *parser.MatrixSelector:
 			evalRange = n.Range
@@ -1190,6 +1245,9 @@ type evaluator struct {
 	samplesStats             *stats.QuerySamples
 	noStepSubqueryIntervalFn func(rangeMillis int64) int64
 	enableDelayedNameRemoval bool
+	enableInstantVectors     bool
+	layouts                  *instantLayouts
+	groupings                *instantGroupings
 	querier                  storage.Querier
 	labelReplaceCache        *labelReplaceCache
 }
@@ -1232,7 +1290,7 @@ func (ev *evaluator) recover(expr parser.Expr, ws *annotations.Annotations, errp
 func (ev *evaluator) Eval(ctx context.Context, expr parser.Expr) (v parser.Value, ws annotations.Annotations, err error) {
 	defer ev.recover(expr, &ws, &err)
 
-	v, ws = ev.eval(ctx, expr)
+	v, ws = ev.evalNode(ctx, expr, ev.enableInstantVectors)
 	if ev.enableDelayedNameRemoval {
 		ev.cleanupMetricLabels(v)
 	}
@@ -1271,6 +1329,9 @@ type EvalNodeHelper struct {
 	matchedSigs        []map[uint64]struct{}
 	matchedSigsPresent []bool
 	resultMetric       map[string]labels.Labels
+	singleStep         bool
+	uniqueManySide     bool
+	directRows         bool
 	numSigs            int
 
 	// For info series matching.
@@ -1337,6 +1398,16 @@ func (enh *EvalNodeHelper) resetSigsPresent() []bool {
 // If matching is provided, join signatures are numbered once and passed to funcCall for each step.
 func (ev *evaluator) rangeEval(
 	ctx context.Context,
+	matching *parser.VectorMatching,
+	funcCall func([]parser.Value, [][]EvalSeriesHelper, *EvalNodeHelper) (Vector, annotations.Annotations),
+	exprs ...parser.Expr,
+) (Matrix, annotations.Annotations) {
+	return ev.rangeEvalOp(ctx, nil, matching, funcCall, exprs...)
+}
+
+func (ev *evaluator) rangeEvalOp(
+	ctx context.Context,
+	binary *parser.BinaryExpr,
 	matching *parser.VectorMatching,
 	funcCall func([]parser.Value, [][]EvalSeriesHelper, *EvalNodeHelper) (Vector, annotations.Annotations),
 	exprs ...parser.Expr,
@@ -1431,6 +1502,15 @@ func (ev *evaluator) rangeEval(
 		}
 	}
 
+	// Try the series-at-a-time path before gatherVector advances any slices.
+	// Matching two vectors needs the signature ordinals computed above.
+	// On success it takes over recycling origMatrixes. On refusal
+	// the step loop still owns all input points and both sets of headers.
+	if ev.layouts != nil && binary != nil {
+		if mat, ok := ev.streamBinary(ctx, binary, origMatrixes, seriesHelpers, numSteps, originalNumSamples); ok {
+			return mat, warnings
+		}
+	}
 	for ts := ev.startTimestamp; ts <= ev.endTimestamp; ts += ev.interval {
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
 			ev.error(err)
@@ -1559,6 +1639,9 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 		}
 		seriesToResult[si] = index
 	}
+	if ev.reduceFloatGroups(ctx, aggExpr.Op, inputMatrix, origMatrix, result, seriesToResult) {
+		return result, warnings
+	}
 	groups := make([]groupedAggregation, groupCount)
 
 	var k int
@@ -1655,23 +1738,55 @@ func (ev *evaluator) rangeEvalAgg(ctx context.Context, aggExpr *parser.Aggregate
 // collecting every corresponding sample (obtained via ev.vectorSelectorSingle) into a Series.
 // All of the generated Series are collected into a Matrix, that gets returned.
 func (ev *evaluator) evalSeries(ctx context.Context, series []storage.Series, offset time.Duration, recordOrigT bool) Matrix {
+	return ev.walkSeries(ctx, series, nil, offset, recordOrigT)
+}
+
+// Keep a single implementation of lookback, staleness, timestamp handling
+// and sample accounting shared by the series and native batch paths.
+func (ev *evaluator) walkSeries(ctx context.Context, series []storage.Series, cursor *rangeFloatCursor, offset time.Duration, recordOrigT bool) Matrix {
+	count := len(series)
+	if cursor != nil {
+		count = len(cursor.metrics)
+	}
 	numSteps := int((ev.endTimestamp-ev.startTimestamp)/ev.interval) + 1
 
-	mat := make(Matrix, 0, len(series))
+	mat := make(Matrix, 0, count)
 	var prevSS *Series
 	it := storage.NewMemoizedEmptyIterator(durationMilliseconds(ev.lookbackDelta))
+	var grid []scanFloatPoint
+	off, lookback := durationMilliseconds(offset), durationMilliseconds(ev.lookbackDelta)
+	// Extremely sparse grids benefit from Seek. Reject time arithmetic
+	// overflow so the original evaluator remains authoritative there.
+	sequential := cursor != nil && !recordOrigT && numSteps >= 4 && ev.interval > 0 && ev.interval <= lookback &&
+		ev.startTimestamp > math.MinInt64+lookback && ev.endTimestamp <= math.MaxInt64-ev.interval &&
+		off == 0
 	var chkIter chunkenc.Iterator
-	for _, s := range series {
+	for i := 0; i < count; i++ {
 		if err := contextDone(ctx, "expression evaluation"); err != nil {
 			ev.error(err)
 		}
 
-		chkIter = s.Iterator(chkIter)
-		it.Reset(chkIter)
-		ss := Series{
-			Metric: s.Labels(),
+		var ss Series
+		if cursor == nil {
+			s := series[i]
+			chkIter = s.Iterator(chkIter)
+			it.Reset(chkIter)
+			ss.Metric = s.Labels()
+		} else {
+			ss.Metric, chkIter = cursor.next(i, chkIter)
+			if r, ok := chkIter.(scanFloatReader); sequential && ok {
+				if grid == nil {
+					grid = make([]scanFloatPoint, 64)
+				}
+				ss.Floats = ev.scanGrid(r, grid, off, lookback, numSteps, prevSS)
+				if len(ss.Floats) > 0 {
+					mat = append(mat, ss)
+					prevSS = &mat[len(mat)-1]
+				}
+				continue
+			}
+			it.Reset(chkIter)
 		}
-
 		for ts, step := ev.startTimestamp, -1; ts <= ev.endTimestamp; ts += ev.interval {
 			step++
 			origT, f, h, ok := ev.vectorSelectorSingle(it, offset, ts)
@@ -1757,6 +1872,12 @@ func (ev *evaluator) evalSubquery(ctx context.Context, subq *parser.SubqueryExpr
 
 // eval evaluates the given expression as the given AST expression node requires.
 func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, annotations.Annotations) {
+	return ev.evalNode(ctx, expr, false)
+}
+
+// Only callers that accept a Vector as well as a Matrix may opt in.
+// The existing evaluator is the fallback at every other boundary.
+func (ev *evaluator) evalNode(ctx context.Context, expr parser.Expr, vector bool) (parser.Value, annotations.Annotations) {
 	// This is the top-level evaluation method.
 	// Thus, we check for timeout/cancellation here.
 	if err := contextDone(ctx, "expression evaluation"); err != nil {
@@ -1800,12 +1921,18 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 			warnings.Merge(ws)
 			fParam = val.(Matrix)[0].Floats[0].F
 		}
+		if vector && !e.Without && e.Param == nil {
+			switch e.Op {
+			case parser.SUM, parser.MAX, parser.MIN, parser.GROUP, parser.COUNT, parser.AVG:
+				return ev.instantAggregate(ctx, e, sortedGrouping)
+			}
+		}
 		// Now fetch the data to be aggregated.
 		val, ws := ev.eval(ctx, e.Expr)
 		warnings.Merge(ws)
 		inputMatrix := val.(Matrix)
 
-		result, ws := ev.rangeEvalAgg(ctx, e, sortedGrouping, inputMatrix, fParam)
+		result, ws := ev.evalAggregation(ctx, e, sortedGrouping, inputMatrix, fParam)
 		warnings.Merge(ws)
 		ev.currentSamples = originalNumSamples + result.TotalSamples()
 		ev.samplesStats.UpdatePeak(ev.currentSamples)
@@ -1891,20 +2018,50 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		sel := arg.(*parser.MatrixSelector)
 		selVS := sel.VectorSelector.(*parser.VectorSelector)
 
-		ws, err := checkAndExpandSeriesSet(ctx, sel)
-		warnings.Merge(ws)
-		if err != nil {
-			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
+		// A one-step rate may read immutable labels in batches while still
+		// decoding exactly the selected windows. Merges, subqueries, custom
+		// iterators and partially consumed sets use ordinary expansion.
+		vectorRate := vector && ev.layouts != nil && (e.Func.Name == "rate" || e.Func.Name == "increase")
+		var ranges *rangeFloatCursor
+		// Only replace read-side Series expansion. The ordinary multi-step
+		// matrix iterator below still handles resets, extrapolation, stale
+		// samples, warnings and sample limits at every evaluation time.
+		multiRate := ev.layouts != nil && ev.startTimestamp < ev.endTimestamp && (e.Func.Name == "rate" || e.Func.Name == "increase")
+		if (vectorRate && ev.startTimestamp == ev.endTimestamp) || multiRate {
+			ranges = ev.rangeFloatCursor(ctx, selVS)
 		}
-		mat := make(Matrix, 0, len(selVS.Series)) // Output matrix.
+		var seriesCount int
+		if ranges == nil {
+			ws, err := checkAndExpandSeriesSet(ctx, sel)
+			warnings.Merge(ws)
+			if err != nil {
+				ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), warnings})
+			}
+			seriesCount = len(selVS.Series)
+		} else {
+			seriesCount = len(ranges.metrics)
+		}
+		var direct Vector
+		var mat Matrix
+		if vectorRate {
+			direct = make(Vector, 0, seriesCount)
+		} else {
+			mat = make(Matrix, 0, seriesCount)
+		}
 		offset := durationMilliseconds(selVS.Offset)
 		selRange := durationMilliseconds(sel.Range)
+		end := ev.startTimestamp - offset
+		// A one-step rate has no subsequent step to reuse buffered points.
+		// Stream the window only for a float-only iterator. Other iterators
+		// still need matrixIterSlice for histograms and mixed-sample warnings.
+		singleWindow := vectorRate && ev.startTimestamp == ev.endTimestamp && selRange > 0 && end-selRange < end
 		stepRange := selRange
 		if stepRange > ev.interval {
 			stepRange = ev.interval
 		}
 		// Reuse objects across steps to save memory allocations.
 		var floats []FPoint
+		var windowBlock []scanFloatPoint
 		var histograms []HPoint
 		var prevSS *Series
 		inMatrix := make(Matrix, 1)
@@ -1920,7 +2077,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		// metric name in the output.
 		dropName := e.Func.Name != "last_over_time" && e.Func.Name != "op_smoothie" // OP_FUNCTIONS avoid import cycle
 
-		for i, s := range selVS.Series {
+		for i := 0; i < seriesCount; i++ {
 			if err := contextDone(ctx, "expression evaluation"); err != nil {
 				ev.error(err)
 			}
@@ -1931,9 +2088,31 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 			if histograms != nil {
 				histograms = histograms[:0]
 			}
-			chkIter = s.Iterator(chkIter)
-			it.Reset(chkIter)
-			metric := selVS.Series[i].Labels()
+			var original labels.Labels
+			if ranges != nil {
+				original, chkIter = ranges.next(i, chkIter)
+			} else {
+				s := selVS.Series[i]
+				chkIter = s.Iterator(chkIter)
+				original = s.Labels()
+			}
+			directFloats := singleWindow && isPromPPFloatIterator(chkIter)
+			var win streamWindow
+			reader, capable := chkIter.(scanFloatReader)
+			// A moving window can carry its overlap into the next step. With a
+			// fixed @ timestamp we already reuse the whole window. For disjoint
+			// windows the buffered iterator can seek past the gap. Only the block
+			// allocation is shared between series, never its read position.
+			rolling := multiRate && ranges != nil && capable && selVS.Timestamp == nil && offset == 0 && selRange > 0 && ev.startTimestamp > math.MinInt64+selRange && ev.interval > 0 && ev.interval <= selRange
+			if rolling {
+				if windowBlock == nil {
+					windowBlock = make([]scanFloatPoint, 64)
+				}
+				win = streamWindow{reader, windowBlock, 0, reader.PromPPReadFloats(windowBlock)}
+			} else if !directFloats {
+				it.Reset(chkIter)
+			}
+			metric := original
 			if !ev.enableDelayedNameRemoval && dropName {
 				metric = metric.DropMetricName()
 			}
@@ -1941,7 +2120,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 				Metric:   metric,
 				DropName: dropName,
 			}
-			inMatrix[0].Metric = selVS.Series[i].Labels()
+			inMatrix[0].Metric = original
 			for ts, step := ev.startTimestamp, -1; ts <= ev.endTimestamp; ts += ev.interval {
 				step++
 				// Set the non-matrix arguments.
@@ -1958,7 +2137,14 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 				if ts == ev.startTimestamp || selVS.Timestamp == nil {
 					maxt := ts - offset
 					mint := maxt - selRange
-					floats, histograms = ev.matrixIterSlice(it, mint, maxt, floats, histograms)
+					switch {
+					case rolling:
+						floats = win.advance(ev, mint, maxt, floats)
+					case directFloats:
+						floats = ev.readInstantFloatWindow(chkIter, mint, maxt, floats, &windowBlock)
+					default:
+						floats, histograms = ev.matrixIterSlice(it, mint, maxt, floats, histograms)
+					}
 				}
 				if len(floats)+len(histograms) == 0 {
 					continue
@@ -1973,13 +2159,28 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 
 				enh.Out = outVec[:0]
 				if len(outVec) > 0 {
-					if outVec[0].H == nil {
+					switch {
+					case vectorRate:
+						point := Sample{T: ts, Metric: ss.Metric, DropName: ss.DropName, H: outVec[0].H}
+						count := 1
+						if point.H == nil {
+							point.F = outVec[0].F
+						} else {
+							h := HPoint{T: ts, H: point.H}
+							count = h.size()
+						}
+						if ev.currentSamples+count > ev.maxSamples {
+							ev.error(ErrTooManySamples(env))
+						}
+						direct = append(direct, point)
+						ev.currentSamples += count
+					case outVec[0].H == nil:
 						if ss.Floats == nil {
 							ss.Floats = reuseOrGetFPointSlices(prevSS, numSteps)
 						}
 
 						ss.Floats = append(ss.Floats, FPoint{F: outVec[0].F, T: ts})
-					} else {
+					default:
 						if ss.Histograms == nil {
 							ss.Histograms = reuseOrGetHPointSlices(prevSS, numSteps)
 						}
@@ -1987,7 +2188,9 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 					}
 				}
 				// Only buffer stepRange milliseconds from the second step on.
-				it.ReduceDelta(stepRange)
+				if !directFloats && !rolling {
+					it.ReduceDelta(stepRange)
+				}
 			}
 			histSamples := totalHPointSize(ss.Histograms)
 
@@ -2018,6 +2221,13 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		ev.currentSamples -= len(floats) + totalHPointSize(histograms)
 		putFPointSlice(floats)
 		putMatrixSelectorHPointSlice(histograms)
+
+		if vectorRate {
+			if !ev.enableDelayedNameRemoval && direct.ContainsSameLabelset() {
+				ev.errorf("vector cannot contain metrics with the same labelset")
+			}
+			return direct, warnings
+		}
 
 		// The absent_over_time function returns 0 or 1 series. So far, the matrix
 		// contains multiple series. The following code will create a new series
@@ -2067,7 +2277,7 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		return mat, warnings
 
 	case *parser.ParenExpr:
-		return ev.eval(ctx, e.Expr)
+		return ev.evalNode(ctx, e.Expr, vector)
 
 	case *parser.UnaryExpr:
 		val, ws := ev.eval(ctx, e.Expr)
@@ -2092,60 +2302,74 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		return mat, ws
 
 	case *parser.BinaryExpr:
+		binary := func(m *parser.VectorMatching, fn func([]parser.Value, [][]EvalSeriesHelper, *EvalNodeHelper) (Vector, annotations.Annotations)) (parser.Value, annotations.Annotations) {
+			if vector || ev.instantJoinForMatrix(e, m) {
+				out, ws := ev.instantBinary(ctx, e, m, fn)
+				if vector {
+					return out, ws
+				}
+				// Matrix consumers receive independent point headers. Recycling
+				// the private vector cannot invalidate labels or histograms.
+				mat := instantMatrix(out)
+				instantVectors.Put(out)
+				return mat, ws
+			}
+			return ev.rangeEvalOp(ctx, e, m, fn, e.LHS, e.RHS)
+		}
 		switch lt, rt := e.LHS.Type(), e.RHS.Type(); {
 		case lt == parser.ValueTypeScalar && rt == parser.ValueTypeScalar:
-			return ev.rangeEval(ctx, nil, func(v []parser.Value, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			return binary(nil, func(v []parser.Value, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 				val := scalarBinop(e.Op, v[0].(Vector)[0].F, v[1].(Vector)[0].F)
 				return append(enh.Out, Sample{F: val}), nil
-			}, e.LHS, e.RHS)
+			})
 		case lt == parser.ValueTypeVector && rt == parser.ValueTypeVector:
 			switch e.Op {
 			case parser.LAND:
-				return ev.rangeEval(ctx, e.VectorMatching, func(
+				return binary(e.VectorMatching, func(
 					v []parser.Value,
 					sh [][]EvalSeriesHelper,
 					enh *EvalNodeHelper,
 				) (Vector, annotations.Annotations) {
 					return ev.VectorAnd(v[0].(Vector), v[1].(Vector), e.VectorMatching, sh[0], sh[1], enh), nil
-				}, e.LHS, e.RHS)
+				})
 			case parser.LOR:
-				return ev.rangeEval(ctx, e.VectorMatching, func(
+				return binary(e.VectorMatching, func(
 					v []parser.Value,
 					sh [][]EvalSeriesHelper,
 					enh *EvalNodeHelper,
 				) (Vector, annotations.Annotations) {
 					return ev.VectorOr(v[0].(Vector), v[1].(Vector), e.VectorMatching, sh[0], sh[1], enh), nil
-				}, e.LHS, e.RHS)
+				})
 			case parser.LUNLESS:
-				return ev.rangeEval(ctx, e.VectorMatching, func(
+				return binary(e.VectorMatching, func(
 					v []parser.Value,
 					sh [][]EvalSeriesHelper,
 					enh *EvalNodeHelper,
 				) (Vector, annotations.Annotations) {
 					return ev.VectorUnless(v[0].(Vector), v[1].(Vector), e.VectorMatching, sh[0], sh[1], enh), nil
-				}, e.LHS, e.RHS)
+				})
 			default:
-				return ev.rangeEval(ctx, e.VectorMatching, func(
+				return binary(e.VectorMatching, func(
 					v []parser.Value,
 					sh [][]EvalSeriesHelper,
 					enh *EvalNodeHelper,
 				) (Vector, annotations.Annotations) {
 					vec, err := ev.VectorBinop(e.Op, v[0].(Vector), v[1].(Vector), e.VectorMatching, e.ReturnBool, sh[0], sh[1], enh)
 					return vec, handleVectorBinopError(err, e)
-				}, e.LHS, e.RHS)
+				})
 			}
 
 		case lt == parser.ValueTypeVector && rt == parser.ValueTypeScalar:
-			return ev.rangeEval(ctx, nil, func(v []parser.Value, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			return binary(nil, func(v []parser.Value, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 				vec, err := ev.VectorscalarBinop(e.Op, v[0].(Vector), Scalar{V: v[1].(Vector)[0].F}, false, e.ReturnBool, enh)
 				return vec, handleVectorBinopError(err, e)
-			}, e.LHS, e.RHS)
+			})
 
 		case lt == parser.ValueTypeScalar && rt == parser.ValueTypeVector:
-			return ev.rangeEval(ctx, nil, func(v []parser.Value, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
+			return binary(nil, func(v []parser.Value, _ [][]EvalSeriesHelper, enh *EvalNodeHelper) (Vector, annotations.Annotations) {
 				vec, err := ev.VectorscalarBinop(e.Op, v[1].(Vector), Scalar{V: v[0].(Vector)[0].F}, true, e.ReturnBool, enh)
 				return vec, handleVectorBinopError(err, e)
-			}, e.LHS, e.RHS)
+			})
 		}
 
 	case *parser.NumberLiteral:
@@ -2159,9 +2383,26 @@ func (ev *evaluator) eval(ctx context.Context, expr parser.Expr) (parser.Value, 
 		return String{V: e.Val, T: ev.startTimestamp}, nil
 
 	case *parser.VectorSelector:
+		if vector && ev.layouts != nil {
+			if vec, ok := ev.batchVector(ctx, e, nil, 0); ok {
+				return vec, nil
+			}
+		}
+		// A range query previously materialized every Series and all
+		// labels before seeking the first sample. Only a fresh float-only
+		// set with a proven domain and ordered IDs may skip that work.
+		// Historical blocks, merges and partially consumed sets fall through.
+		if !vector && ev.layouts != nil && ev.startTimestamp < ev.endTimestamp {
+			if cursor := ev.rangeFloatCursor(ctx, e); cursor != nil {
+				return ev.walkSeries(ctx, nil, cursor, e.Offset, false), nil
+			}
+		}
 		ws, err := checkAndExpandSeriesSet(ctx, e)
 		if err != nil {
 			ev.error(errWithWarnings{fmt.Errorf("expanding series: %w", err), ws})
+		}
+		if vector {
+			return ev.instantSelect(ctx, e), ws
 		}
 		mat := ev.evalSeries(ctx, e.Series, e.Offset, false)
 		return mat, ws
@@ -2750,29 +2991,34 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 		lhsh, rhsh = rhsh, lhsh
 	}
 
-	// All samples from the rhs by their join signature ordinal.
-	rightSigs := enh.resetRightSigs()
-	rightSigsPresent := enh.resetSigsPresent()
+	// A prepared instant join already points into the immutable rhs.
+	rightSigs := rhs
+	var rightSigsPresent []bool
+	if !enh.directRows {
+		// All samples from the rhs by their join signature ordinal.
+		rightSigs = enh.resetRightSigs()
+		rightSigsPresent = enh.resetSigsPresent()
 
-	// Index the current right-hand samples by their join signature.
-	for i, rs := range rhs {
-		sigOrd := rhsh[i].sigOrdinal
-		// The rhs is guaranteed to be the 'one' side. Having multiple samples
-		// with the same signature means that the matching is many-to-many.
-		if rightSigsPresent[sigOrd] {
-			duplSample := rightSigs[sigOrd]
-			// oneSide represents which side of the vector represents the 'one' in the many-to-one relationship.
-			oneSide := "right"
-			if matching.Card == parser.CardOneToMany {
-				oneSide = "left"
+		// Index the current right-hand samples by their join signature.
+		for i, rs := range rhs {
+			sigOrd := rhsh[i].sigOrdinal
+			// The rhs is guaranteed to be the 'one' side. Having multiple samples
+			// with the same signature means that the matching is many-to-many.
+			if rightSigsPresent[sigOrd] {
+				duplSample := rightSigs[sigOrd]
+				// oneSide represents which side of the vector represents the 'one' in the many-to-one relationship.
+				oneSide := "right"
+				if matching.Card == parser.CardOneToMany {
+					oneSide = "left"
+				}
+				matchedLabels := rs.Metric.MatchLabels(matching.On, matching.MatchingLabels...)
+				// Many-to-many matching not allowed.
+				ev.errorf("found duplicate series for the match group %s on the %s hand-side of the operation: [%s, %s]"+
+					";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, rs.Metric.String(), duplSample.Metric.String())
 			}
-			matchedLabels := rs.Metric.MatchLabels(matching.On, matching.MatchingLabels...)
-			// Many-to-many matching not allowed.
-			ev.errorf("found duplicate series for the match group %s on the %s hand-side of the operation: [%s, %s]"+
-				";many-to-many matching not allowed: matching labels must be unique on one side", matchedLabels.String(), oneSide, rs.Metric.String(), duplSample.Metric.String())
+			rightSigs[sigOrd] = rs
+			rightSigsPresent[sigOrd] = true
 		}
-		rightSigs[sigOrd] = rs
-		rightSigsPresent[sigOrd] = true
 	}
 
 	var matchedSigsPresent []bool
@@ -2780,7 +3026,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 
 	if matching.Card == parser.CardOneToOne {
 		matchedSigsPresent = enh.resetMatchedSigsPresent()
-	} else {
+	} else if !enh.uniqueManySide {
 		matchedSigs = enh.resetMatchedSigs()
 	}
 
@@ -2790,7 +3036,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 	for i, ls := range lhs {
 		sigOrd := lhsh[i].sigOrdinal
 
-		if !rightSigsPresent[sigOrd] {
+		if sigOrd < 0 || (rightSigsPresent != nil && !rightSigsPresent[sigOrd]) {
 			continue
 		}
 
@@ -2824,7 +3070,7 @@ func (ev *evaluator) VectorBinop(op parser.ItemType, lhs, rhs Vector, matching *
 				ev.errorf("multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)")
 			}
 			matchedSigsPresent[sigOrd] = true
-		} else {
+		} else if !enh.uniqueManySide {
 			// In many-to-one matching the grouping labels have to ensure a unique metric
 			// for the result Vector. Check whether those labels have already been added for
 			// the same matching labels.
@@ -2862,21 +3108,33 @@ func resultMetric(
 	dropMetricName bool,
 	enh *EvalNodeHelper,
 ) labels.Labels {
-	if enh.resultMetric == nil {
-		enh.resultMetric = make(map[string]labels.Labels, len(enh.Out))
+	// One-shot joins without projection need no result cache or builder.
+	if enh.singleStep && len(matching.Include) == 0 &&
+		(matching.Card != parser.CardOneToOne || (!matching.On && len(matching.MatchingLabels) == 0)) {
+		if shouldDropMetricName(op) || dropMetricName {
+			lhs = lhs.DropMetricName()
+		}
+		return lhs.WithoutEmpty()
 	}
+	var str string
+	memoize := !instantDistinctJoinResults(enh, matching)
+	if memoize {
+		if enh.resultMetric == nil {
+			enh.resultMetric = make(map[string]labels.Labels, len(enh.Out))
+		}
 
-	buf := bytes.NewBuffer(enh.lblResultBuf[:0])
-	enh.lblBuf = lhs.Bytes(enh.lblBuf)
-	buf.Write(enh.lblBuf)
-	enh.lblBuf = rhs.Bytes(enh.lblBuf)
-	buf.Write(enh.lblBuf)
-	enh.lblResultBuf = buf.Bytes()
+		buf := bytes.NewBuffer(enh.lblResultBuf[:0])
+		enh.lblBuf = lhs.Bytes(enh.lblBuf)
+		buf.Write(enh.lblBuf)
+		enh.lblBuf = rhs.Bytes(enh.lblBuf)
+		buf.Write(enh.lblBuf)
+		enh.lblResultBuf = buf.Bytes()
 
-	if ret, ok := enh.resultMetric[string(enh.lblResultBuf)]; ok {
-		return ret
+		if ret, ok := enh.resultMetric[string(enh.lblResultBuf)]; ok {
+			return ret
+		}
+		str = string(enh.lblResultBuf)
 	}
-	str := string(enh.lblResultBuf)
 
 	enh.resetBuilder(lhs)
 	if shouldDropMetricName(op) {
@@ -2905,7 +3163,9 @@ func resultMetric(
 		ret = ret.DropMetricName()
 	}
 
-	enh.resultMetric[str] = ret
+	if memoize {
+		enh.resultMetric[str] = ret
+	}
 	return ret
 }
 

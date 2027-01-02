@@ -161,6 +161,9 @@ type Record struct {
 	SerializedRecord
 	// referenceCount is the reference count of the [Head]
 	referenceCount int64
+	// Process-local only. A remote WAL reader has a reference but doesn't
+	// own or remove unloaded shard files. Never persist this in the log.
+	openHeads int64
 	// marking up through segment IDs by shards
 	lastSegmentID   uint32
 	segmentsByShard []uint16
@@ -349,6 +352,28 @@ func (r *Record) NumberOfSegments() uint32 {
 // NumberOfShards returns number of shards of [Head].
 func (r *Record) NumberOfShards() uint16 {
 	return r.numberOfShards
+}
+
+// AcquireHead pins the catalog entry until Head.Close has closed every shard.
+// Unlike ordinary references, an open head owns the temporary snapshot paths.
+func (r *Record) AcquireHead() func() {
+	// This is a lifetime counter, not an exclusive lock. Creation and
+	// publication are serialized by the catalog. Other readers of the WAL
+	// may keep the generic reference count positive long after Head.Close.
+	release := r.Acquire()
+	atomic.AddInt64(&r.openHeads, 1)
+	return sync.OnceFunc(func() {
+		release()
+		// Do not advertise the record for recovery until the ordinary
+		// reference has finished its last-reader cleanup as well.
+		atomic.AddInt64(&r.openHeads, -1)
+	})
+}
+
+// HasOpenHead reports local ownership, including the interval between
+// building a head and publishing it through the proxy.
+func (r *Record) HasOpenHead() bool {
+	return atomic.LoadInt64(&r.openHeads) != 0
 }
 
 // ReferenceCount returns current of reference count.

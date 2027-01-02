@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <limits>
+
 #include "bare_bones/algorithm.h"
 #include "bare_bones/bitset.h"
 #include "bare_bones/jemalloc.h"
@@ -226,6 +229,58 @@ struct DataStorage {
 
   BareBones::ArenaIndex arena_index{BareBones::kInvalidArenaIndex};
 
+  // Snapshot descriptors and the restore decoder have 8-bit ordinals. An
+  // open chunk above this limit stays resident rather than aliasing chunk 0.
+  static constexpr uint32_t kLastSnapshotChunk = std::numeric_limits<uint8_t>::max();
+
+  // The bitmap tracks whole series, but only prefixes of individual streams
+  // were trimmed. This exclusive upper bound covers every trimmed ordinal in
+  // the shard, including those later restored. It never decreases until reset.
+  // Zero means unknown, 256 is a valid bound. The shard lock protects both.
+  uint32_t unloaded_chunk_limit{};
+
+  // A single long-lived series can advance the shard bound and force a
+  // reload of unrelated, already pinned ranges. Track only series trimmed
+  // at the current highest ordinal. No second bitmap is needed for chunk
+  // zero. Stale bits after a restore can only cause an extra load.
+  union {
+    BareBones::GenericBitset<Reallocator> trimmed_at_highest{};
+  };
+
+  [[nodiscard]] PROMPP(inline) bool may_need_prefix(uint32_t ls_id, uint32_t first) const noexcept {
+    if (unloaded_chunk_limit == 0 || unloaded_chunk_limit > kLastSnapshotChunk + 1) [[unlikely]] {
+      return true;  // Missing provenance. Never trust negative bitmap results.
+    }
+    const auto highest = unloaded_chunk_limit - 1;
+    // Only the maximum ordinal has per-series evidence. Below it we
+    // cannot prove residency, even for IDs absent from trimmed_at_highest.
+    // Above it no snapshot has trimmed the selected range. Neither case
+    // says whether there are late samples to merge (checked by the caller).
+    if (first != highest) {
+      return first < highest;
+    }
+    return highest == 0 || trimmed_at_highest.is_set(ls_id);
+  }
+
+  void mark_chunk_unloaded(uint32_t ls_id, uint32_t chunk_id) noexcept {
+    // An existing bitmap without provenance must not acquire a partial bound.
+    if (unloaded_chunk_limit == 0 && !unloaded_series_bitmap.empty()) [[unlikely]] {
+      unloaded_chunk_limit = std::numeric_limits<uint32_t>::max();
+    }
+    assert(chunk_id <= kLastSnapshotChunk);
+    // This runs under the exclusive shard lock for both trims and
+    // reversions. At a new maximum no earlier trim could have touched
+    // this ordinal. Keep accumulating IDs across commits at the same one.
+    if (chunk_id + 1 > unloaded_chunk_limit) {
+      trimmed_at_highest.clear();
+      unloaded_chunk_limit = chunk_id + 1;
+    }
+    if (chunk_id != 0 && chunk_id + 1 == unloaded_chunk_limit) {
+      trimmed_at_highest.set(ls_id);
+    }
+    unloaded_series_bitmap.set(ls_id);
+  }
+
   [[nodiscard]] PROMPP(inline) SeriesChunks chunks(uint32_t ls_id) const noexcept { return SeriesChunks{this, ls_id}; }
   [[nodiscard]] PROMPP(inline) Chunks chunks() const noexcept { return Chunks{this}; }
 
@@ -423,6 +478,7 @@ struct DataStorage {
       std::destroy_at(&outdated_chunks);
       std::destroy_at(&finalized_data_streams);
       std::destroy_at(&finalized_chunks);
+      std::destroy_at(&trimmed_at_highest);
       std::destroy_at(&unloaded_series_bitmap);
       std::destroy_at(&pinned_series_bitmap);
     }
@@ -448,7 +504,7 @@ struct DataStorage {
 
       return open_chunks.allocated_memory() + encoders_memory + timestamp_store.allocated_memory() + finalized_data_streams.allocated_memory() +
              finalized_chunks_map_allocated_memory + outdated_chunks_map_allocated_memory + outdated_chunks_allocated_memory +
-             unloaded_series_bitmap.allocated_memory() + pinned_series_bitmap.allocated_memory();
+             unloaded_series_bitmap.allocated_memory() + pinned_series_bitmap.allocated_memory() + trimmed_at_highest.allocated_memory();
     }
   }
 

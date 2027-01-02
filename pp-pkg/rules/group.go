@@ -994,6 +994,7 @@ func (g *Group) concurrencyEval(ctx context.Context, ts time.Time, bs storage.Ba
 
 		mtx.Lock()
 		defer mtx.Unlock()
+		reserveRuleSamples(concurrencyApp, vector)
 		for _, s := range vector {
 			if s.H != nil {
 				_, err = concurrencyApp.AppendHistogram(0, s.Metric, s.T, nil, s.H)
@@ -1082,6 +1083,32 @@ func (g *Group) ruleQueries(
 	return queries
 }
 
+// reserveRuleSamples gives the Prom++ appender a per-vector capacity hint.
+// Large recording rules can emit hundreds of thousands of samples in one
+// evaluation. Repeatedly growing the batch used to copy the entire prefix
+// and keep several generations of pointer-rich backing arrays live during GC.
+// Histogram appends have their own contract, so only budget float rows here.
+// Call under the same lock as Append when sharing a concurrent group batch.
+func reserveRuleSamples(app storage.Appender, vector promql.Vector) {
+	const minVector = 1024 // Keep small rules on the regular one-pass path.
+	if len(vector) < minVector {
+		return
+	}
+	dst, ok := app.(interface{ ReserveRuleSamples(int) })
+	if !ok {
+		return
+	}
+	n := 0
+	for i := range vector {
+		if vector[i].H == nil {
+			n++
+		}
+	}
+	if n >= minVector {
+		dst.ReserveRuleSamples(n)
+	}
+}
+
 // sequentiallyEval evaluates the rules sequentially.
 func (g *Group) sequentiallyEval(
 	ctx context.Context,
@@ -1151,6 +1178,7 @@ func (g *Group) sequentiallyEval(
 		}
 
 		app := bs.Appender(spanCtx)
+		reserveRuleSamples(app, vector)
 		defer func() {
 			if commitErr := app.Commit(); commitErr != nil {
 				rule.SetHealth(HealthBad)

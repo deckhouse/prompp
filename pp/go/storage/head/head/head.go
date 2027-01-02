@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -51,8 +52,11 @@ type Head[TShard Shard, TGShard Shard] struct {
 	gshardCtor    func(s TShard, numberOfShards uint16) TGShard
 	releaseHeadFn func()
 
-	shards         []TShard
-	taskChs        []chan *task.Generic[TGShard]
+	shards  []TShard
+	taskChs []chan *task.Generic[TGShard]
+	// readTaskChs is immutable after construction. A nil slice preserves
+	// the original shared workers, capacities and task ordering on shutdown.
+	readTaskChs    []chan *task.Generic[TGShard]
 	querySemaphore *locker.Weighted
 
 	stopc     chan struct{}
@@ -125,6 +129,20 @@ func NewHead[TShard, TGShard Shard](
 		headPool: poolprovider.NewHeadPool[TGShard](numShards),
 	}
 
+	// A scrape burst can keep every worker occupied by relabeling or WAL
+	// work while short dashboard reads wait in the same FIFO. The optional
+	// lane adds one private worker (and its per-worker native state) per
+	// shard. It changes scheduling only. Neither query nor write admission
+	// grows. A single reader can serialize expensive reads, so this is opt-in.
+	if os.Getenv("PROMPP_HEAD_READ_LANE") == "1" {
+		h.readTaskChs = make([]chan *task.Generic[TGShard], numberOfShards)
+		for id := range h.readTaskChs {
+			// The query semaphore admits at most 2*concurrency queries.
+			// A lane query waits for each broadcast before issuing another.
+			h.readTaskChs[id] = make(chan *task.Generic[TGShard], 2*concurrency)
+		}
+	}
+
 	h.run()
 
 	runtime.SetFinalizer(h, func(h *Head[TShard, TGShard]) {
@@ -183,15 +201,43 @@ func (h *Head[TShard, TGShard]) CreateTask(
 		shardFn,
 		h.tasksDone.WithLabelValues(taskName),
 	)
+	if h.readTaskChs != nil && readLaneTask(taskName) {
+		t.MarkReadLane()
+	}
 	h.tasksCreated.WithLabelValues(taskName).Inc()
 	return t
+}
+
+// readLaneTask mirrors only the audited broadcast reads in querier.go.
+// An unrecognized or renamed task falls back to the ordinary workers.
+// Reads may pass an unfinished append, as with concurrent shared workers.
+// Callers requiring ordering must wait for the append before starting a
+// query. Snapshot creation still uses the shard's locks, and the caller
+// still holds AcquireQuery until all primary and deferred loads finish.
+// Mutations, snapshot invalidation, rotation and disk loads stay on the
+// ordinary channels. Do not broaden this to a prefix or substring match.
+func readLaneTask(name string) bool {
+	switch name {
+	case "lss_query_instant_query_selector", "data_storage_query_instant_querier", "lss_label_values_querier":
+		return true
+	default:
+		return false
+	}
 }
 
 // Enqueue the task to be executed on shards [Head].
 func (h *Head[TShard, TGShard]) Enqueue(t *task.Generic[TGShard]) {
 	t.SetShardsNumber(h.NumberOfShards())
 
-	for _, taskCh := range h.taskChs {
+	// Broadcast the same task once per shard. Wait counts the entire
+	// fan-out and each worker owns exactly one error slot. Once a send
+	// succeeds, retrying it on the other lane would race that slot and
+	// let Wait return while a callback still uses query buffers.
+	channels := h.taskChs
+	if h.readTaskChs != nil && t.ReadLane() {
+		channels = h.readTaskChs
+	}
+	for _, taskCh := range channels {
 		taskCh <- t
 	}
 }
@@ -200,6 +246,8 @@ func (h *Head[TShard, TGShard]) Enqueue(t *task.Generic[TGShard]) {
 func (h *Head[TShard, TGShard]) EnqueueOnShard(t *task.Generic[TGShard], shardID uint16) {
 	t.SetShardsNumber(1)
 
+	// A primary instant task may enqueue its own deferred load here.
+	// It must be serviced by the general workers, never by the read lane.
 	h.taskChs[shardID] <- t
 }
 
@@ -230,6 +278,11 @@ func (h *Head[TShard, TGShard]) PoolProvider() *poolprovider.HeadPool[TGShard] {
 
 // PutTask adds [task.Generic] to the pool.
 func (h *Head[TShard, TGShard]) PutTask(t *task.Generic[TGShard]) {
+	if t.ReadLane() {
+		// These tasks have finished Wait. Do not let the pool pin snapshots
+		// and result buffers through an idle query callback between refreshes.
+		t.Reset(nil, nil)
+	}
 	h.headPool.PutTask(t)
 }
 
@@ -237,7 +290,12 @@ func (h *Head[TShard, TGShard]) PutTask(t *task.Generic[TGShard]) {
 func (h *Head[TShard, TGShard]) RangeQueueSize() func(func(shardID, size int) bool) {
 	return func(yield func(shardID, size int) bool) {
 		for shardID, taskCh := range h.taskChs {
-			if !yield(shardID, len(taskCh)) {
+			size := len(taskCh)
+			if h.readTaskChs != nil {
+				// Preserve the public queue gauge as a sum of pending tasks.
+				size += len(h.readTaskChs[shardID])
+			}
+			if !yield(shardID, size) {
 				return
 			}
 		}
@@ -274,8 +332,17 @@ func (h *Head[TShard, TGShard]) String() string {
 func (h *Head[TShard, TGShard]) run() {
 	workers := defaultNumberOfWorkers + ExtraWorkers
 	numberOfShards := len(h.shards)
-	h.wg.Add(workers * numberOfShards)
+	// Close first closes the query semaphore under its exclusive lock.
+	// All admitted readers have then completed their Wait calls. Both
+	// worker groups observe stopc and join before any shard is closed.
+	h.wg.Add(workers*numberOfShards + len(h.readTaskChs))
 	for shardID := range numberOfShards {
+		if h.readTaskChs != nil {
+			go func(sid int) {
+				defer h.wg.Done()
+				h.shardLoop(h.readTaskChs[sid], h.stopc, h.shards[sid])
+			}(shardID)
+		}
 		for range workers {
 			go func(sid int) {
 				defer h.wg.Done()

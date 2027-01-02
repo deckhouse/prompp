@@ -221,6 +221,17 @@ class SelectorQuerier {
           return QuerierStatus::kNoMatch;
         }
 
+        // Retain IDs already resolved for this positive regexp. Only the
+        // normal (not compacted) dictionary shares IDs with its label rows.
+        // Keep the postings as well: the most selective matcher is unknown
+        // until planning ends. Empty or absent label cases stay separate.
+        if (read_label_values_ && matcher.is_positive() && value_ids_.size() >= 8 && value_ids_.size() <= 1024) {
+          // The trie enumerates strings, whereas the forward lookup
+          // binary-searches numeric IDs. Sort only this auxiliary list
+          // and leave the resolved postings available to the planner.
+          std::ranges::sort(value_ids_);
+          matcher.required_values = {.name_id = label_name_id, .value_ids = std::move(value_ids_)};
+        }
         matcher.status = MatchStatus::kPartialMatch;
         return QuerierStatus::kMatch;
       }

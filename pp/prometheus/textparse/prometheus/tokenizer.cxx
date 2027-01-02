@@ -61,6 +61,32 @@ Token Tokenizer::consume_escaped_string(Token token) noexcept {
 Token Tokenizer::next_impl() noexcept {
   token_ptr_ = cursor_ptr_;
 
+#if defined(__AVX2__)
+  // Metric names are often the longest identifiers on an exporter line.
+  // Only accelerate the init -> value edge. No state is committed unless
+  // the complete ASCII name and its first non-name byte are in bounds.
+  // Comments, quoted forms, short tails and partial input use re2c.
+  if (condition_ == yycinit && limit_ptr_ - cursor_ptr_ >= 32 && !(*cursor_ptr_ >= '0' && *cursor_ptr_ <= '9')) {
+    const char* p = cursor_ptr_;
+    do {
+      __m256i bytes;
+      std::memcpy(&bytes, p, sizeof(bytes));
+      const auto colon = _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(':'));
+      const auto valid = _mm256_or_si256(name_bytes(bytes), colon);
+      const auto n = std::countr_zero(~static_cast<uint32_t>(_mm256_movemask_epi8(valid)));
+      p += n;
+      if (n != 32) {
+        if (p != cursor_ptr_) {
+          cursor_ptr_ = p;
+          condition_ = yycvalue;
+          return Token::kMetricName;
+        }
+        break;
+      }
+    } while (limit_ptr_ - p >= 32);
+  }
+#endif
+
   /*!re2c
       // The input has no terminator and may end in the middle of a token. YYPEEK returns the
       // sentinel 0 past the end of the input and `re2c:eof = 0` makes the lexer check the real

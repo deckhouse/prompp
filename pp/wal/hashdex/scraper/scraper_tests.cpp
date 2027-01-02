@@ -1162,4 +1162,21 @@ TEST(PrometheusScraperOverflowTest, DISABLED_ResolvesEntriesBeyond4GiBOffset) {
   EXPECT_EQ(1U, floats.size());
 }
 
+TEST(PrometheusScraperPlainLabels, MixedRowsMatchTheTokenParserAcrossVectorBoundaries) {
+  // Exercise the first byte after the SIMD block, escapes after a committed
+  // plain pair and duplicate detection across the transition to the lexer.
+  for (size_t length = 1; length <= 65; ++length) {
+    const std::string prefix = std::string(length, 'm') + R"({a="first",b=")" + std::string(length, 'x');
+    for (const auto* suffix : {R"(",c="ok"} 1)", R"(\n",c="ok"} 1)", R"(",c="",a="again"} 1)", R"(",c="tail)"}) {
+      auto input = prefix + suffix;
+      auto reference = input;
+      PrometheusScraper plain;
+      PrometheusScraper tokens;
+      const auto expected = tokens.parse_validate_utf_per_token(reference, kDefaultTimestamp);
+      ASSERT_EQ(expected, plain.parse(input, kDefaultTimestamp)) << reference;
+      EXPECT_EQ(PromPP::WAL::hashdex::get_floats(tokens), PromPP::WAL::hashdex::get_floats(plain)) << reference;
+    }
+  }
+}
+
 }  // namespace

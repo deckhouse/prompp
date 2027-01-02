@@ -22,6 +22,8 @@ const (
 	stageDataLoadWait
 	// stageBuildResult builds the returned series set or chunk series set.
 	stageBuildResult
+	// stageInstantLookup includes queue wait, index selection and instant data lookup in a single task.
+	stageInstantLookup
 	// stageCount sizes the Select stage names and is not a measured stage.
 	stageCount
 )
@@ -60,6 +62,10 @@ const (
 	slotLSS = iota
 	// slotDataStorageQuery stores each shard's primary data query duration, excluding asynchronous loads.
 	slotDataStorageQuery
+	// Timestamps for fused instant requests share the existing cache line.
+	// A shard owns one row until the task's Wait returns.
+	slotInstantStart
+	slotInstantFinish
 )
 
 const (
@@ -91,6 +97,7 @@ var stageNames = [stageCount]string{
 	stageDataStorageQuery: "data_storage_query",
 	stageDataLoadWait:     "data_load_wait",
 	stageBuildResult:      "build_result",
+	stageInstantLookup:    "instant_lookup",
 }
 
 // metadataStageNames maps metadata stage indices to metric labels independently of Select stages.
@@ -175,7 +182,10 @@ func newQueryRecorders(r prometheus.Registerer, source string, operation queryOp
 
 	if operation == operationSelectInstant || operation == operationSelectRange || operation == operationSelectChunks ||
 		operation == operationSeriesCount {
-		stages = stageNames[:]
+		stages = stageNames[:stageInstantLookup]
+		if operation == operationSelectInstant {
+			stages = stageNames[:]
+		}
 		shardStages = shardStageNames[:]
 	}
 

@@ -1399,10 +1399,17 @@ func walRemoteWriteEncodeMessage(
 //
 
 // primitivesLSSCtor - wrapper for constructor C-Lss.
-func primitivesLSSCtor(lss_type uint32) uintptr {
+func primitivesLSSCtor(lss_type, expectedSeries uint32) uintptr {
+	// The bridge reads the original type byte first. Bit 7 opts into the
+	// extended layout, where the second uint32 starts at byte offset 4.
+	// Ordinary callers keep passing the original, unflagged type.
+	if expectedSeries != 0 {
+		lss_type |= 0x80
+	}
 	args := struct {
-		lss_type uint32
-	}{lss_type}
+		lss_type       uint32
+		expectedSeries uint32
+	}{lss_type, expectedSeries}
 	var res struct {
 		lss uintptr
 	}
@@ -2469,6 +2476,23 @@ func seriesDataSerializedDataSamplesIteratorSeek(
 	)
 }
 
+// Match the Request layout in samples_iterator.cpp. The iterator and
+// pointer-free scratch are borrowed synchronously for this call only.
+func seriesDataSerializedRead(it *DataStorageSerializedDataSamplesIterator, dst []struct {
+	T int64
+	F float64
+}, maxt int64) int {
+	args := struct {
+		it              *DataStorageSerializedDataSamplesIterator
+		ptr             unsafe.Pointer
+		maxt            int64
+		capacity, count uint32
+	}{it, unsafe.Pointer(&dst[0]), maxt, uint32(len(dst)), 0}
+	testGC()
+	fastcgo.UnsafeCall1(C.prompp_series_data_serialization_serialized_data_samples_iterator_read_floats, uintptr(unsafe.Pointer(&args)))
+	return int(args.count)
+}
+
 func seriesDataSerializedDataSamplesIteratorReset(
 	iterator *DataStorageSerializedDataSamplesIterator,
 	serializedData uintptr,
@@ -3203,23 +3227,35 @@ func walPrometheusScraperHashdexCtor() uintptr {
 	return res.hashdex
 }
 
-func walPrometheusScraperHashdexParse(hashdex uintptr, buffer []byte, default_timestamp int64) (uint32, uint32) {
+func walPrometheusScraperHashdexParse(hashdex uintptr, buffer []byte, default_timestamp int64, scheduled bool) (uint32, uint32) {
+	// Match the native SliceView<char> layout. The scheduled call borrows
+	// the pointer to the already pinned payload, never a Go slice descriptor.
 	args := struct {
 		hashdex           uintptr
-		buffer            []byte
+		data              *byte
+		length, capacity  int
 		default_timestamp int64
-	}{hashdex, buffer, default_timestamp}
+	}{hashdex, unsafe.SliceData(buffer), len(buffer), cap(buffer), default_timestamp}
 	var res struct {
 		error   uint32
 		scraped uint32
 	}
 	start := time.Now()
 	testGC()
-	fastcgo.UnsafeCall2(
-		C.prompp_wal_prometheus_scraper_hashdex_parse,
-		uintptr(unsafe.Pointer(&args)),
-		uintptr(unsafe.Pointer(&res)),
-	)
+	if scheduled {
+		// Large inputs may occupy the system stack long enough to stall
+		// runnable query goroutines and the GC rendezvous. Use an ordinary
+		// cgo transition only under the bounded admission in Parse.
+		// The argument struct and result are borrowed for this call only.
+		// Only the payload can outlive the parse, until Close or reparse.
+		C.prompp_wal_prometheus_scraper_hashdex_parse(unsafe.Pointer(&args), unsafe.Pointer(&res))
+	} else {
+		fastcgo.UnsafeCall2(
+			C.prompp_wal_prometheus_scraper_hashdex_parse,
+			uintptr(unsafe.Pointer(&args)),
+			uintptr(unsafe.Pointer(&res)),
+		)
+	}
 	prometheusHashdexParseSum.Add(float64(time.Since(start).Nanoseconds()))
 	prometheusHashdexParseCount.Inc()
 

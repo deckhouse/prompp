@@ -400,8 +400,14 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 
 	stats := &resources.stats
 	poolProvider := resources.pool
-	err = queryLss(lssQueryInstantQuerySelector, q.head, matchers, sortSeries, &resources)
-	if err != nil {
+	// For explicit batch reads, execute selection and lookup consecutively
+	// on the owning shard. This avoids a second trip through the head queue
+	// and a global barrier between two shard-local operations. Keep the
+	// existing two-task path for sorted, merged and rule-cache reads.
+	var selectIDs func(TShard) error
+	if storage.WantsInstantBatches(ctx) && q.instantSelectCacheEligible && !sortSeries && load == nil {
+		selectIDs = prepareShardLookup[TTask, TDataStorage, TLSS, TShard](matchers, false, &resources)
+	} else if err = queryLss(lssQueryInstantQuerySelector, q.head, matchers, sortSeries, &resources); err != nil {
 		logger.Warnf("[QUERIER]: failed to instant: %s", err)
 		return storage.ErrSeriesSet(err)
 	}
@@ -422,14 +428,50 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 		dsQueryInstantQuerier,
 		func(s TShard) error {
 			shardID := s.ShardID()
+			if selectIDs != nil {
+				// Record the entire callback, including missing and failed selectors.
+				// The disabled path neither reads a clock nor registers the defer.
+				if slots != nil {
+					slots.Set(shardID, slotInstantStart, slots.Start())
+					defer finishInstantShard(slots, shardID)
+				}
+				// A request can be cancelled after its task has reached
+				// every shard queue. Skip its index scan when it reaches
+				// the worker, but let the normal task barrier drain all
+				// callbacks and any earlier deferred loads before reuse.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if selectErr := selectIDs(s); selectErr != nil {
+					// Other shards may already have registered deferred loads.
+					// The caller waits for them even on this error path.
+					return selectErr
+				}
+			}
 			lssQueryResult := lssQueryResults[shardID]
 			if lssQueryResult == nil {
 				seriesSets[shardID] = &InstantSeriesSet{}
 				return nil
 			}
 
+			// Cancellation during native selection cannot stop that
+			// native call. It can still save a full result allocation,
+			// a data lookup and a possible asynchronous chunk load.
+			// A shared cache producer keeps its existing policy.
+			if selectIDs != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+			}
 			ids := lssQueryResult.IDs()
-			instantSeries := NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
+			// Only the unsorted head batch path borrows private arrays.
+			// Sorted/merged sets and rules retain their existing ownership.
+			var instantSeries []InstantSeries
+			if selectIDs != nil {
+				instantSeries = initializeInstantSlots(instantSlots.Take(lssQueryResult.Len()), valueNotFoundTimestampValue)
+			} else {
+				instantSeries = NewInstantSeriesSlice(lssQueryResult.Len(), valueNotFoundTimestampValue)
+			}
 
 			start := slots.Start()
 			result := s.DataStorage().InstantQuery(
@@ -439,7 +481,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 			)
 			slots.Since(shardID, slotDataStorageQuery, start)
 
-			set := &InstantSeriesSet{instantSeries: instantSeries}
+			set := &InstantSeriesSet{instantSeries: instantSeries, ownsSlots: selectIDs != nil}
 			seriesSets[shardID] = set
 			if result.Status == cppbridge.DataStorageQueryStatusNeedDataLoad {
 				set.needsLabels = true
@@ -454,11 +496,34 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) readInstant(
 		},
 	)
 	resources.addTask(tDataStorageQuery)
+	// Time dispatch separately from task construction. The original two-task
+	// path already measures index and data stages independently.
+	var enqueued int64
+	if selectIDs != nil {
+		enqueued = slots.Start()
+	}
 	q.head.Enqueue(tDataStorageQuery)
 	queryErr := tDataStorageQuery.Wait()
-	stats.lap.Mark(stageDataStorageQuery)
+	if selectIDs != nil {
+		waited := slots.Start()
+		// One queue wait covers both operations. Timing each as a separate
+		// caller stage would attribute overlapping work twice. Shard slots
+		// still expose the two individual operations.
+		stats.lap.Mark(stageInstantLookup)
+		if slots != nil {
+			q.metrics.observeInstantPath(slots, enqueued, waited)
+		}
+		stats.shards.ObserveMax(shardStageLSSQuery, slots, slotLSS)
+	} else {
+		stats.lap.Mark(stageDataStorageQuery)
+	}
 	stats.shards.ObserveMax(shardStageDataStorageQuery, slots, slotDataStorageQuery)
 
+	// The primary barrier closes registration of deferred loads. A
+	// successful shard may already have passed its row pointer to a
+	// loader when a sibling reports cancellation. Drain the second
+	// barrier before testing queryErr, otherwise cleanup could release
+	// resources while native code is still filling those rows.
 	hasQueries := loadAndQueryWaiter.HasQueriesAfterPrimaryWait()
 	// Wait for all writes to the instant slots before compacting the sets that needed loading.
 	err = loadAndQueryWaiter.Wait()
@@ -600,9 +665,17 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 
 	stats := &resources.stats
 	poolProvider := resources.pool
+	// Range queries have two distinct queue submissions. A cancelled
+	// request must not occupy the next stage behind active scrapes.
+	if err = ctx.Err(); err != nil {
+		return storage.ErrSeriesSet(err)
+	}
 	err = queryLss(lssQueryRangeQuerySelector, q.head, matchers, sortSeries, &resources)
 	if err != nil {
 		logger.Warnf("[QUERIER]: failed to range: %s", err)
+		return storage.ErrSeriesSet(err)
+	}
+	if err = ctx.Err(); err != nil {
 		return storage.ErrSeriesSet(err)
 	}
 
@@ -641,6 +714,7 @@ func (q *Querier[TTask, TDataStorage, TLSS, TShard, THead]) selectRange(
 	default:
 		resources.seriesSets = poolProvider.GetSeriesSet()
 		result = q.makeSeriesSet(
+			ctx,
 			resources.snapshots, resources.serializedData, resources.seriesSets, sortSeries,
 			mint, maxt,
 		)
@@ -684,6 +758,7 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeAggrSeriesSet(
 
 // makeSeriesSet fills the caller-owned shard buffer and builds a merged set without retaining the buffer.
 func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeSeriesSet(
+	ctx context.Context,
 	snapshots []*cppbridge.LabelSetSnapshot,
 	shardedSerializedData []*cppbridge.DataStorageSerializedData,
 	seriesSets []storage.SeriesSet,
@@ -702,6 +777,14 @@ func (*Querier[TTask, TDataStorage, TLSS, TShard, THead]) makeSeriesSet(
 		}
 
 		seriesSets[shardID] = storage.EmptySeriesSet()
+	}
+
+	// A sorted rate consumer may read shards directly. Defer the heap's
+	// first Next until we know ordinary iteration is needed. Keep this
+	// option off native aggregation and cross-series pushdowns, whose
+	// iterators can synthesize samples instead of exposing the raw series.
+	if sortSeries && storage.WantsRateShards(ctx) {
+		return newDeferredRateShards(seriesSets)
 	}
 
 	return newShardSeriesSet(seriesSets, sortSeries)
@@ -1235,6 +1318,38 @@ func queryLss[
 	sortSeries bool,
 	resources *queryResources[TTask, TShard],
 ) error {
+	lookup := prepareShardLookup[TTask, TDataStorage, TLSS, TShard](matchers, sortSeries, resources)
+	t := head.CreateTask(taskName, lookup)
+	resources.addTask(t)
+	head.Enqueue(t)
+	err := t.Wait()
+	resources.stats.lap.Mark(stageLSSQuery)
+	resources.stats.shards.ObserveMax(shardStageLSSQuery, resources.stats.slots, slotLSS)
+	return err
+}
+
+// Optional because custom LSS implementations may only support full snapshots.
+type unsortedSelectorSource interface {
+	QueryUnsortedSelector(uint16, []model.LabelMatcher) (uintptr, *cppbridge.LabelSetSnapshot, error)
+}
+
+// Unsorted reads can use the same reverse index and decode labels without
+// ranking every series after replay. Merges need globally ordered inputs,
+// so sortSeries=true must always take the full-snapshot path.
+func lookupSelector(lss LSS, shardID uint16, matchers []model.LabelMatcher, sorted bool) (uintptr, *cppbridge.LabelSetSnapshot, error) {
+	if !sorted {
+		if src, ok := lss.(unsortedSelectorSource); ok {
+			return src.QueryUnsortedSelector(shardID, matchers)
+		}
+	}
+	return lss.QuerySelector(shardID, matchers)
+}
+
+// prepareShardLookup owns no task. Its callback may run concurrently on
+// different shards and writes only the slots belonging to its own shard.
+func prepareShardLookup[
+	TTask Task, TDataStorage DataStorage, TLSS LSS, TShard Shard[TDataStorage, TLSS],
+](matchers []*labels.Matcher, sortSeries bool, resources *queryResources[TTask, TShard]) func(TShard) error {
 	stats := &resources.stats
 
 	if stats.shards.Enabled() {
@@ -1251,40 +1366,30 @@ func queryLss[
 	results := resources.lssQueryResults
 	snapshots := resources.snapshots
 	slots := stats.slots
-	t := head.CreateTask(
-		taskName,
-		func(shard TShard) error {
-			shardID := shard.ShardID()
-			start := slots.Start()
-			selector, snapshot, err := shard.LSS().QuerySelector(shardID, convertedMatchers)
-			if err != nil || selector == 0 {
-				slots.Since(shardID, slotLSS, start)
-
-				return err
-			}
-
-			result := snapshot.Query(selector, sortSeries)
+	return func(shard TShard) error {
+		shardID := shard.ShardID()
+		start := slots.Start()
+		selector, snapshot, err := lookupSelector(shard.LSS(), shardID, convertedMatchers, sortSeries)
+		if err != nil || selector == 0 {
 			slots.Since(shardID, slotLSS, start)
 
-			switch status := result.Status(); status {
-			case cppbridge.LSSQueryStatusMatch:
-				snapshots[shardID] = snapshot
-				results[shardID] = result
-			case cppbridge.LSSQueryStatusNoMatch:
-			default:
-				return fmt.Errorf("failed to query from shard: %d, query status: %d", shardID, status)
-			}
+			return err
+		}
 
-			return nil
-		},
-	)
-	resources.addTask(t)
-	head.Enqueue(t)
-	err := t.Wait()
-	stats.lap.Mark(stageLSSQuery)
-	stats.shards.ObserveMax(shardStageLSSQuery, slots, slotLSS)
+		result := snapshot.Query(selector, sortSeries)
+		slots.Since(shardID, slotLSS, start)
 
-	return err
+		switch status := result.Status(); status {
+		case cppbridge.LSSQueryStatusMatch:
+			snapshots[shardID] = snapshot
+			results[shardID] = result
+		case cppbridge.LSSQueryStatusNoMatch:
+		default:
+			return fmt.Errorf("failed to query from shard: %d, query status: %d", shardID, status)
+		}
+
+		return nil
+	}
 }
 
 // UnrecoverableErrorChan channel singal for [UnrecoverableError].

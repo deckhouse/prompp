@@ -152,7 +152,10 @@ class GenericBitset {
       }
 
       j_ = std::countr_zero(block_);
-      block_ &= ~(1ull << j_);
+      // A snapshot may select no series. In that case countr_zero(0)
+      // returns the end sentinel 64, which is not a valid shift count.
+      // Clear the low set bit using unsigned arithmetic, also valid at zero.
+      block_ &= block_ - 1;
     }
 
    public:

@@ -169,10 +169,7 @@ func (q *mergeGenericQuerier) Select(ctx context.Context, sortSeries bool, hints
 			// We need to sort for merge  to work.
 			seriesSets = append(seriesSets, querier.Select(ctx, true, hints, matchers...))
 		}
-		return &lazyGenericSeriesSet{init: func() (genericSeriesSet, bool) {
-			s := newGenericMergeSeriesSet(seriesSets, q.mergeFn)
-			return s, s.Next()
-		}}
+		return lazySeriesMerge(ctx, seriesSets, q.mergeFn)
 	}
 
 	var (
@@ -197,10 +194,7 @@ func (q *mergeGenericQuerier) Select(ctx context.Context, sortSeries bool, hints
 	for r := range seriesSetChan {
 		seriesSets = append(seriesSets, r)
 	}
-	return &lazyGenericSeriesSet{init: func() (genericSeriesSet, bool) {
-		s := newGenericMergeSeriesSet(seriesSets, q.mergeFn)
-		return s, s.Next()
-	}}
+	return lazySeriesMerge(ctx, seriesSets, q.mergeFn)
 }
 
 type labelGenericQueriers []genericQuerier

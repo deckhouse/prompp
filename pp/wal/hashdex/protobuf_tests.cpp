@@ -258,4 +258,30 @@ TEST(ProtobufLabelNormalization, PreservesHashWithWideLabelSet) {
   EXPECT_EQ(hash_value(expected), floats.front().hash);
 }
 
+TEST(ProtobufShortLabels, ReadsMultipleSamplesAcrossLabelLengthBoundary) {
+  // The length of the label submessage changes from one varint byte to
+  // two. The borrowed wire data must stay valid for both reads.
+  for (size_t length = 120; length <= 129; ++length) {
+    std::string protobuf;
+    const std::string value(length, 'v');
+    {
+      protozero::pbf_writer writer(protobuf);
+      protozero::pbf_writer series(writer, 1);
+      PromPP::Prometheus::RemoteWrite::write_label(series, "__name__", "metric");
+      PromPP::Prometheus::RemoteWrite::write_label(series, "job", value);
+      PromPP::Prometheus::RemoteWrite::write_sample(series, Sample{1, 0.0});
+      PromPP::Prometheus::RemoteWrite::write_sample(series, Sample{2, 1.0});
+    }
+    PromPP::WAL::hashdex::Protobuf hashdex;
+    hashdex.presharding(protobuf, false);
+    const auto floats = get_floats(hashdex);
+    const LabelViewSet expected{{"__name__", "metric"}, {"job", value}};
+    ASSERT_EQ(1U, floats.size());
+    EXPECT_EQ(expected, floats.front().timeseries.label_set());
+    EXPECT_EQ(hash_value(expected), floats.front().hash);
+    EXPECT_EQ((BareBones::Vector<Sample>{Sample{1, 0.0}, Sample{2, 1.0}}), floats.front().timeseries.samples());
+    EXPECT_EQ(floats, get_floats(hashdex));
+  }
+}
+
 }  // namespace

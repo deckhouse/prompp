@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -132,12 +133,54 @@ func NewBuilder(
 	}
 }
 
+const expectedSeriesEnv = "PROMPP_HEAD_EXPECTED_SERIES"
+
+// A large scrape can force both ID indexes to rehash while the owning
+// shard is busy. A known total lets new on-disk heads pay that cost once
+// up front. Leave sizing opt-in: too large an estimate costs memory on
+// every live head, including during overlap at rotation.
+func expectedSeriesPerShard(raw string, shards uint16) (uint32, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	total, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", expectedSeriesEnv, err)
+	}
+	if total == 0 {
+		return 0, nil
+	}
+	if shards == 0 {
+		return 0, fmt.Errorf("%s requires at least one head shard", expectedSeriesEnv)
+	}
+	// Round up so a nonzero request never becomes the disabled value.
+	return uint32(1 + (total-1)/uint64(shards)), nil
+}
+
 // Build new [Head] - [head.Head] with [shard.Shard] with [wal.Wal] which is written to disk.
 func (b *Builder) Build(generation uint64, numberOfShards uint16) (*Head, error) {
-	headRecord, err := b.catalog.Create(numberOfShards)
+	// Validate once before creating a catalog record or any WAL files.
+	expectedSeries, err := expectedSeriesPerShard(os.Getenv(expectedSeriesEnv), numberOfShards)
 	if err != nil {
 		return nil, err
 	}
+	// A new head already has a catalog ID while its shards are being built.
+	// The proxy still points at the previous head during that interval.
+	// Reserve file ownership before constructing the first shard, even on
+	// the slow path where copying the head outlasts the cooling interval.
+	headRecord, releaseHead, err := b.catalog.CreateForHead(numberOfShards)
+	if err != nil {
+		return nil, err
+	}
+
+	// On failure the builder still owns the reservation. On success
+	// Head.Close releases it only after all snapshot files are closed.
+	transferred := false
+	defer func() {
+		if !transferred {
+			releaseHead()
+		}
+	}()
 
 	headDir := filepath.Join(b.dataDir, headRecord.ID())
 	//revive:disable-next-line:add-constant // this is already a constant
@@ -153,7 +196,7 @@ func (b *Builder) Build(generation uint64, numberOfShards uint16) (*Head, error)
 	shards := make([]*shard.Shard, numberOfShards)
 	swn := writer.NewSegmentWriteNotifier(numberOfShards, headRecord.SetLastAppendedSegmentID)
 	for shardID := range numberOfShards {
-		s, err := b.createShardOnDisk(headDir, swn, headRecord, shardID)
+		s, err := b.createShardOnDisk(headDir, swn, headRecord, shardID, expectedSeries)
 		if err != nil {
 			return nil, err
 		}
@@ -163,14 +206,16 @@ func (b *Builder) Build(generation uint64, numberOfShards uint16) (*Head, error)
 
 	b.events.With(prometheus.Labels{"type": "created"}).Inc()
 	logger.Debugf("[Builder] builded head: %s", headRecord.ID())
-	return head.NewHead(
+	h := head.NewHead(
 		headRecord.ID(),
 		shards,
 		shard.NewPerGoroutineShard[*Wal],
-		headRecord.Acquire(),
+		releaseHead,
 		generation,
 		b.registerer,
-	), nil
+	)
+	transferred = true
+	return h, nil
 }
 
 // BuildTransactionHead new [TransactionHead] - [transactionhead.Head]
@@ -206,6 +251,7 @@ func (b *Builder) createShardOnDisk(
 	swn *writer.SegmentWriteNotifier,
 	headRecord *catalog.Record,
 	shardID uint16,
+	expectedSeries uint32,
 ) (*shard.Shard, error) {
 	headDir = filepath.Clean(headDir)
 	//revive:disable-next-line:add-constant // file permissions simple readable as octa-number
@@ -222,7 +268,7 @@ func (b *Builder) createShardOnDisk(
 		_ = shardFile.Close()
 	}()
 
-	lss := shard.NewLSS()
+	lss := shard.NewLSSWithExpectedSeries(expectedSeries)
 	// logShards is 0 for single encoder
 	shardWalEncoder := cppbridge.NewHeadWalEncoder(shardID, 0, lss.Target())
 

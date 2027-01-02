@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <utility>
 
 #include "common.h"
@@ -147,12 +148,47 @@ class Loader {
     for (; ls_id_iterator != ls_id_end_iterator; ++ls_id_iterator) {
       if (const auto ls_id = *ls_id_iterator; storage_.unloaded_series_bitmap.is_set(ls_id)) {
         ls_id_to_infos_.insert(ls_id);
+        last_id_ = std::max(last_id_, static_cast<uint32_t>(ls_id));
       }
     }
   }
 
   void load_next(std::span<const uint8_t> buffer) {
-    SnapshotReader::visit(buffer, [this](const SnapshotChunkView& chunk) { process_snapshot_chunk(chunk); });
+    if (empty()) {
+      return;
+    }
+
+    // A sparse set of sorted IDs lets us scan in lockstep with the snapshot
+    // without a random hash lookup per unrelated series. Keep the original
+    // dense path once a list would exceed the size of the shard bitmap.
+    // IDs are only added between resets. Equal cardinality therefore means
+    // the sorted projection can be reused across successive snapshots.
+    // The factor 32 compares four bytes per ID to one bit per series.
+    if (requested_.size() != ls_id_to_infos_.size()) {
+      requested_.clear();
+      if (ls_id_to_infos_.size() <= storage_.unloaded_series_bitmap.size() / 32) {
+        requested_.reserve(ls_id_to_infos_.size());
+        for (const auto id : std::views::keys(ls_id_to_infos_)) {
+          requested_.push_back(id);
+        }
+        std::sort(requested_.begin(), requested_.end());
+      }
+    }
+
+    // A snapshot starts new metadata streams. Skip probes for unrelated
+    // IDs, but let the reader advance both streams up to the final request.
+    auto wanted = requested_.begin();
+    SnapshotReader::visit(
+        buffer,
+        [&](const SnapshotChunkView& chunk) {
+          while (wanted != requested_.end() && *wanted < chunk.ls_id()) {
+            ++wanted;
+          }
+          if (requested_.empty() || (wanted != requested_.end() && *wanted == chunk.ls_id())) {
+            process_snapshot_chunk(chunk);
+          }
+        },
+        last_id_);
   }
 
   template <EncoderInterface Encoder = series_data::Encoder<Storage, kSamplesPerChunkDefault>>
@@ -171,6 +207,8 @@ class Loader {
     }
 
     ls_id_to_infos_.clear();
+    requested_.clear();
+    last_id_ = 0;
   }
 
   [[nodiscard]] bool empty() const noexcept { return ls_id_to_infos_.empty(); }
@@ -203,6 +241,8 @@ class Loader {
   Storage& storage_;
 
   UnorderedVector ls_id_to_infos_{};
+  BareBones::Vector<uint32_t> requested_{};
+  uint32_t last_id_{};
 };
 
 }  // namespace series_data::unloading

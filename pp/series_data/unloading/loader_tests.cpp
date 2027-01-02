@@ -614,4 +614,33 @@ TEST_F(LoaderUnorderedVectorTestFixture, ModifyInfoAndClearAndInsert) {
   EXPECT_EQ(0U, (*it).second.buffer.size_in_bits());
 }
 
+TEST_F(LoaderTestFixture, SparseRequestsAdvanceMetadataAndResetBetweenBatches) {
+  // The bitmap is large enough for two sparse IDs. Unrelated rows before,
+  // between and after them have different payload lengths.
+  for (const uint32_t id : {2U, 8U, 256U, 500U}) {
+    for (int t = 1; t <= 3; ++t) {
+      encoder_.encode(id, t, t * (id + 1.0));
+    }
+  }
+  prepare_snapshot(stream1_);
+  for (const uint32_t id : {2U, 8U, 256U, 500U}) {
+    encoder_.encode(id, 4, 10000.0);
+  }
+  prepare_snapshot(stream2_);
+
+  Loader loader(storage_);
+  for (const auto& ids : {std::vector<uint32_t>{500, 8}, std::vector<uint32_t>{256, 2}}) {
+    loader.add_series_to_load(ids, ids.size());
+    loader.load_next(stream1_.span<uint8_t>());
+    loader.load_next(stream2_.span<uint8_t>());
+    loader.load_finalize();
+    for (const uint32_t id : ids) {
+      ASSERT_FALSE(storage_.unloaded_series_bitmap.is_set(id));
+      const double scale = id + 1.0;
+      EXPECT_EQ((SampleList{{1, scale}, {2, 2 * scale}, {3, 3 * scale}, {4, 10000.0}}),
+                Decoder::decode_chunk<DataChunk::Type::kOpen>(storage_, storage_.open_chunks[id]));
+    }
+  }
+}
+
 }  // namespace

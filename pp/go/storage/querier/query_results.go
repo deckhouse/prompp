@@ -138,6 +138,9 @@ func (r *queryResults[T, R]) releaseAll(release func(R)) {
 		result.next = nil
 		if owned, ok := result.set.(embeddedQueryResult[T, R]); ok {
 			owned.invalidate()
+		} else if one, ok := any(result.set).(*InstantSeriesSet); ok {
+			// A one-shard selection bypasses the concatenating owner.
+			one.releaseSlots()
 		}
 		result.set = nil
 		resources := result.resources
